@@ -1,0 +1,401 @@
+from __future__ import annotations
+from typing import Callable
+import torch
+from torch import nn
+from torch.nn import functional as F
+import torchaudio
+from transformers import AutoModel
+from ovos_tts.models.modules.discriminators import (
+    MultiPeriodDiscriminator,
+    MultiResolutionDiscriminator,
+    WavLMDiscriminator,
+)
+
+
+class SpectralConvergengeLoss(nn.Module):
+    """Spectral convergence loss module."""
+
+    def __init__(self: SpectralConvergengeLoss) -> None:
+        """Initilize spectral convergence loss module."""
+        super().__init__()
+
+    def forward(
+        self: SpectralConvergengeLoss,
+        y_mag: torch.Tensor,
+        y_hat_mag: torch.Tensor,
+    ) -> torch.Tensor:
+        """Calculate forward propagation.
+        Args:
+            y_mag (Tensor): Magnitude spectrogram of groundtruth signal (B, #frames, #freq_bins).
+            y_hat_mag (Tensor): Magnitude spectrogram of predicted signal (B, #frames, #freq_bins).
+        Returns:
+            Tensor: Spectral convergence loss value.
+        """
+        return torch.norm(y_mag - y_hat_mag, p=1) / torch.norm(y_mag, p=1)
+
+
+class STFTLoss(nn.Module):
+    """STFT loss module."""
+
+    def __init__(
+        self: STFTLoss,
+        fft_size: int = 1024,
+        shift_size: int = 120,
+        win_length: int = 600,
+        window: Callable = torch.hann_window,
+    ):
+        """Initialize STFT loss module."""
+        super().__init__()
+
+        self.fft_size = fft_size
+        self.shift_size = shift_size
+        self.win_length = win_length
+        self.to_mel = torchaudio.transforms.MelSpectrogram(
+            sample_rate=22050,
+            n_fft=fft_size,
+            win_length=win_length,
+            hop_length=shift_size,
+            window_fn=window,
+        )
+
+        self.spectral_convergenge_loss = SpectralConvergengeLoss()
+
+    def forward(self: STFTLoss, y: torch.Tensor, y_hat: torch.Tensor) -> torch.Tensor:
+        """Calculate forward propagation.
+        Args:
+            y (Tensor): Groundtruth signal (B, T).
+            y_hat (Tensor): Predicted signal (B, T).
+        Returns:
+            Tensor: Spectral convergence loss value.
+            Tensor: Log STFT magnitude loss value.
+        """
+        y_mag = self.to_mel(y)
+        mean, std = -4, 4
+        y_mag = (torch.log(1e-5 + y_mag) - mean) / std
+
+        y_hat_mag = self.to_mel(y_hat)
+        mean, std = -4, 4
+        y_hat_mag = (torch.log(1e-5 + y_hat_mag) - mean) / std
+
+        sc_loss = self.spectral_convergenge_loss(y_mag, y_hat_mag)    
+        return sc_loss
+
+
+class MultiResolutionSTFTLoss(nn.Module):
+    """Multi resolution STFT loss module."""
+
+    def __init__(
+        self: MultiResolutionSTFTLoss,
+        fft_sizes: tuple[int, ...] | list[int] = [1024, 2048, 512],
+        hop_sizes: tuple[int, ...] | list[int] = [120, 240, 50],
+        win_lengths: tuple[int, ...] | list[int] = [600, 1200, 240],
+        window: Callable = torch.hann_window,
+    ):
+        """Initialize Multi resolution STFT loss module.
+        Args:
+            fft_sizes (list): list of FFT sizes.
+            hop_sizes (list): list of hop sizes.
+            win_lengths (list): list of window lengths.
+            window (str): Window function type.
+        """
+        super().__init__()
+
+        assert len(fft_sizes) == len(hop_sizes) == len(win_lengths)
+
+        self.stft_losses = nn.ModuleList()
+        for fs, ss, wl in zip(fft_sizes, hop_sizes, win_lengths):
+            self.stft_losses += [STFTLoss(fs, ss, wl, window)]
+
+    def forward(
+        self: MultiResolutionSTFTLoss,
+        y: torch.Tensor,
+        y_hat: torch.Tensor,
+    ) -> torch.Tensor:
+        """Calculate forward propagation.
+        Args:
+            y (Tensor): Groundtruth signal (B, T).
+            y_hat (Tensor): Predicted signal (B, T).
+        Returns:
+            Tensor: Multi resolution spectral convergence loss value.
+            Tensor: Multi resolution log STFT magnitude loss value.
+        """
+        sc_loss = torch.Tensor(0)
+        for f in self.stft_losses:
+            sc_l = f(y, y_hat)
+            sc_loss += sc_l
+        sc_loss /= len(self.stft_losses)
+
+        return sc_loss
+
+
+def feature_loss(
+    fmap_r: list[torch.Tensor],
+    fmap_g: list[torch.Tensor],
+) -> torch.Tensor:
+    loss = torch.Tensor(0)
+    for dr, dg in zip(fmap_r, fmap_g):
+        for rl, gl in zip(dr, dg):
+            rl = rl.float().detach()
+            gl = gl.float()
+            loss += torch.mean(torch.abs(rl - gl))
+
+    return loss * 2
+
+
+def discriminator_loss(
+    disc_real_outputs: list[torch.Tensor],
+    disc_generated_outputs: list[torch.Tensor],
+) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+    loss = torch.Tensor(0)
+    r_losses = []
+    g_losses = []
+    for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+        dr = dr.float()
+        dg = dg.float()
+        r_loss = torch.mean((1.0 - dr) ** 2)
+        g_loss = torch.mean(dg ** 2)
+        loss += r_loss + g_loss
+        r_losses.append(r_loss.item())
+        g_losses.append(g_loss.item())
+
+    return loss, r_losses, g_losses
+
+
+def generator_loss(disc_outputs: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
+    loss = torch.Tensor(0)
+    gen_losses = []
+    for dg in disc_outputs:
+        dg = dg.float()
+        l_dg = torch.mean((1.0 - dg) ** 2)
+        gen_losses.append(l_dg)
+        loss += l_dg
+
+    return loss, gen_losses
+
+
+""" https://dl.acm.org/doi/abs/10.1145/3573834.3574506 """
+def discriminator_tprls_loss(
+    disc_real_outputs: list[torch.Tensor],
+    disc_generated_outputs: list[torch.Tensor],
+) -> torch.Tensor:
+    loss = torch.Tensor(0)
+    for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+        tau = 0.04
+        m_DG = torch.median((dr-dg))
+        L_rel = torch.mean((((dr - dg) - m_DG) ** 2)[dr < dg + m_DG])
+        loss += tau - F.relu(tau - L_rel)
+    return loss
+
+
+def generator_tprls_loss(
+    disc_real_outputs: list[torch.Tensor],
+    disc_generated_outputs: list[torch.Tensor],
+) -> torch.Tensor:
+    loss = torch.Tensor(0)
+    for dg, dr in zip(disc_real_outputs, disc_generated_outputs):
+        tau = 0.04
+        m_DG = torch.median((dr - dg))
+        L_rel = torch.mean((((dr - dg) - m_DG) ** 2)[dr < dg + m_DG])
+        loss += tau - F.relu(tau - L_rel)
+    return loss
+
+
+def kl_loss(
+    z_p: torch.Tensor,
+    logs_q: torch.Tensor,
+    m_p: torch.Tensor,
+    logs_p: torch.Tensor,
+    z_mask: torch.Tensor,
+) -> torch.Tensor:
+    """
+    z_p, logs_q: [b, h, t_t]
+    m_p, logs_p: [b, h, t_t]
+    """
+    z_p = z_p.float()
+    logs_q = logs_q.float()
+    m_p = m_p.float()
+    logs_p = logs_p.float()
+    z_mask = z_mask.float()
+
+    kl = logs_p - logs_q - 0.5
+    kl += 0.5 * ((z_p - m_p) ** 2) * torch.exp(-2.0 * logs_p)
+    kl = torch.sum(kl * z_mask)
+    l_kl = kl / torch.sum(z_mask)
+    return l_kl
+
+
+class GeneratorLoss(nn.Module):
+
+    def __init__(
+        self: GeneratorLoss,
+        mpd: MultiPeriodDiscriminator,
+        msd: MultiResolutionDiscriminator | None = None,
+    ) -> None:
+        super().__init__()
+        self.mpd = mpd
+        self.msd = msd
+
+    def forward(self: GeneratorLoss, y: torch.Tensor, y_hat: torch.Tensor) -> torch.Tensor:
+        # MPD
+        y_df_hat_r, y_df_hat_g, fmap_f_r, fmap_f_g = self.mpd(y, y_hat)
+        loss_fm_f = feature_loss(fmap_f_r, fmap_f_g)
+        loss_gen_f, _losses_gen_f = generator_loss(y_df_hat_g)
+        loss_rel = generator_tprls_loss(y_df_hat_r, y_df_hat_g)
+        loss_gen_all = loss_gen_f + loss_fm_f
+
+        # MSD
+        if self.msd is not None:
+            y_ds_hat_r, y_ds_hat_g, fmap_s_r, fmap_s_g = self.msd(y, y_hat)
+            loss_fm_s = feature_loss(fmap_s_r, fmap_s_g)
+            loss_gen_s, _losses_gen_s = generator_loss(y_ds_hat_g)
+            loss_rel += generator_tprls_loss(y_ds_hat_r, y_ds_hat_g)
+            loss_gen_all += loss_gen_s + loss_fm_s
+
+        loss_gen_all += loss_rel
+
+        return loss_gen_all.mean()
+
+
+class DiscriminatorLoss(torch.nn.Module):
+
+    def __init__(
+        self: DiscriminatorLoss,
+        mpd: MultiPeriodDiscriminator,
+        msd: MultiResolutionDiscriminator | None = None,
+    ) -> None:
+        super().__init__()
+        self.mpd = mpd
+        self.msd = msd
+        
+    def forward(self: DiscriminatorLoss, y: torch.Tensor, y_hat: torch.Tensor) -> torch.Tensor:
+        # MPD
+        y_df_hat_r, y_df_hat_g, _, _ = self.mpd(y, y_hat)
+        loss_disc_f, _losses_disc_f_r, _losses_disc_f_g = discriminator_loss(y_df_hat_r, y_df_hat_g)
+        loss_rel = discriminator_tprls_loss(y_df_hat_r, y_df_hat_g)
+        d_loss = loss_disc_f
+
+        # MSD
+        if self.msd is not None:
+            y_ds_hat_r, y_ds_hat_g, _, _ = self.msd(y, y_hat)
+            loss_disc_s, _losses_disc_s_r, _losses_disc_s_g = discriminator_loss(y_ds_hat_r, y_ds_hat_g)
+            loss_rel += discriminator_tprls_loss(y_ds_hat_r, y_ds_hat_g)
+            d_loss += loss_disc_s
+
+        d_loss += loss_rel
+
+        return d_loss.mean()
+
+
+class WavLMLoss(nn.Module):
+
+    def __init__(
+        self: WavLMLoss,
+        model: str,
+        wd: WavLMDiscriminator,
+        model_sr: int,
+        slm_sr: int = 16000,
+    ) -> None:
+        super().__init__()
+        self.wavlm = AutoModel.from_pretrained(model)
+        for param in self.wavlm.base_model.parameters():
+            param.requires_grad = False
+        self.wd = wd
+        self.resample = torchaudio.transforms.Resample(model_sr, slm_sr)
+
+    def encode(self: WavLMLoss, x: torch.Tensor) -> list[torch.Tensor]:
+        x_r = self.resample(x)
+        embeddings = self.wavlm(input_values=x_r.squeeze(), output_hidden_states=True).hidden_states
+
+        return list(embeddings)
+
+    def forward(self: WavLMLoss, y_wav: torch.Tensor, y_rec: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            wav_16 = self.resample(y_wav)
+            wav_embeddings = self.wavlm(input_values=wav_16.squeeze(), output_hidden_states=True).hidden_states
+        rec_16 = self.resample(y_rec)
+        rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
+
+        floss = torch.Tensor(0.0)
+        for er, eg in zip(wav_embeddings, rec_embeddings):
+            floss += torch.mean(torch.abs(er - eg))
+
+        return floss.mean()
+
+    def generator(self: WavLMLoss, y_rec: torch.Tensor) -> torch.Tensor:
+        rec_16 = self.resample(y_rec)
+        rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
+        rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_df_hat_g = self.wd(rec_embeddings)
+        loss_gen = torch.mean((1.0 - y_df_hat_g) ** 2)
+
+        return loss_gen
+
+    def discriminator(self: WavLMLoss, y_wav: torch.Tensor, y_rec: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            wav_16 = self.resample(y_wav)
+            wav_embeddings = self.wavlm(input_values=wav_16.squeeze(), output_hidden_states=True).hidden_states
+            rec_16 = self.resample(y_rec)
+            rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
+
+            y_wav_embeddings = torch.stack(wav_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+            y_rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+
+        y_d_rs = self.wd(y_wav_embeddings)
+        y_d_gs = self.wd(y_rec_embeddings)
+
+        y_df_hat_r, y_df_hat_g = y_d_rs, y_d_gs
+
+        r_loss = torch.mean((1.0 - y_df_hat_r) ** 2)
+        g_loss = torch.mean((y_df_hat_g) ** 2)
+        loss_disc_f = r_loss + g_loss
+
+        return loss_disc_f.mean()
+
+    def discriminator_forward(self: WavLMLoss, y_wav: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            wav_16 = self.resample(y_wav)
+            wav_embeddings = self.wavlm(input_values=wav_16.squeeze(), output_hidden_states=True).hidden_states
+            y_wav_embeddings = torch.stack(wav_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+
+        y_d_rs = self.wd(y_wav_embeddings)
+
+        return y_d_rs
+
+    def loss_from_embeddings(
+        self: WavLMLoss,
+        wav_embeddings: list[torch.Tensor],
+        rec_embeddings: list[torch.Tensor],
+    ) -> torch.Tensor:
+        floss = torch.Tensor(0.0)
+        for er, eg in zip(wav_embeddings, rec_embeddings):
+            floss += torch.mean(torch.abs(er - eg))
+
+        return floss.mean()
+
+    def generator_from_embeddings(
+        self: WavLMLoss,
+        rec_embeddings: list[torch.Tensor],
+    ) -> torch.Tensor:
+        y_rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_df_hat_g = self.wd(y_rec_embeddings)
+        loss_gen = torch.mean((1.0 - y_df_hat_g) ** 2)
+
+        return loss_gen
+
+    def discriminator_from_embeddings(
+        self: WavLMLoss,
+        wav_embeddings: list[torch.Tensor],
+        rec_embeddings: list[torch.Tensor],
+    ) -> torch.Tensor:
+        y_wav_embeddings = torch.stack(wav_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_d_rs = self.wd(y_wav_embeddings)
+        y_d_gs = self.wd(y_rec_embeddings)
+
+        y_df_hat_r, y_df_hat_g = y_d_rs, y_d_gs
+
+        r_loss = torch.mean((1.0 - y_df_hat_r) ** 2)
+        g_loss = torch.mean((y_df_hat_g) ** 2)
+        loss_disc_f = r_loss + g_loss
+
+        return loss_disc_f.mean()

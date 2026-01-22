@@ -1,0 +1,133 @@
+from __future__ import annotations
+import torch
+import torch.nn as nn
+import random
+import math
+
+from ovos_tts.models.modules.duration.duration_prediction import DurationPredictor
+from ovos_tts.models.modules.text_to_latent_encoding.latent_encoder import LatentEncoder
+from ovos_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
+    TemporalLatentCompressor,
+)
+
+
+class SpeechGenerator(nn.Module):
+    def __init__(
+        self: SpeechGenerator,
+        latent_dim: int = 144,
+        compressed_dim: int = 24,
+        ref_enc_hidden_dim: int = 128,
+        ref_enc_interm_dim: int = 512,
+        ref_enc_cn_layers: int = 6,
+        txt_enc_vocab_size: int = 256,
+        txt_enc_hidden_dim: int = 128,
+        txt_enc_interm_dim: int = 512,
+        txt_enc_cn_layers: int = 6,
+        vf_est_hidden_dim: int = 256,
+        vf_est_interm_dim: int = 1024,
+        vf_est_blocks: int = 4,
+        vf_est_cn_layers: int = 4,
+        dur_prd_hidden_dim: int = 64,
+        dur_ref_interm_dim: int = 256,
+        dur_ref_attn_dim: int = 16,
+        dur_ref_cn_layers: int = 4,
+        utt_enc_interm_dim: int = 256,
+        utt_enc_attn_dim: int = 256,
+        utt_enc_cn_layers: int = 6,
+        time_embed_dim: int = 64,
+        lref_embed_dim: int = 128,
+        text_embed_dim: int = 128,
+        lat_batch_exp_factor: int = 4,
+        lat_p_uncond: float = 0.05,
+        lat_crop_len: int = 50,
+    ) -> None:
+        self.lat_compressor: TemporalLatentCompressor = TemporalLatentCompressor(
+            input_dim=compressed_dim,
+            output_dim=latent_dim,
+        )
+        self.dur_predictor: DurationPredictor = DurationPredictor(
+            input_dim=latent_dim,
+            hidden_dim=dur_prd_hidden_dim,
+            ref_interm_dim=dur_ref_interm_dim,
+            ref_attn_dim=dur_ref_attn_dim,
+            ref_cn_layers=dur_ref_cn_layers,
+            utt_vocab_size=txt_enc_vocab_size,
+            utt_interm_dim=utt_enc_interm_dim,
+            utt_attn_dim=utt_enc_attn_dim,
+            utt_cn_layers=utt_enc_cn_layers,
+        )
+        self.lat_encoder: LatentEncoder = LatentEncoder(
+            input_dim=latent_dim,
+            ref_enc_hidden_dim=ref_enc_hidden_dim,
+            ref_enc_interm_dim=ref_enc_interm_dim,
+            ref_enc_cn_layers=ref_enc_cn_layers,
+            txt_enc_vocab_size=txt_enc_vocab_size,
+            txt_enc_hidden_dim=txt_enc_hidden_dim,
+            txt_enc_interm_dim=txt_enc_interm_dim,
+            txt_enc_cn_layers=txt_enc_cn_layers,
+            vf_est_hidden_dim=vf_est_hidden_dim,
+            vf_est_interm_dim=vf_est_interm_dim,
+            vf_est_blocks=vf_est_blocks,
+            vf_est_cn_layers=vf_est_cn_layers,
+            time_embed_dim=time_embed_dim,
+            lref_embed_dim=lref_embed_dim,
+            text_embed_dim=text_embed_dim,
+            batch_exp_factor=lat_batch_exp_factor,
+            p_uncond=lat_p_uncond,
+        )
+        self.crop_len: int = lat_crop_len
+        self.x_ref: torch.Tensor | None = None
+
+    @property
+    def reference(self: SpeechGenerator) -> torch.Tensor | None:
+        return self.x_ref
+
+    @reference.setter
+    def reference(self: SpeechGenerator, value: torch.Tensor) -> None:
+        len = value.size(-2)
+        mask = self.sample_mask(len)
+        self.x_ref = mask[:, None] * value
+
+    def sample_mask(self: SpeechGenerator, seq_len: int) -> torch.Tensor:
+        seq_len = max(seq_len, self.crop_len)
+        mask = torch.zeros(seq_len, dtype=torch.bool)
+        idx = random.randint(0, seq_len - self.crop_len)
+        mask[idx : idx + self.crop_len] = True
+        return mask
+
+    def forward(
+        self: SpeechGenerator, x_txt: torch.Tensor, x_lat: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        device = x_lat.device
+        x_lat = self.lat_compressor(x_lat)  # B, T, C
+        mask = self.sample_mask(x_lat.size(1))
+        mask = mask.to(device)
+        x_ref = x_lat[:, mask, :]
+        x_len = self.dur_predictor(x_ref, x_txt)
+        v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat)
+        mask = torch.logical_not(mask)
+        return v_hat[:, mask, :], dx_t[:, mask, :], x_len
+
+    def predict(
+        self: SpeechGenerator,
+        x_txt: torch.Tensor,
+        x_ref: torch.Tensor | None = None,
+        n_steps: int = 10,
+    ) -> torch.Tensor:
+        x_ref = x_ref or self.x_ref
+        assert x_ref is not None
+        x_ref = x_ref[None, :, :]
+        with torch.no_grad():
+            x_len = self.dur_predictor.predict(x_ref, x_txt)
+            max_batch_len = math.ceil(x_len.max().item() / self.lat_compressor.compression_factor)
+            max_len = max_batch_len * self.lat_compressor.compression_factor
+            mask = torch.stack(
+                [
+                    nn.functional.pad(
+                        torch.ones(item_len), (0, max_len - item_len)
+                    ) for item_len in x_len.tolist()
+                ], dim=0
+            )[:, :, None].to(x_txt.device)
+            x_lat_hat = self.lat_encoder.predict(x_ref, x_txt, max_batch_len, n_steps=n_steps)
+            x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
+        return x_lat_hat * mask

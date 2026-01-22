@@ -1,0 +1,476 @@
+from __future__ import annotations
+from typing import Any, Sequence
+import lightning
+from lightning.pytorch.core.optimizer import LightningOptimizer
+from lightning.fabric.utilities.data import AttributeDict
+from lightning.pytorch.loggers import WandbLogger
+import wandb
+import logging
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+from ovos_tts.models.speech_generator import SpeechGenerator
+from ovos_tts.models.modules.speech_autoencoding.speech_autoencoder import (
+    SpeechEncoder,
+    SpeechDecoder,
+)
+from ovos_tts.models.modules.discriminators import (
+    MultiPeriodDiscriminator,
+    MultiResolutionDiscriminator,
+    WavLMDiscriminator,
+)
+from ovos_tts.models.modules.losses import (
+    GeneratorLoss,
+    DiscriminatorLoss,
+    WavLMLoss,
+    MultiResolutionSTFTLoss,
+)
+from ovos_tts.data.dataset import Batch
+
+
+_LOGGER = logging.getLogger("ovos_tts.lightning_model")
+
+
+class SupertonicModel(lightning.LightningModule):
+    def __init__(
+        self: SupertonicModel,
+        *,
+        # model
+        latent_dim: int = 144,
+        compressed_dim: int = 24,
+        # reference encoder
+        ref_enc_hidden_dim: int = 128,
+        ref_enc_interm_dim: int = 512,
+        ref_enc_cn_layers: int = 6,
+        # text-to-latent encoder
+        txt_enc_vocab_size: int = 256,
+        txt_enc_hidden_dim: int = 128,
+        txt_enc_interm_dim: int = 512,
+        txt_enc_cn_layers: int = 6,
+        # vector field estimator
+        vf_est_hidden_dim: int = 256,
+        vf_est_interm_dim: int = 1024,
+        vf_est_blocks: int = 4,
+        vf_est_cn_layers: int = 4,
+        # duration predictor
+        dur_prd_hidden_dim: int = 64,
+        dur_ref_interm_dim: int = 256,
+        dur_ref_attn_dim: int = 16,
+        dur_ref_cn_layers: int = 4,
+        # duration prediction utterance encoder
+        utt_enc_interm_dim: int = 256,
+        utt_enc_attn_dim: int = 256,
+        utt_enc_cn_layers: int = 6,
+        # conditional variables embeddings
+        time_embed_dim: int = 64,
+        lref_embed_dim: int = 128,
+        text_embed_dim: int = 128,
+        # latent variables modifiers
+        lat_batch_exp_factor: int = 4,
+        lat_p_uncond: float = 0.05,
+        lat_crop_len: int = 50,
+        # training
+        learning_rate: float = 2e-4,
+        betas: tuple[float, float] = (0.8, 0.99),
+        eps: float = 1e-9,
+        batch_size: int = 1,
+        lr_decay: float = 0.999875,
+        init_lr_ratio: float = 1.0,
+        warmup_epochs: int = 0,
+        grad_clip: float | None = None,
+        seed: int = 42,
+        # audio testing
+        sample_rate: int = 44100,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+        self.automatic_optimization = False
+
+        self.generator: SpeechGenerator = SpeechGenerator(
+            latent_dim=latent_dim,
+            compressed_dim=compressed_dim,
+            ref_enc_hidden_dim=ref_enc_hidden_dim,
+            ref_enc_interm_dim=ref_enc_interm_dim,
+            ref_enc_cn_layers=ref_enc_cn_layers,
+            txt_enc_vocab_size=txt_enc_vocab_size,
+            txt_enc_hidden_dim=txt_enc_hidden_dim,
+            txt_enc_interm_dim=txt_enc_interm_dim,
+            txt_enc_cn_layers=txt_enc_cn_layers,
+            vf_est_hidden_dim=vf_est_hidden_dim,
+            vf_est_interm_dim=vf_est_interm_dim,
+            vf_est_blocks=vf_est_blocks,
+            vf_est_cn_layers=vf_est_cn_layers,
+            dur_prd_hidden_dim=dur_prd_hidden_dim,
+            dur_ref_interm_dim=dur_ref_interm_dim,
+            dur_ref_attn_dim=dur_ref_attn_dim,
+            dur_ref_cn_layers=dur_ref_cn_layers,
+            utt_enc_interm_dim=utt_enc_interm_dim,
+            utt_enc_attn_dim=utt_enc_attn_dim,
+            utt_enc_cn_layers=utt_enc_cn_layers,
+            time_embed_dim=time_embed_dim,
+            lref_embed_dim=lref_embed_dim,
+            text_embed_dim=text_embed_dim,
+            lat_batch_exp_factor=lat_batch_exp_factor,
+            lat_p_uncond=lat_p_uncond,
+            lat_crop_len=lat_crop_len,
+        ).to(self.device)
+        self.duration_loss: Any = nn.L1Loss()
+        self.flow_matching_loss: Any = nn.MSELoss()
+
+        self.speech_encoder: SpeechEncoder | None = None
+        self.speech_decoder: SpeechDecoder | None = None
+
+    @property
+    def hparams(self: SupertonicModel) -> AttributeDict:
+        return self._hparams  # type: ignore
+
+    def load_speech_autoencoder(
+        self: SupertonicModel, decoder_path: Path, encoder_path: Path | None = None
+    ) -> None:
+        self.speech_decoder = SpeechDecoder.load(decoder_path)
+        self.speech_encoder = SpeechEncoder.load(encoder_path) if encoder_path else None
+
+    def predict(
+        self: SupertonicModel,
+        x_txt: torch.Tensor,
+        x_ref: torch.Tensor | None = None,
+        n_steps: int = 10,
+    ) -> torch.Tensor:
+        return self.predict_step(
+            x_txt,
+            x_ref=x_ref,
+            n_steps=n_steps,
+        )
+
+    def predict_step(
+        self: SupertonicModel,
+        x_txt: torch.Tensor,
+        x_ref: torch.Tensor | None = None,
+        n_steps: int = 10,
+    ) -> torch.Tensor:
+        if self.speech_decoder is None:
+            raise AttributeError("Speech decoder not loaded.")
+        with torch.no_grad():
+            x_lat_hat = self.generator.predict(
+                x_txt,
+                x_ref=x_ref,
+                n_steps=n_steps,
+            )
+            audio = self.speech_decoder(x_lat_hat)
+        return audio
+
+    def forward(
+        self: SupertonicModel, batch: Batch
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        x_txt = batch.token_sequence
+        y_lat = batch.latent_sequence
+        y_len = batch.latent_seq_length
+        v_hat, dx_t, x_len = self.generator(x_txt, y_lat)
+
+        with torch.autocast(self.device.type, enabled=False):
+            loss_duration = self.duration_loss(y_len, x_len)
+            loss_matching = self.flow_matching_loss(v_hat, dx_t)
+
+        self.log_dict(
+            {
+                "loss_duration": loss_duration,
+                "loss_matching": loss_matching,
+            }
+        )
+
+        return loss_duration, loss_matching
+
+    def generate_audio_examples(
+        self: SupertonicModel, batch: Batch, stage: str = "test"
+    ) -> None:
+        if self.logger is not None and isinstance(self.logger, WandbLogger):
+            # Generate audio examples
+            x_txt = batch.token_sequence
+            batch_test_audio = self.predict(x_txt).detach()
+
+            # Log audio to WandB
+            items = []
+            for idx, audio in enumerate(batch_test_audio):
+                # Scale to make louder in [-1, 1]
+                audio = audio * (1.0 / max(0.01, abs(audio.max())))
+                items.append(
+                    wandb.Audio(
+                        audio.cpu().numpy().squeeze(),
+                        sample_rate=self.hparams.sample_rate,
+                        caption=f"{stage}-{idx:06d}",
+                    )
+                )
+
+            self.logger.experiment.log({f"{stage}_audio": items}, step=self.global_step)
+
+    def training_step(self: SupertonicModel, batch: Batch) -> None:
+        optimizer: LightningOptimizer = self.optimizers()  # type: ignore
+        loss_duration, loss_matching = self(batch)
+        self.manual_backward(loss_duration)
+        self.manual_backward(loss_matching)
+        optimizer.step()
+        optimizer.zero_grad()
+
+    def validation_step(
+        self: SupertonicModel, batch: Batch, batch_idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            loss_duration, loss_matching = self(batch)
+        self.log("validation_duration_loss", loss_duration)
+        self.log("validation_matching_loss", loss_matching)
+
+        if batch_idx == 0:
+            self.generate_audio_examples(batch, stage="val")
+
+        return loss_duration, loss_matching
+
+    def test_step(
+        self: SupertonicModel, batch: Batch
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.no_grad():
+            loss_duration, loss_matching = self(batch)
+        self.log("test_duration_loss", loss_duration)
+        self.log("test_matching_loss", loss_matching)
+
+        # Generate audio examples
+        self.generate_audio_examples(batch, stage="test")
+
+        return loss_duration, loss_matching
+
+    def configure_optimizers(
+        self: SupertonicModel,
+    ) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
+        optimizer = torch.optim.AdamW(
+            self.generator.parameters(),
+            lr=self.hparams.learning_rate,
+            betas=self.hparams.betas,
+            eps=self.hparams.eps,
+        )
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(
+            optimizer, gamma=self.hparams.lr_decay
+        )
+        return optimizer, scheduler
+
+
+class SpeechAutoencoderModel(lightning.LightningModule):
+    def __init__(
+        self: SpeechAutoencoderModel,
+        # encoder
+        enc_input_channels: int = 228,
+        enc_hidden_dim: int = 512,
+        enc_output_dim: int = 24,
+        enc_interm_dim: int = 2048,
+        enc_cn_n_layers: int = 10,
+        # decoder
+        dec_input_channels: int = 24,
+        dec_hidden_dim: int = 512,
+        dec_output_dim: int = 512,
+        dec_interm_dim: int = 2048,
+        dec_cn_dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4, 1, 1, 1, 1),
+        # training
+        c_mel: float = 45.0,
+        c_gen: float = 1.0,
+        c_dsc: float = 1.0,
+        c_slm: float = 1.0,
+        learning_rate: float = 2e-4,
+        betas: tuple[float, float] = (0.8, 0.99),
+        eps: float = 1e-9,
+        lr_decay: float = 0.999875,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+        self.encoder: SpeechEncoder = SpeechEncoder(
+            input_channels=enc_input_channels,
+            hidden_dim=enc_hidden_dim,
+            output_dim=enc_output_dim,
+            interm_dim=enc_interm_dim,
+            cn_n_layers=enc_cn_n_layers,
+        ).to(self.device)
+        self.decoder: SpeechDecoder = SpeechDecoder(
+            input_channels=dec_input_channels,
+            hidden_dim=dec_hidden_dim,
+            output_dim=dec_output_dim,
+            interm_dim=dec_interm_dim,
+            cn_dilations=dec_cn_dilations,
+        ).to(self.device)
+        # Discriminators
+        self.mpd = MultiPeriodDiscriminator(
+            use_spectral_norm=self.hparams.use_spectral_norm
+        ).to(self.device)
+        self.msd = MultiResolutionDiscriminator().to(self.device)
+        self.wd = WavLMDiscriminator(
+            use_spectral_norm=self.hparams.use_spectral_norm
+        ).to(self.device)
+        # Losses wrappers
+        self.stft_loss = MultiResolutionSTFTLoss().to(self.device)
+        self.discriminator_loss = DiscriminatorLoss(
+            mpd=self.mpd,
+            msd=self.msd,
+        ).to(self.device)
+        self.generator_loss = GeneratorLoss(
+            mpd=self.mpd,
+            msd=self.msd,
+        ).to(self.device)
+        self.wavlm_loss = WavLMLoss(
+            model=self.hparams.slm.model,
+            wd=self.wd,
+            model_sr=self.hparams.sample_rate,
+            slm_sr=self.hparams.slm.sr,
+        ).to(self.device)
+        # Generation group
+        self.gen_group = nn.ModuleList(
+            [self.encoder, self.decoder, self.mpd, self.msd, self.wd]
+        )
+        # Discrimination group
+        self.dsc_group = nn.ModuleList([self.mpd, self.msd, self.wd])
+        self.generation_loss: Any = nn.MSELoss()
+        self.discrimation_loss: Any = nn.BCEWithLogitsLoss()
+
+        self._x_speech_hat: torch.Tensor | None = None
+        self._x_latent_hat: torch.Tensor | None = None
+        self._x_speech_embed: list[torch.Tensor] | None = None
+        self._x_speech_hat_embed: list[torch.Tensor] | None = None
+
+    @property
+    def hparams(self: SpeechAutoencoderModel) -> AttributeDict:
+        return self._hparams  # type: ignore
+
+    def save(
+        self: SpeechAutoencoderModel, encoder_path: Path | str, decoder_path: Path | str
+    ) -> None:
+        self.encoder.save(encoder_path)
+        self.decoder.save(decoder_path)
+
+    def forward(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
+        x_speech = batch.audio
+        x_latent_hat = self.encoder.encode(x_speech)
+        return x_latent_hat
+
+    def training_step_g(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
+        x_speech = batch.audio
+        x_latent_hat = self.encoder(x_speech)
+        x_speech_hat = self.decoder(x_latent_hat)
+
+        with torch.no_grad():
+            x_speech_embed = self.wavlm_loss.encode(x_speech.detach())
+        x_speech_hat_embed = self.wavlm_loss.encode(x_speech_hat)
+
+        # Save for discriminator training step (training_step_d)
+        self._x_speech_hat = x_speech_hat
+        self._x_latent_hat = x_latent_hat
+        self._x_speech_embed = x_speech_embed
+        self._x_speech_hat_embed = x_speech_hat_embed
+
+        with torch.autocast(self.device.type, enabled=False):
+            # Likelihood loss (Mel spectrogram multi-resolution STFT loss)
+            loss_mel = self.stft_loss(
+                x_speech.detach().squeeze(), x_speech_hat.squeeze()
+            ).mean()
+            # SLM loss
+            loss_slm = self.wavlm_loss.loss_from_embeddings(
+                x_speech_embed, x_speech_hat_embed
+            ).mean()
+            # Generator loss
+            loss_gen = self.generator_loss(
+                x_speech.detach(), x_speech_hat.squeeze()
+            ).mean()
+            # Total generation loss
+            loss_gen_all = (
+                self.hparams.c_gen * loss_gen
+                + self.hparams.c_slm * loss_slm
+                + self.hparams.c_mel * loss_mel
+            )
+
+            self.log_dict(
+                {
+                    "loss_gen": loss_gen,
+                    "loss_slm": loss_slm,
+                    "loss_mel": loss_mel,
+                    "loss_gen_all": loss_gen_all,
+                }
+            )
+
+            return loss_gen_all
+
+    def training_step_d(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
+        # Discrimination training step
+        x_speech = batch.audio
+        # From training_step_g
+        if (
+            self._x_speech_hat is None
+            or self._x_speech_embed is None
+            or self._x_speech_hat_embed is None
+        ):
+            raise ValueError(
+                "Generation training step must be called before discrimination step."
+            )
+        x_speech_hat = self._x_speech_hat.detach()
+        x_speech_embed = [e.detach() for e in self._x_speech_embed]
+        x_speech_hat_embed = [e.detach() for e in self._x_speech_hat_embed]
+
+        with torch.autocast(self.device.type, enabled=False):
+            # Discrimination adversarial loss
+            loss_dsc = self.discriminator_loss(x_speech, x_speech_hat).mean()
+            # SLM loss
+            loss_dsc_slm = self.wavlm_loss.discriminator_from_embeddings(
+                x_speech_embed, x_speech_hat_embed
+            ).mean()
+            # Total discrimination loss
+            loss_dsc_all = (
+                self.hparams.c_dsc * loss_dsc + self.hparams.c_slm * loss_dsc_slm
+            )
+
+            self.log_dict(
+                {
+                    "loss_dsc": loss_dsc,
+                    "loss_dsc_slm": loss_dsc_slm,
+                    "loss_dsc_all": loss_dsc_all,
+                }
+            )
+
+            return loss_dsc_all
+
+    def training_step(self: SpeechAutoencoderModel, batch: Batch) -> None:
+        optimizers = self.optimizers()
+        assert isinstance(optimizers, list)
+        optimizer_g, optimizer_d = optimizers
+
+        self.toggle_optimizer(optimizer_g)
+        loss_gen = self.training_step_g(batch)
+        self.log("loss_gen_all", loss_gen, prog_bar=True)
+        self.manual_backward(loss_gen)
+        optimizer_g.step()
+        optimizer_g.zero_grad()
+        self.untoggle_optimizer(optimizer_g)
+
+        self.toggle_optimizer(optimizer_d)
+        loss_dsc = self.training_step_d(batch)
+        self.log("loss_dsc_all", loss_dsc, prog_bar=True)
+        self.manual_backward(loss_dsc)
+        optimizer_d.step()
+        optimizer_d.zero_grad()
+        self.untoggle_optimizer(optimizer_d)
+
+    def configure_optimizers(
+        self: SpeechAutoencoderModel,
+    ) -> tuple[
+        Sequence[torch.optim.Optimizer], Sequence[torch.optim.lr_scheduler.LRScheduler]
+    ]:
+        optimizers = [
+            torch.optim.AdamW(
+                group.parameters(),
+                lr=self.hparams.learning_rate,
+                betas=self.hparams.betas,
+                eps=self.hparams.eps,
+            )
+            for group in (self.gen_group, self.dsc_group)
+        ]
+        schedulers = [
+            torch.optim.lr_scheduler.ExponentialLR(
+                optimizer, gamma=self.hparams.lr_decay
+            )
+            for optimizer in optimizers
+        ]
+        return optimizers, schedulers

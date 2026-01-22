@@ -1,0 +1,449 @@
+from __future__ import annotations
+from typing import Any, Optional
+
+import torch
+from torch import nn
+from torch.nn.utils import remove_weight_norm, weight_norm
+from ovos_tts.models.modules.helpers import fused_add_tanh_sigmoid_multiply
+
+
+class LayerNorm(nn.Module):
+    def __init__(self: LayerNorm, channels: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.channels = channels
+        self.eps = eps
+
+        self.gamma = nn.Parameter(torch.ones(channels))
+        self.beta = nn.Parameter(torch.zeros(channels))
+
+    def forward(self: LayerNorm, x: torch.Tensor) -> torch.Tensor:
+        x = x.transpose(1, -1)
+        x = nn.functional.layer_norm(
+            x, (self.channels,), self.gamma, self.beta, self.eps
+        )
+        return x.transpose(1, -1)
+
+
+class CausalConv1d(nn.Module):
+    def __init__(
+        self: CausalConv1d,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        dilation: int = 1,
+        **kwargs: Any,
+    ) -> None:
+        super(CausalConv1d, self).__init__()
+        self.causal_padding = (kernel_size - 1) * dilation
+        self.conv = nn.Conv1d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride=1,
+            padding=0,
+            dilation=dilation,
+            **kwargs,
+        )
+
+    def forward(self: CausalConv1d, x: torch.Tensor) -> torch.Tensor:
+        # x shape: (B, C, L)
+        # Pad the left side: (padding_left, padding_right)
+        x = nn.functional.pad(x, (self.causal_padding, 0))
+        return self.conv(x)
+
+
+class ConvReluNorm(nn.Module):
+    def __init__(
+        self: ConvReluNorm,
+        in_channels: int,
+        hidden_channels: int,
+        out_channels: int,
+        kernel_size: int,
+        n_layers: int,
+        p_dropout: float,
+    ) -> None:
+        super().__init__()
+        self.in_channels = in_channels
+        self.hidden_channels = hidden_channels
+        self.out_channels = out_channels
+        self.kernel_size = kernel_size
+        self.n_layers = n_layers
+        self.p_dropout = p_dropout
+        assert n_layers > 1, "Number of layers should be larger than 0."
+
+        self.conv_layers = nn.ModuleList()
+        self.norm_layers = nn.ModuleList()
+        self.conv_layers.append(
+            nn.Conv1d(
+                in_channels, hidden_channels, kernel_size, padding=kernel_size // 2
+            )
+        )
+        self.norm_layers.append(LayerNorm(hidden_channels))
+        self.relu_drop = nn.Sequential(nn.ReLU(), nn.Dropout(p_dropout))
+        for _ in range(n_layers - 1):
+            self.conv_layers.append(
+                nn.Conv1d(
+                    hidden_channels,
+                    hidden_channels,
+                    kernel_size,
+                    padding=kernel_size // 2,
+                )
+            )
+            self.norm_layers.append(LayerNorm(hidden_channels))
+        self.proj = nn.Conv1d(hidden_channels, out_channels, 1)
+        self.proj.weight.data.zero_()
+        if self.proj.bias is not None:
+            self.proj.bias.data.zero_()
+
+    def forward(
+        self: ConvReluNorm, x: torch.Tensor, x_mask: torch.Tensor
+    ) -> torch.Tensor:
+        x_org = x
+        for i in range(self.n_layers):
+            x = self.conv_layers[i](x * x_mask)
+            x = self.norm_layers[i](x)
+            x = self.relu_drop(x)
+        x = x_org + self.proj(x)
+        return x * x_mask
+
+
+class DDSConv(nn.Module):
+    """
+    Dilated and Depth-Separable Convolution
+    """
+
+    def __init__(
+        self: DDSConv,
+        channels: int,
+        kernel_size: int,
+        n_layers: int,
+        p_dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.n_layers = n_layers
+        self.p_dropout = p_dropout
+
+        self.drop = nn.Dropout(p_dropout)
+        self.convs_sep = nn.ModuleList()
+        self.convs_1x1 = nn.ModuleList()
+        self.norms_1 = nn.ModuleList()
+        self.norms_2 = nn.ModuleList()
+        for i in range(n_layers):
+            dilation = kernel_size**i
+            padding = (kernel_size * dilation - dilation) // 2
+            self.convs_sep.append(
+                nn.Conv1d(
+                    channels,
+                    channels,
+                    kernel_size,
+                    groups=channels,
+                    dilation=dilation,
+                    padding=padding,
+                )
+            )
+            self.convs_1x1.append(nn.Conv1d(channels, channels, 1))
+            self.norms_1.append(LayerNorm(channels))
+            self.norms_2.append(LayerNorm(channels))
+
+    def forward(
+        self: DDSConv,
+        x: torch.Tensor,
+        x_mask: torch.Tensor,
+        g: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if g is not None:
+            x = x + g
+        for i in range(self.n_layers):
+            y = self.convs_sep[i](x * x_mask)
+            y = self.norms_1[i](y)
+            y = nn.functional.gelu(y)
+            y = self.convs_1x1[i](y)
+            y = self.norms_2[i](y)
+            y = nn.functional.gelu(y)
+            y = self.drop(y)
+            x = x + y
+        return x * x_mask
+
+
+class WN(nn.Module):
+    def __init__(
+        self: WN,
+        hidden_channels: int,
+        kernel_size: int,
+        dilation_rate: int,
+        n_layers: int,
+        gin_channels: int = 0,
+        p_dropout: float = 0,
+    ) -> None:
+        super().__init__()
+        assert kernel_size % 2 == 1
+        self.hidden_channels = hidden_channels
+        self.kernel_size = (kernel_size,)
+        self.dilation_rate = dilation_rate
+        self.n_layers = n_layers
+        self.gin_channels = gin_channels
+        self.p_dropout = p_dropout
+
+        self.in_layers = nn.ModuleList()
+        self.res_skip_layers = nn.ModuleList()
+        self.drop = nn.Dropout(p_dropout)
+
+        if gin_channels != 0:
+            cond_layer = torch.nn.Conv1d(
+                gin_channels, 2 * hidden_channels * n_layers, 1
+            )
+            self.cond_layer = weight_norm(cond_layer, name="weight")
+
+        for i in range(n_layers):
+            dilation = dilation_rate**i
+            padding = int((kernel_size * dilation - dilation) / 2)
+            in_layer = torch.nn.Conv1d(
+                hidden_channels,
+                2 * hidden_channels,
+                kernel_size,
+                dilation=dilation,
+                padding=padding,
+            )
+            in_layer = weight_norm(in_layer, name="weight")
+            self.in_layers.append(in_layer)
+
+            # last one is not necessary
+            if i < n_layers - 1:
+                res_skip_channels = 2 * hidden_channels
+            else:
+                res_skip_channels = hidden_channels
+
+            res_skip_layer = nn.Conv1d(hidden_channels, res_skip_channels, 1)
+            res_skip_layer = weight_norm(res_skip_layer, name="weight")
+            self.res_skip_layers.append(res_skip_layer)
+
+    def forward(
+        self: WN,
+        x: torch.Tensor,
+        x_mask: torch.Tensor,
+        g: Optional[torch.Tensor] = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        output = torch.zeros_like(x)
+        n_channels_tensor = torch.IntTensor([self.hidden_channels])
+
+        if g is not None:
+            g = self.cond_layer(g)
+
+        for i in range(self.n_layers):
+            x_in = self.in_layers[i](x)
+            if g is not None:
+                cond_offset = i * 2 * self.hidden_channels
+                g_l = g[:, cond_offset : cond_offset + 2 * self.hidden_channels, :]
+            else:
+                g_l = torch.zeros_like(x_in)
+
+            acts = fused_add_tanh_sigmoid_multiply(x_in, g_l, n_channels_tensor)
+            acts = self.drop(acts)
+
+            res_skip_acts = self.res_skip_layers[i](acts)
+            if i < self.n_layers - 1:
+                res_acts = res_skip_acts[:, : self.hidden_channels, :]
+                x = (x + res_acts) * x_mask
+                output = output + res_skip_acts[:, self.hidden_channels :, :]
+            else:
+                output = output + res_skip_acts
+        return output * x_mask
+
+    def remove_weight_norm(self: WN) -> None:
+        if self.gin_channels != 0:
+            remove_weight_norm(self.cond_layer)
+        for layer in self.in_layers:
+            remove_weight_norm(layer)
+        for layer in self.res_skip_layers:
+            remove_weight_norm(layer)
+
+
+class ConvNeXtBlock(nn.Module):
+    """ConvNeXt Block adapted from https://github.com/facebookresearch/ConvNeXt
+    to 1D audio signal.
+
+    Args:
+        dim (int): Number of input channels.
+        intermediate_dim (int): Dimensionality of the intermediate layer.
+        scale_init_value (float, optional): Initial value for the layer
+            scale. None means no scaling. Defaults to None.
+    """
+
+    def __init__(
+        self: ConvNeXtBlock,
+        dim: int,
+        intermediate_dim: int,
+        kernel_size: int = 7,
+        dilation: int = 1,
+        scale_init_value: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.dwconv = nn.Conv1d(
+            dim,
+            dim,
+            kernel_size=kernel_size,
+            padding=(kernel_size - 1) * dilation // 2,
+            dilation=dilation,
+            groups=dim,
+        )  # depthwise conv
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.pwconv1 = nn.Linear(
+            dim, intermediate_dim
+        )  # pointwise/1x1 convs, implemented with linear layers
+        self.act = nn.GELU()
+        self.pwconv2 = nn.Linear(intermediate_dim, dim)
+        self.gamma = (
+            nn.Parameter(scale_init_value * torch.ones(dim), requires_grad=True)
+            if scale_init_value > 0
+            else None
+        )
+
+    def forward(
+        self: ConvNeXtBlock,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        residual = x  # (B, T, C)
+        x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
+        x = self.dwconv(x)
+        x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
+        x = self.norm(x)
+        x = self.pwconv1(x)
+        x = self.act(x)
+        x = self.pwconv2(x)
+        if self.gamma is not None:
+            x = self.gamma * x
+        x = residual + x  # (B, T, C)
+        return x
+
+
+class DilatedConvNeXtBlock(nn.Module):
+    """DilatedConvNeXt Block.
+
+    Args:
+        dim (int): Number of input channels.
+        intermediate_dim (int): Dimensionality of the intermediate layer.
+        dilation (int): Dilation rate for the depthwise convolution.
+        scale_init_value (float, optional): Initial value for the layer scale.
+            None means no scaling. Defaults to None.
+    """
+
+    def __init__(
+        self: DilatedConvNeXtBlock,
+        dim: int,
+        intermediate_dim: int,
+        kernel_size: int = 7,
+        dilation: int = 1,
+        scale_init_value: float = 0.0,
+        causal: bool = False,
+    ) -> None:
+        super().__init__()
+        if causal:
+            self.dwconv = CausalConv1d(
+                dim,
+                dim,
+                kernel_size=kernel_size,
+                padding=(kernel_size - 1) * dilation // 2,
+                dilation=dilation,
+                groups=dim,
+            )  # depthwise conv
+        else:
+            self.dwconv = nn.Conv1d(
+                dim,
+                dim,
+                kernel_size=kernel_size,
+                padding=(kernel_size - 1) * dilation // 2,
+                dilation=dilation,
+                groups=dim,
+            )  # depthwise conv
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.pwconv1 = nn.Linear(
+            dim, intermediate_dim
+        )  # pointwise/1x1 convs, implemented with linear layers
+        self.act = nn.GELU()
+        self.pwconv2 = nn.Linear(intermediate_dim, dim)
+        self.gamma = (
+            nn.Parameter(scale_init_value * torch.ones(dim), requires_grad=True)
+            if scale_init_value > 0
+            else None
+        )
+
+    def forward(
+        self: DilatedConvNeXtBlock,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        residual = x  # (B, T, C)
+        x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
+        x = self.dwconv(x)
+        x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
+        x = self.norm(x)
+        x = self.pwconv1(x)
+        x = self.act(x)
+        x = self.pwconv2(x)
+        if self.gamma is not None:
+            x = self.gamma * x
+        x = residual + x  # (B, T, C)
+        return x
+
+
+class CrossAttentionBlock(nn.Module):
+    def __init__(
+        self: CrossAttentionBlock,
+        dim: int,
+        output_dim: Optional[int] = None,
+        k_dim: Optional[int] = None,
+        v_dim: Optional[int] = None,
+        learnable_query_size: int = 0,
+        dropout_p: float = 0.0,
+        layer_norm: bool = False,
+    ) -> None:
+        super().__init__()
+        self.learnable_query: bool = learnable_query_size > 0
+        self.query_param: Optional[nn.Parameter] = None
+        self.q_proj: Optional[nn.Linear] = None
+
+        if self.learnable_query:
+            self.query_param = nn.Parameter(torch.randn(1, learnable_query_size, dim))
+        else:
+            self.q_proj = nn.Linear(dim, dim)
+        k_dim = k_dim or dim
+        v_dim = v_dim or dim
+        output_dim = output_dim or dim
+        self.k_proj: nn.Linear = nn.Linear(k_dim, dim)
+        self.v_proj: nn.Linear = nn.Linear(v_dim, output_dim)
+        self.dropout_p: float = dropout_p
+        self.layer_norm: nn.LayerNorm | None = nn.LayerNorm(output_dim) if layer_norm else None
+
+    def forward(
+        self: CrossAttentionBlock,
+        k: torch.Tensor,  # (B, T, C)
+        v: torch.Tensor,  # (B, T, C)
+        q: Optional[torch.Tensor] = None,  # (B, T, C_q) or None if learnable
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # 1. Compute query, key, value
+        if self.learnable_query:
+            batch_size = k.shape[0]
+            query = self.query_param.expand(batch_size, -1, -1)  # type: ignore  # (B, T_q, H)
+        elif q is not None:
+            query = self.q_proj(q)  # type: ignore  # (B, T_q, H)
+        else:
+            raise ValueError("Query must be provided if not learnable.")
+        key = self.k_proj(k)  # (B, T, H)
+        value = self.v_proj(v)  # (B, T, H_v)
+
+        # 2. Use the optimized PyTorch kernel (FlashAttention)
+        kwargs.update({"dropout_p": self.dropout_p if self.training else 0.0})
+        attn_out = nn.functional.scaled_dot_product_attention(
+            query,  # (B, T_q, H)
+            key,  # (B, T, H)
+            value,  # (B, T, H_v),
+            **kwargs,
+        )  # [(B, T_q, H) x (B, T, H)'] x (B, H_v, T) = (B, T_q, H_v)
+
+        if self.layer_norm is not None:
+            attn_out = self.layer_norm(attn_out)
+
+        return attn_out, query
