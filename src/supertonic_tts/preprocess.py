@@ -16,10 +16,9 @@ from typing import Callable, Iterable
 
 from .audio.vad import SileroVoiceActivityDetector
 from .audio import cache_norm_audio
+from .__version__ import __version__ as _version
 
 
-_DIR = Path(__file__).parent
-_VERSION = (_DIR / "VERSION").read_text(encoding="utf-8").strip()
 _LOGGER = logging.getLogger("supertonic_tts.preprocess")
 
 
@@ -145,7 +144,7 @@ def main() -> None:
                 "inference": {"n_steps": 10},
                 "num_speakers": len(speaker_counts),
                 "speaker_id_map": speaker_ids,
-                "model_version": _VERSION,
+                "model_version": _version,
             },
             config_file,
             ensure_ascii=False,
