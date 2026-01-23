@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from multiprocessing import JoinableQueue, Process, Queue
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Generator
 
 
 from .audio.vad import SileroVoiceActivityDetector
@@ -22,190 +22,21 @@ from .__version__ import __version__ as _version
 _LOGGER = logging.getLogger("supertonic_tts.preprocess")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--input-dir", required=True, help="Directory with audio dataset"
-    )
-    parser.add_argument(
-        "--output-dir",
-        required=True,
-        help="Directory to write output files for training",
-    )
-    parser.add_argument("--language", required=True, help="Language")
-    parser.add_argument(
-        "--sample-rate",
-        type=int,
-        required=True,
-        help="Target sample rate for voice (hertz)",
-    )
-    parser.add_argument(
-        "--dataset-format", choices=("ljspeech", "mycroft"), required=True
-    )
-    parser.add_argument("--cache-dir", help="Directory to cache processed audio files")
-    parser.add_argument("--max-workers", type=int)
-    parser.add_argument(
-        "--single-speaker", action="store_true", help="Force single speaker dataset"
-    )
-    parser.add_argument(
-        "--speaker-id", type=int, help="Add speaker id to single speaker dataset"
-    )
-    parser.add_argument(
-        "--text-casing",
-        choices=("ignore", "lower", "upper", "casefold"),
-        default="ignore",
-        help="Casing applied to utterance text",
-    )
-    #
-    parser.add_argument(
-        "--dataset-name",
-        help="Name of dataset to put in config (default: name of <ouput_dir>/../)",
-    )
-    parser.add_argument(
-        "--audio-quality",
-        help="Audio quality to put in config (default: name of <output_dir>)",
-    )
-    parser.add_argument(
-        "--skip-audio", action="store_true", help="Don't preprocess audio"
-    )
-    parser.add_argument(
-        "--debug", action="store_true", help="Print DEBUG messages to the console"
-    )
-    args = parser.parse_args()
-
-    if args.single_speaker and (args.speaker_id is not None):
-        _LOGGER.fatal("--single-speaker and --speaker-id cannot both be provided")
-        return
-
-    level = logging.DEBUG if args.debug else logging.INFO
-    logging.basicConfig(level=level)
-    logging.getLogger().setLevel(level)
-
-    # Prevent log spam
-    logging.getLogger("numba").setLevel(logging.WARNING)
-
-    # Convert to paths and create output directories
-    args.input_dir = Path(args.input_dir)
-    args.output_dir = Path(args.output_dir)
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-
-    args.cache_dir = (
-        Path(args.cache_dir)
-        if args.cache_dir
-        else args.output_dir / "cache" / str(args.sample_rate)
-    )
-    args.cache_dir.mkdir(parents=True, exist_ok=True)
-
-    if args.dataset_format == "mycroft":
-        make_dataset = mycroft_dataset
-    else:
-        make_dataset = ljspeech_dataset
-
-    # Count speakers
-    _LOGGER.debug("Counting number of speakers/utterances in the dataset")
-    speaker_counts: Counter[str] = Counter()
-    num_utterances = 0
-    for utt in make_dataset(args):
-        speaker = utt.speaker or ""
-        speaker_counts[speaker] += 1
-        num_utterances += 1
-
-    assert num_utterances > 0, "No utterances found"
-
-    is_multispeaker = len(speaker_counts) > 1
-    speaker_ids: dict[str, int] = {}
-
-    if is_multispeaker:
-        _LOGGER.info("%s speakers detected", len(speaker_counts))
-
-        # Assign speaker ids by most number of utterances first
-        for speaker_id, (speaker, _speaker_count) in enumerate(
-            speaker_counts.most_common()
-        ):
-            speaker_ids[speaker] = speaker_id
-    else:
-        _LOGGER.info("Single speaker dataset")
-
-    # Write config
-    audio_quality = args.audio_quality or args.output_dir.name
-    dataset_name = args.dataset_name or args.output_dir.parent.name
-
-    with open(args.output_dir / "config.json", "w", encoding="utf-8") as config_file:
-        json.dump(
-            {
-                "dataset": dataset_name,
-                "audio": {
-                    "sample_rate": args.sample_rate,
-                    "quality": audio_quality,
-                },
-                "language": {
-                    "code": args.language,
-                },
-                "inference": {"n_steps": 10},
-                "num_speakers": len(speaker_counts),
-                "speaker_id_map": speaker_ids,
-                "model_version": _version,
-            },
-            config_file,
-            ensure_ascii=False,
-            indent=4,
-        )
-    _LOGGER.info("Wrote dataset config")
-
-    if (args.max_workers is None) or (args.max_workers < 1):
-        args.max_workers = os.cpu_count()
-
-    assert args.max_workers is not None
-
-    batch_size = int(num_utterances / (args.max_workers * 2))
-    queue_in: Queue[Iterable[Utterance] | None] = JoinableQueue()
-    queue_out: Queue[Utterance | None] = Queue()
-
-    processes = [
-        Process(target=process_batch, args=(args, queue_in, queue_out))
-        for _ in range(args.max_workers)
-    ]
-    for proc in processes:
-        proc.start()
-
-    _LOGGER.info(
-        "Processing %s utterance(s) with %s worker(s)", num_utterances, args.max_workers
-    )
-    with open(args.output_dir / "dataset.jsonl", "w", encoding="utf-8") as dataset_file:
-        for utt_batch in batched(
-            make_dataset(args),
-            batch_size,
-        ):
-            queue_in.put(utt_batch)
-
-        _LOGGER.debug("Waiting for jobs to finish")
-        for _ in range(num_utterances):
-            utt = queue_out.get()
-            if utt is not None:
-                if utt.speaker is not None:
-                    utt.speaker_id = speaker_ids[utt.speaker]
-
-                utt_dict = dataclasses.asdict(utt)
-
-                # JSONL
-                json.dump(
-                    utt_dict,
-                    dataset_file,
-                    ensure_ascii=False,
-                    cls=PathEncoder,
-                )
-                print("", file=dataset_file)
-
-    # Signal workers to stop
-    for proc in processes:
-        queue_in.put(None)
-
-    # Wait for workers to stop
-    for proc in processes:
-        proc.join(timeout=1)
+@dataclass
+class DatasetItem:
+    text: str
+    audio_path: Path
+    speaker: str | None = None
+    speaker_id: int | None = None
+    audio_norm_path: Path | None = None
+    audio_spec_path: Path | None = None
 
 
-# -----------------------------------------------------------------------------
+class PathEncoder(json.JSONEncoder):
+    def default(self, o):
+        if isinstance(o, Path):
+            return str(o)
+        return super().default(o)
 
 
 class TextCasing:
@@ -223,6 +54,7 @@ class TextCasing:
         return self.casing(s)
 
 
+# Helper to process batch
 def process_batch(
     args: argparse.Namespace, queue_in: JoinableQueue, queue_out: Queue
 ):
@@ -231,25 +63,25 @@ def process_batch(
         silence_detector = SileroVoiceActivityDetector.load()
 
         while True:
-            utt_batch = queue_in.get()
-            if utt_batch is None:
+            item_batch = queue_in.get()
+            if item_batch is None:
                 break
 
-            for utt in utt_batch:
+            for item in item_batch:
                 try:
-                    utt.text = casing(utt.text)
+                    item.text = casing(item.text)
                     if not args.skip_audio:
-                        utt.audio_norm_path, utt.audio_spec_path = cache_norm_audio(
-                            utt.audio_path,
+                        item.audio_norm_path, item.audio_spec_path = cache_norm_audio(
+                            item.audio_path,
                             args.cache_dir,
                             silence_detector,
                             args.sample_rate,
                         )
-                    queue_out.put(utt)
+                    queue_out.put(item)
                 except TimeoutError:
-                    _LOGGER.error("Skipping utterance due to timeout: %s", utt)
+                    _LOGGER.error("Skipping dataset item due to timeout: %s", item)
                 except Exception:
-                    _LOGGER.exception("Failed to process utterance: %s", utt)
+                    _LOGGER.exception("Failed to process dataset item: %s", item)
                     queue_out.put(None)
 
             queue_in.task_done()
@@ -257,29 +89,8 @@ def process_batch(
         _LOGGER.exception("process_batch")
 
 
-# -----------------------------------------------------------------------------
-
-
-@dataclass
-class Utterance:
-    text: str
-    audio_path: Path
-    speaker: str | None = None
-    speaker_id: int | None = None
-    phonemes: list[str] | None = None
-    phoneme_ids: list[int] | None = None
-    audio_norm_path: Path | None = None
-    audio_spec_path: Path | None = None
-
-
-class PathEncoder(json.JSONEncoder):
-    def default(self, o):
-        if isinstance(o, Path):
-            return str(o)
-        return super().default(o)
-
-
-def ljspeech_dataset(args: argparse.Namespace) -> Iterable[Utterance]:
+# Helpers for loading dataset items
+def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
     dataset_dir = args.input_dir
     is_single_speaker = args.single_speaker
     speaker_id = args.speaker_id
@@ -329,12 +140,12 @@ def ljspeech_dataset(args: argparse.Namespace) -> Iterable[Utterance]:
                     _LOGGER.warning("Empty file: %s", wav_path)
                     continue
 
-            yield Utterance(
+            yield DatasetItem(
                 text=text, audio_path=wav_path, speaker=speaker, speaker_id=speaker_id
             )
 
 
-def mycroft_dataset(args: argparse.Namespace) -> Iterable[Utterance]:
+def mycroft_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
     dataset_dir = args.input_dir
     is_single_speaker = args.single_speaker
     skip_audio = args.skip_audio
@@ -349,7 +160,7 @@ def mycroft_dataset(args: argparse.Namespace) -> Iterable[Utterance]:
                 filename, text = row[0], row[1]
                 wav_path = metadata_path.parent / filename
                 if skip_audio or (wav_path.exists() and (wav_path.stat().st_size > 0)):
-                    yield Utterance(
+                    yield DatasetItem(
                         text=text,
                         audio_path=wav_path,
                         speaker=speaker,
@@ -358,10 +169,8 @@ def mycroft_dataset(args: argparse.Namespace) -> Iterable[Utterance]:
         speaker_id += 1
 
 
-# -----------------------------------------------------------------------------
-
-
-def batched(iterable, n):
+# Helper to slice an iterable
+def batched(iterable: Iterable, n: int) -> Generator[list]:
     "Batch data into lists of length n. The last batch may be shorter."
     # batched('ABCDEFG', 3) --> ABC DEF G
     if n < 1:
@@ -373,7 +182,189 @@ def batched(iterable, n):
         batch = list(itertools.islice(it, n))
 
 
-# -----------------------------------------------------------------------------
+# Main entry point
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--input-dir", required=True, help="Directory with audio dataset"
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Directory to write output files for training",
+    )
+    parser.add_argument("--language", required=True, help="Language")
+    parser.add_argument(
+        "--sample-rate",
+        type=int,
+        required=True,
+        help="Target sample rate for voice (hertz)",
+    )
+    parser.add_argument(
+        "--dataset-format", choices=("ljspeech", "mycroft"), required=True
+    )
+    parser.add_argument("--cache-dir", help="Directory to cache processed audio files")
+    parser.add_argument("--max-workers", type=int)
+    parser.add_argument(
+        "--single-speaker", action="store_true", help="Force single speaker dataset"
+    )
+    parser.add_argument(
+        "--speaker-id", type=int, help="Add speaker id to single speaker dataset"
+    )
+    parser.add_argument(
+        "--text-casing",
+        choices=("ignore", "lower", "upper", "casefold"),
+        default="ignore",
+        help="Casing applied to dataset item text",
+    )
+
+    parser.add_argument(
+        "--dataset-name",
+        help="Name of dataset to put in config (default: name of <ouput_dir>/../)",
+    )
+    parser.add_argument(
+        "--audio-quality",
+        help="Audio quality to put in config (default: name of <output_dir>)",
+    )
+    parser.add_argument(
+        "--skip-audio", action="store_true", help="Don't preprocess audio"
+    )
+    parser.add_argument(
+        "--debug", action="store_true", help="Print DEBUG messages to the console"
+    )
+    args = parser.parse_args()
+
+    if args.single_speaker and (args.speaker_id is not None):
+        _LOGGER.fatal("--single-speaker and --speaker-id cannot both be provided")
+        return
+
+    level = logging.DEBUG if args.debug else logging.INFO
+    logging.basicConfig(level=level)
+    logging.getLogger().setLevel(level)
+
+    # Prevent log spam
+    logging.getLogger("numba").setLevel(logging.WARNING)
+
+    # Convert to paths and create output directories
+    args.input_dir = Path(args.input_dir)
+    args.output_dir = Path(args.output_dir)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    args.cache_dir = (
+        Path(args.cache_dir)
+        if args.cache_dir
+        else args.output_dir / "cache" / str(args.sample_rate)
+    )
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.dataset_format == "mycroft":
+        make_dataset = mycroft_dataset
+    else:
+        make_dataset = ljspeech_dataset
+
+    # Count speakers
+    _LOGGER.debug("Counting number of speakers/items in the dataset")
+    speaker_counts: Counter[str] = Counter()
+    num_items = 0
+    for item in make_dataset(args):
+        speaker = item.speaker or ""
+        speaker_counts[speaker] += 1
+        num_items += 1
+
+    assert num_items > 0, "No items found"
+
+    is_multispeaker = len(speaker_counts) > 1
+    speaker_ids: dict[str, int] = {}
+
+    if is_multispeaker:
+        _LOGGER.info("%s speakers detected", len(speaker_counts))
+
+        # Assign speaker ids by most number of items first
+        for speaker_id, (speaker, _speaker_count) in enumerate(
+            speaker_counts.most_common()
+        ):
+            speaker_ids[speaker] = speaker_id
+    else:
+        _LOGGER.info("Single speaker dataset")
+
+    # Write config
+    audio_quality = args.audio_quality or args.output_dir.name
+    dataset_name = args.dataset_name or args.output_dir.parent.name
+
+    with open(args.output_dir / "config.json", "w", encoding="utf-8") as config_file:
+        json.dump(
+            {
+                "dataset": dataset_name,
+                "audio": {
+                    "sample_rate": args.sample_rate,
+                    "quality": audio_quality,
+                },
+                "language": {
+                    "code": args.language,
+                },
+                "inference": {"n_steps": 10},
+                "num_speakers": len(speaker_counts),
+                "speaker_id_map": speaker_ids,
+                "model_version": _version,
+            },
+            config_file,
+            ensure_ascii=False,
+            indent=4,
+        )
+    _LOGGER.info("Wrote dataset config")
+
+    if (args.max_workers is None) or (args.max_workers < 1):
+        args.max_workers = os.cpu_count()
+
+    assert args.max_workers is not None
+
+    batch_size = int(num_items / (args.max_workers * 2))
+    queue_in: Queue[Iterable[DatasetItem] | None] = JoinableQueue()
+    queue_out: Queue[DatasetItem | None] = Queue()
+
+    processes = [
+        Process(target=process_batch, args=(args, queue_in, queue_out))
+        for _ in range(args.max_workers)
+    ]
+    for proc in processes:
+        proc.start()
+
+    _LOGGER.info(
+        "Processing %s dataset items(s) with %s worker(s)", num_items, args.max_workers
+    )
+    with open(args.output_dir / "dataset.jsonl", "w", encoding="utf-8") as dataset_file:
+        for item_batch in batched(
+            make_dataset(args),
+            batch_size,
+        ):
+            queue_in.put(item_batch)
+
+        _LOGGER.debug("Waiting for jobs to finish")
+        for _ in range(num_items):
+            item = queue_out.get()
+            if item is not None:
+                if item.speaker is not None:
+                    item.speaker_id = speaker_ids[item.speaker]
+
+                item_dict = dataclasses.asdict(item)
+
+                # JSONL
+                json.dump(
+                    item_dict,
+                    dataset_file,
+                    ensure_ascii=False,
+                    cls=PathEncoder,
+                )
+                print("", file=dataset_file)
+
+    # Signal workers to stop
+    for proc in processes:
+        queue_in.put(None)
+
+    # Wait for workers to stop
+    for proc in processes:
+        proc.join(timeout=1)
+
 
 if __name__ == "__main__":
     main()
