@@ -1,6 +1,6 @@
 from __future__ import annotations
 from typing import Optional
-from src.ovos_tts.models.modules.components import (
+from supertonic_tts.models.modules.components import (
     CausalConv1d,
     ConvNeXtBlock,
     DilatedConvNeXtBlock,

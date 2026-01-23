@@ -2,8 +2,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from src.ovos_tts.models.modules.duration.encoders import DPReferenceEncoder, DPTextEncoder
-from src.ovos_tts.models.modules.duration.duration_estimator import DurationEstimator
+from supertonic_tts.models.modules.duration.encoders import DPReferenceEncoder, DPTextEncoder
+from supertonic_tts.models.modules.duration.duration_estimator import DurationEstimator
 
 
 class DurationPredictor(nn.Module):

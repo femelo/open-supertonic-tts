@@ -3,14 +3,14 @@ import torch
 from torch import nn
 import math
 
-from ovos_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
+from supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
     VectorFieldEstimator,
 )
-from ovos_tts.models.modules.text_to_latent_encoding.encoders import (
+from supertonic_tts.models.modules.text_to_latent_encoding.encoders import (
     ReferenceEncoder,
     TextEncoder,
 )
-from ovos_tts.models.modules.text_to_latent_encoding.batch_expander import BatchExpander
+from supertonic_tts.models.modules.text_to_latent_encoding.batch_expander import BatchExpander
 
 
 class SinPositionalEmbedder(nn.Module):

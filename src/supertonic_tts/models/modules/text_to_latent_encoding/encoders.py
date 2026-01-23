@@ -2,8 +2,8 @@ from __future__ import annotations
 import torch
 from torch import nn
 from typing import Optional
-from ovos_tts.models.modules.components import ConvNeXtBlock, CrossAttentionBlock
-from ovos_tts.models.modules.text_embedder import TextEmbedder
+from supertonic_tts.models.modules.components import ConvNeXtBlock, CrossAttentionBlock
+from supertonic_tts.models.modules.text_embedder import TextEmbedder
 
 
 class ReferenceEncoder(nn.Module):

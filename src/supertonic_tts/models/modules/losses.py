@@ -5,7 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 import torchaudio
 from transformers import AutoModel
-from ovos_tts.models.modules.discriminators import (
+from supertonic_tts.models.modules.discriminators import (
     MultiPeriodDiscriminator,
     MultiResolutionDiscriminator,
     WavLMDiscriminator,

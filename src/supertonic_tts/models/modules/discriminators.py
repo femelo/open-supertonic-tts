@@ -3,7 +3,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.nn.utils.parametrizations import spectral_norm, weight_norm
-from ovos_tts.models.modules.helpers import get_padding, mag_stft
+from supertonic_tts.models.modules.helpers import get_padding, mag_stft
 
 
 class SpectralDiscriminator(nn.Module):

@@ -2,7 +2,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from ovos_tts.models.modules.text_vectorizer import TextVectorizer
+from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 
 
 class TextEmbedder(nn.Module):

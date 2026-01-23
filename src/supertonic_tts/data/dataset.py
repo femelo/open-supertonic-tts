@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, IterableDataset, random_split
 
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechEncoder
 
-_LOGGER = logging.getLogger("ovos_tts.dataset")
+_LOGGER = logging.getLogger("supertonic_tts.dataset")
 
 
 @dataclass

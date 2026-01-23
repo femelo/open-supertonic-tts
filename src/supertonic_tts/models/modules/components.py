@@ -4,7 +4,7 @@ from typing import Any, Optional
 import torch
 from torch import nn
 from torch.nn.utils import remove_weight_norm, weight_norm
-from ovos_tts.models.modules.helpers import fused_add_tanh_sigmoid_multiply
+from supertonic_tts.models.modules.helpers import fused_add_tanh_sigmoid_multiply
 
 
 class LayerNorm(nn.Module):

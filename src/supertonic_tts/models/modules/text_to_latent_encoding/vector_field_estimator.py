@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Any, Optional
 import torch
 from torch import nn
-from ovos_tts.models.modules.components import (
+from supertonic_tts.models.modules.components import (
     DilatedConvNeXtBlock,
     ConvNeXtBlock,
     CrossAttentionBlock,

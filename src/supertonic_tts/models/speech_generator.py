@@ -4,9 +4,9 @@ import torch.nn as nn
 import random
 import math
 
-from ovos_tts.models.modules.duration.duration_prediction import DurationPredictor
-from ovos_tts.models.modules.text_to_latent_encoding.latent_encoder import LatentEncoder
-from ovos_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
+from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictor
+from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import LatentEncoder
+from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
 )
 

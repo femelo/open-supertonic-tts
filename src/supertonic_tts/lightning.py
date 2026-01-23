@@ -11,26 +11,26 @@ from pathlib import Path
 import torch
 import torch.nn as nn
 
-from ovos_tts.models.speech_generator import SpeechGenerator
-from ovos_tts.models.modules.speech_autoencoding.speech_autoencoder import (
+from supertonic_tts.models.speech_generator import SpeechGenerator
+from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
     SpeechEncoder,
     SpeechDecoder,
 )
-from ovos_tts.models.modules.discriminators import (
+from supertonic_tts.models.modules.discriminators import (
     MultiPeriodDiscriminator,
     MultiResolutionDiscriminator,
     WavLMDiscriminator,
 )
-from ovos_tts.models.modules.losses import (
+from supertonic_tts.models.modules.losses import (
     GeneratorLoss,
     DiscriminatorLoss,
     WavLMLoss,
     MultiResolutionSTFTLoss,
 )
-from ovos_tts.data.dataset import Batch
+from supertonic_tts.data.dataset import Batch
 
 
-_LOGGER = logging.getLogger("ovos_tts.lightning_model")
+_LOGGER = logging.getLogger("supertonic_tts.lightning")
 
 
 class SupertonicModel(lightning.LightningModule):
