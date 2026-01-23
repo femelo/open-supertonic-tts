@@ -1,8 +1,13 @@
+from __future__ import annotations
 import typing
 from pathlib import Path
 
 import numpy as np
 import onnxruntime
+
+
+_DIR = Path(__file__).parent
+_DEFAULT_VAD_ONNX = _DIR / "model" / "silero_vad.onnx"
 
 
 class SileroVoiceActivityDetector:
@@ -21,6 +26,11 @@ class SileroVoiceActivityDetector:
 
         self._h = np.zeros((2, 1, 64)).astype("float32")
         self._c = np.zeros((2, 1, 64)).astype("float32")
+
+    @staticmethod
+    def load(onnx_path: typing.Union[str, Path] = _DEFAULT_VAD_ONNX) -> SileroVoiceActivityDetector:
+        """Reload the ONNX model from disk."""
+        return SileroVoiceActivityDetector(onnx_path)
 
     def __call__(self, audio_array: np.ndarray, sample_rate: int = 16000):
         """Return probability of speech in audio [0-1].
