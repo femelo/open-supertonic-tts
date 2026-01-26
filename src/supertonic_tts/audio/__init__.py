@@ -4,17 +4,10 @@ from pathlib import Path
 import librosa
 import torch
 
-from piper_train.vits.mel_processing import spectrogram_torch
+from supertonic_tts.utils.mel_processing import spectrogram_torch
 
 from .trim import trim_silence
 from .vad import SileroVoiceActivityDetector
-
-_DIR = Path(__file__).parent
-
-
-def make_silence_detector() -> SileroVoiceActivityDetector:
-    silence_model = _DIR / "model" / "silero_vad.onnx"
-    return SileroVoiceActivityDetector(silence_model)
 
 
 def cache_norm_audio(

@@ -16,7 +16,7 @@ class SileroVoiceActivityDetector:
     https://github.com/snakers4/silero-vad
     """
 
-    def __init__(self, onnx_path: typing.Union[str, Path]):
+    def __init__(self: SileroVoiceActivityDetector, onnx_path: typing.Union[str, Path]) -> None:
         onnx_path = str(onnx_path)
 
         sess_options = onnxruntime.SessionOptions()
@@ -32,7 +32,7 @@ class SileroVoiceActivityDetector:
         """Reload the ONNX model from disk."""
         return SileroVoiceActivityDetector(onnx_path)
 
-    def __call__(self, audio_array: np.ndarray, sample_rate: int = 16000):
+    def __call__(self: SileroVoiceActivityDetector, audio_array: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
         """Return probability of speech in audio [0-1].
 
         Audio must be 16Khz 16-bit mono PCM.
