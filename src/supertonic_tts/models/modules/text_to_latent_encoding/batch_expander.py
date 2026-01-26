@@ -42,7 +42,7 @@ class BatchExpander(nn.Module):
             text_embed, self.e_factor, dim=0
         ).to(device)
         # Add unconditional samples with probability p_uncond
-        m_uncond = torch.rand(B, self.e_factor) < self.p_uncond
+        m_uncond = torch.rand(B * self.e_factor) < self.p_uncond
         if m_uncond.any():
             n_uncond = int(m_uncond.sum().item())
             lref_len = lref_embed.size(1)
