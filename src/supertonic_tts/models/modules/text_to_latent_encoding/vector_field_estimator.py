@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Optional
+from typing import Any
 import torch
 from torch import nn
 from supertonic_tts.models.modules.components import (
@@ -64,7 +64,7 @@ class VectorFieldBlock(nn.Module):
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
         cn_dilations: tuple[int, ...] = (1, 2, 4, 8),
-        cn_scale_init_value: Optional[float] = None,
+        cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
         n_layers = len(cn_dilations)
@@ -126,7 +126,7 @@ class VectorFieldEstimator(nn.Module):
         text_embed_dim: int = 128,
         n_vf_blocks: int = 4,
         n_cn_layers: int = 4,
-        cn_scale_init_value: Optional[float] = None,
+        cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
         self.linear1 = nn.Linear(dim, hidden_dim)

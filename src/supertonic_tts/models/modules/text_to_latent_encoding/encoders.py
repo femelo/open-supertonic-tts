@@ -1,7 +1,6 @@
 from __future__ import annotations
 import torch
 from torch import nn
-from typing import Optional
 from supertonic_tts.models.modules.components import ConvNeXtBlock, CrossAttentionBlock
 from supertonic_tts.models.modules.text_embedder import TextEmbedder
 
@@ -13,7 +12,7 @@ class ReferenceEncoder(nn.Module):
         hidden_dim: int = 128,
         intermediate_dim: int = 512,
         n_cn_layers: int = 6,
-        cn_scale_init_value: Optional[float] = None,
+        cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
         self.linear = nn.Linear(input_dim, hidden_dim)
@@ -51,7 +50,7 @@ class TextEncoder(nn.Module):
         hidden_dim: int = 128,
         intermediate_dim: int = 512,
         n_cn_layers: int = 6,
-        cn_scale_init_value: Optional[float] = None,
+        cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
         self.embedder = TextEmbedder(vocab_size=vocab_size, embed_dim=hidden_dim)

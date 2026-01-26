@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Optional
+from typing import Any
 
 import torch
 from torch import nn
@@ -151,7 +151,7 @@ class DDSConv(nn.Module):
         self: DDSConv,
         x: torch.Tensor,
         x_mask: torch.Tensor,
-        g: Optional[torch.Tensor] = None,
+        g: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if g is not None:
             x = x + g
@@ -223,7 +223,7 @@ class WN(nn.Module):
         self: WN,
         x: torch.Tensor,
         x_mask: torch.Tensor,
-        g: Optional[torch.Tensor] = None,
+        g: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         output = torch.zeros_like(x)
@@ -392,17 +392,17 @@ class CrossAttentionBlock(nn.Module):
     def __init__(
         self: CrossAttentionBlock,
         dim: int,
-        output_dim: Optional[int] = None,
-        k_dim: Optional[int] = None,
-        v_dim: Optional[int] = None,
+        output_dim: int | None = None,
+        k_dim: int | None = None,
+        v_dim: int | None = None,
         learnable_query_size: int = 0,
         dropout_p: float = 0.0,
         layer_norm: bool = False,
     ) -> None:
         super().__init__()
         self.learnable_query: bool = learnable_query_size > 0
-        self.query_param: Optional[nn.Parameter] = None
-        self.q_proj: Optional[nn.Linear] = None
+        self.query_param: nn.Parameter | None = None
+        self.q_proj: nn.Linear | None = None
 
         if self.learnable_query:
             self.query_param = nn.Parameter(torch.randn(1, learnable_query_size, dim))

@@ -1,5 +1,4 @@
 from __future__ import annotations
-from typing import Optional
 from supertonic_tts.models.modules.components import (
     CausalConv1d,
     ConvNeXtBlock,
@@ -22,7 +21,7 @@ class SpeechEncoder(nn.Module):
         output_dim (int): Output channels/features. Default 24.
         interm_dim (int): Intermediate dim in ConvNeXt blocks. Default 2048.
         cn_n_layers (int): Number of ConvNeXt blocks. Default 10.
-        scale_init_value (Optional[float]): Initial value for layer scaling.
+        scale_init_value (float | None): Initial value for layer scaling.
 
     Attributes:
         input_channels (int): Number of input channels.
@@ -46,7 +45,7 @@ class SpeechEncoder(nn.Module):
         output_dim: int = 24,
         interm_dim: int = 2048,
         cn_n_layers: int = 10,
-        scale_init_value: Optional[float] = None,
+        scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
         self.input_channels = input_channels
@@ -106,7 +105,7 @@ class SpeechDecoder(nn.Module):
         interm_dim (int, optional): Intermediate feature dim. Default 2048.
         cn_dilations (tuple[int, ...], optional): Dilations for
             DilatedConvNeXtBlock layers. Default (1, 2, 4, 1, 2, 4, 1, 1, 1, 1).
-        scale_init_value (Optional[float], optional): Initial value for
+        scale_init_value (float | None, optional): Initial value for
             layer scale. If None, set to 1/cn_n_layers.
 
     Attributes:
@@ -133,7 +132,7 @@ class SpeechDecoder(nn.Module):
         output_dim: int = 512,
         interm_dim: int = 2048,
         cn_dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4, 1, 1, 1, 1),
-        scale_init_value: Optional[float] = None,
+        scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
         self.input_channels = input_channels
