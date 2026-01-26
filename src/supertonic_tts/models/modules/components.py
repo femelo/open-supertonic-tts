@@ -420,7 +420,8 @@ class CrossAttentionBlock(nn.Module):
         self: CrossAttentionBlock,
         k: torch.Tensor,  # (B, T, C)
         v: torch.Tensor,  # (B, T, C)
-        q: Optional[torch.Tensor] = None,  # (B, T, C_q) or None if learnable
+        q: torch.Tensor | None = None,  # (B, T, C_q) or None if learnable
+        attn_mask: torch.Tensor | None = None,  # (B, T_q, T) or None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # 1. Compute query, key, value
@@ -440,6 +441,7 @@ class CrossAttentionBlock(nn.Module):
             query,  # (B, T_q, H)
             key,  # (B, T, H)
             value,  # (B, T, H_v),
+            attn_mask=attn_mask,
             **kwargs,
         )  # [(B, T_q, H) x (B, T, H)'] x (B, H_v, T) = (B, T_q, H_v)
 
