@@ -11,7 +11,11 @@ import torch
 from torch import Tensor
 from torch.utils.data import DataLoader, IterableDataset, random_split
 
-from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechEncoder
+from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
+    SpeechEncoder,
+)
+from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
+
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
 
@@ -22,6 +26,7 @@ class Utterance:
     audio_path: Path
     spect_path: Path
     text: str | None = None
+    speaker_id: int | None = None
 
 
 @dataclass
@@ -30,6 +35,7 @@ class TensorfiedUtterance:
     spectrogram: Tensor
     audio_norm: Tensor
     text: str | None = None
+    speaker_id: Tensor | None = None
 
     @property
     def spect_length(self) -> int:
@@ -40,8 +46,10 @@ class TensorfiedUtterance:
 class Batch:
     token_sequence: Tensor
     token_seq_length: Tensor
-    spectrogram: Tensor
-    audio: Tensor
+    spect_sequence: Tensor
+    spect_seq_length: Tensor
+    audio_sequence: Tensor
+    audio_seq_length: Tensor
     latent_sequence: Tensor | None
     latent_seq_length: Tensor | None
 
@@ -69,10 +77,13 @@ class UtteranceDataset(IterableDataset):
     def __getitem__(self: UtteranceDataset, idx: int) -> TensorfiedUtterance:
         utt: Utterance = self.utterances[idx]
         return TensorfiedUtterance(
-            token_sequence=Tensor(utt.token_sequence).to(torch.int32),
+            token_sequence=Tensor(utt.token_sequence).to(torch.int64),
             audio_norm=torch.load(utt.audio_path),
             spectrogram=torch.load(utt.spect_path),
             text=utt.text,
+            speaker_id=Tensor([utt.speaker_id]).to(torch.int64)
+            if utt.speaker_id
+            else None,
         )
 
     def __iter__(self: UtteranceDataset) -> Iterator[Utterance]:
@@ -115,10 +126,13 @@ class UtteranceDataset(IterableDataset):
     def load_utterance(line: str) -> Utterance:
         utt_dict: dict[str, Any] = json.loads(line)
         return Utterance(
-            token_sequence=utt_dict["token_sequence"],
+            token_sequence=TextVectorizer.tokenize_str(
+                utt_dict["text"], return_tensor=False
+            ),  # type: ignore
             audio_path=Path(utt_dict["audio_path"]),
             spect_path=Path(utt_dict["spect_path"]),
             text=utt_dict.get("text", None),
+            speaker_id=utt_dict.get("speaker_id", None),
         )
 
 
@@ -164,15 +178,14 @@ class UtteranceCollate:
 
         # Create padded tensors
         token_seq_padded = torch.zeros(
-            n_utterances, max_token_length, dtype=torch.int32
+            n_utterances, max_token_length, dtype=torch.int64
         )
-        spectrogram_padded = torch.zeros(
-            n_utterances, num_mels, max_spect_length, dtype=torch.int32
-        )
-        audio_padded = torch.zeros(n_utterances, 1, max_audio_length, dtype=torch.int32)
+        spect_seq_padded = torch.zeros(n_utterances, num_mels, max_spect_length)
+        audio_padded = torch.zeros(n_utterances, 1, max_audio_length)
 
         token_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
         spect_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
+        audio_length = torch.zeros(n_utterances, dtype=torch.int32)
 
         # Sort by decreasing spectrogram length
         sorted_utterances = sorted(
@@ -187,22 +200,25 @@ class UtteranceCollate:
             token_seq_padded[utt_idx, :token_seq_len] = utt.token_sequence
             token_seq_length[utt_idx] = token_seq_len
 
-            spectrogram_padded[utt_idx, :, :spect_len] = utt.spectrogram
+            spect_seq_padded[utt_idx, :, :spect_len] = utt.spectrogram
             spect_seq_length[utt_idx] = spect_len
 
             audio_padded[utt_idx, :, :audio_len] = utt.audio_norm
+            audio_length[utt_idx] = audio_len
 
         latent_sequence: Tensor | None = None
         latent_seq_length: Tensor | None = None
         if self.encoder is not None:
-            latent_sequence = self.encoder.encode(spectrogram_padded)
+            latent_sequence = self.encoder.encode(spect_seq_padded)
             latent_seq_length = spect_seq_length
 
         return Batch(
             token_sequence=token_seq_padded,
             token_seq_length=token_seq_length,
-            spectrogram=spectrogram_padded,
-            audio=audio_padded,
+            spect_sequence=spect_seq_padded,
+            spect_seq_length=spect_seq_length,
+            audio_sequence=audio_padded,
+            audio_seq_length=audio_length,
             latent_sequence=latent_sequence,
             latent_seq_length=latent_seq_length,
         )

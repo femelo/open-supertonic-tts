@@ -8,12 +8,13 @@ class TextVectorizer:
     offset: int = 1  # reserve 0 for padding
 
     @staticmethod
-    def tokenize_str(text: str) -> torch.Tensor:
-        token_seq = torch.tensor(
-            list(text.encode("utf-8")),
-            dtype=torch.int64,
-        ) + TextVectorizer.offset
-        return token_seq  # (T, )
+    def tokenize_str(text: str, return_tensor: bool = True) -> list[int] | torch.Tensor:
+        token_lst: list[int] = list(
+            map(lambda idx: idx + TextVectorizer.offset, list(text.encode("utf-8")))
+        )
+        if return_tensor:
+            return torch.tensor(token_lst, dtype=torch.int64)  # (T, )
+        return token_lst  # list[int]
 
     @staticmethod
     def tokenize(

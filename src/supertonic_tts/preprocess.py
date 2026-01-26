@@ -25,11 +25,11 @@ _LOGGER = logging.getLogger("supertonic_tts.preprocess")
 @dataclass
 class DatasetItem:
     text: str
-    audio_path: Path
+    input_wave_path: Path
     speaker: str | None = None
     speaker_id: int | None = None
-    audio_norm_path: Path | None = None
-    audio_spec_path: Path | None = None
+    audio_path: Path | None = None
+    spect_path: Path | None = None
 
 
 class PathEncoder(json.JSONEncoder):
@@ -55,9 +55,7 @@ class TextCasing:
 
 
 # Helper to process batch
-def process_batch(
-    args: argparse.Namespace, queue_in: JoinableQueue, queue_out: Queue
-):
+def process_batch(args: argparse.Namespace, queue_in: JoinableQueue, queue_out: Queue):
     try:
         casing = TextCasing(args.text_casing)
         silence_detector = SileroVoiceActivityDetector.load()
@@ -71,8 +69,8 @@ def process_batch(
                 try:
                     item.text = casing(item.text)
                     if not args.skip_audio:
-                        item.audio_norm_path, item.audio_spec_path = cache_norm_audio(
-                            item.audio_path,
+                        item.audio_path, item.spect_path = cache_norm_audio(
+                            item.input_wave_path,
                             args.cache_dir,
                             silence_detector,
                             args.sample_rate,
@@ -141,7 +139,10 @@ def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
                     continue
 
             yield DatasetItem(
-                text=text, audio_path=wav_path, speaker=speaker, speaker_id=speaker_id
+                text=text,
+                input_wave_path=wav_path,
+                speaker=speaker,
+                speaker_id=speaker_id,
             )
 
 
@@ -162,7 +163,7 @@ def mycroft_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
                 if skip_audio or (wav_path.exists() and (wav_path.stat().st_size > 0)):
                     yield DatasetItem(
                         text=text,
-                        audio_path=wav_path,
+                        input_wave_path=wav_path,
                         speaker=speaker,
                         speaker_id=speaker_id if not is_single_speaker else None,
                     )

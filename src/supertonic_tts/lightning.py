@@ -344,12 +344,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self.decoder.save(decoder_path)
 
     def forward(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
-        x_speech = batch.audio
+        x_speech = batch.audio_sequence
         x_latent_hat = self.encoder.encode(x_speech)
         return x_latent_hat
 
     def training_step_g(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
-        x_speech = batch.audio
+        x_speech = batch.audio_sequence
         x_latent_hat = self.encoder(x_speech)
         x_speech_hat = self.decoder(x_latent_hat)
 
@@ -396,7 +396,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
 
     def training_step_d(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
         # Discrimination training step
-        x_speech = batch.audio
+        x_speech = batch.audio_sequence
         # From training_step_g
         if (
             self._x_speech_hat is None
