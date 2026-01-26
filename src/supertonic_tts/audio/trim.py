@@ -1,6 +1,6 @@
 import numpy as np
 
-from .vad import SileroVoiceActivityDetector
+from supertonic_tts.audio.vad import SileroVoiceActivityDetector
 
 
 def trim_silence(

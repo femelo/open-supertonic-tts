@@ -6,8 +6,8 @@ import torch
 
 from supertonic_tts.utils.mel_processing import spectrogram_torch
 
-from .trim import trim_silence
-from .vad import SileroVoiceActivityDetector
+from supertonic_tts.audio.trim import trim_silence
+from supertonic_tts.audio.vad import SileroVoiceActivityDetector
 
 
 def cache_norm_audio(

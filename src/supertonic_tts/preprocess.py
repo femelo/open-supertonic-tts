@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Callable, Iterable, Generator
 
 
-from .audio.vad import SileroVoiceActivityDetector
-from .audio import cache_norm_audio
-from .__version__ import __version__ as _version
+from supertonic_tts.audio.vad import SileroVoiceActivityDetector
+from supertonic_tts.audio import cache_norm_audio
+from supertonic_tts.__version__ import __version__ as _version
 
 
 _LOGGER = logging.getLogger("supertonic_tts.preprocess")
