@@ -104,17 +104,18 @@ class LatentEncoder(nn.Module):
         x_txt: torch.Tensor,
         x_len: int,
         batch_sz: int | None = None,
+        text_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lref_embed = self.ref_encoder(x_ref)
-        text_embed = self.txt_encoder(x_txt, lref_embed)
+        text_embed = self.txt_encoder(x_txt, lref_embed, text_mask=text_mask)
         time_embed = self.time_embed(x_len, batch_sz)
         return lref_embed, text_embed, time_embed
 
     def forward(
-        self: LatentEncoder, x_ref: torch.Tensor, x_txt: torch.Tensor, x_lat: torch.Tensor,
+        self: LatentEncoder, x_ref: torch.Tensor, x_txt: torch.Tensor, x_lat: torch.Tensor, text_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _C = x_lat.size()
-        lref_embed, text_embed, time_embed = self.encode_condition(x_ref, x_txt, T, B)
+        lref_embed, text_embed, time_embed = self.encode_condition(x_ref, x_txt, T, B, text_mask=text_mask)
         x_sample, dx_sample, time_embed_sample, lref_embed_sample, text_embed_sample = (
             self.bat_expander.sample(x_lat, time_embed, lref_embed, text_embed)
         )
@@ -123,6 +124,7 @@ class LatentEncoder(nn.Module):
             time_embed=time_embed_sample,
             text_embed=text_embed_sample,
             lref_embed=lref_embed_sample,
+            text_mask=text_mask,
         )
         return v_hat, dx_sample
 
@@ -132,10 +134,11 @@ class LatentEncoder(nn.Module):
         x_txt: torch.Tensor,
         x_len: int,
         n_steps: int = 10,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         with torch.no_grad():
             lref_embed, text_embed, time_embed = self.encode_condition(
-                x_ref, x_txt, x_len
+                x_ref, x_txt, x_len, text_mask=text_mask
             )
             # Sample noisy state at t=0
             x = torch.randn((1, x_len, x_ref.size(-1)), device=x_ref.device)
@@ -148,5 +151,6 @@ class LatentEncoder(nn.Module):
                     time_embed=time_embed,
                     text_embed=text_embed,
                     lref_embed=lref_embed,
+                    text_mask=text_mask,
                 )
         return x.squeeze(0)

@@ -164,20 +164,20 @@ class TextVectorizer:
             "Text sequence and language sequence must have the same length"
         )
 
-        index_seq = [self.tokenize_str(t, l) for t, l in zip(text_seq, lang_seq)]
+        index_seq = [self.tokenize_str(txt, lng) for txt, lng in zip(text_seq, lang_seq)]
 
-        max_len_ = max([idx.size(0) for idx in index_seq]) if index_seq else 0
+        max_len_ = max([idx.size(0) for idx in index_seq]) if index_seq else 0  # type: ignore
         out_len = min(max_len_, max_len) if truncate else max_len_
 
         if padding:
             index_seq = [
-                nn.functional.pad(x, (0, max(0, out_len - x.size(0))))[:out_len]
+                nn.functional.pad(x, (0, max(0, out_len - x.size(0))))[:out_len]  # type: ignore
                 for x in index_seq
             ]
         elif truncate:
             index_seq = [x[:out_len] for x in index_seq]
 
-        return torch.stack(index_seq, dim=0)  # (B, T)
+        return torch.stack(index_seq, dim=0)  # (B, T)  # type: ignore
 
     def vectorize_str(self, index_seq: torch.Tensor) -> torch.Tensor:
         # index_seq: (T,)
@@ -206,6 +206,22 @@ class TextVectorizer:
         ]
         return torch.stack(vector_seq, dim=0)  # (B, T, C)
 
+    def length_to_mask(self, lengths: torch.Tensor, max_len: Optional[int] = None) -> torch.Tensor:
+        """
+        Convert lengths to binary mask.
+
+        Args:
+            lengths: (B,)
+            max_len: int
+
+        Returns:
+            mask: (B, 1, max_len)
+        """
+        max_len = max_len or int(lengths.max().item())
+        ids = torch.arange(0, max_len, device=lengths.device)
+        mask = (ids < lengths.unsqueeze(1)).float()
+        return mask.unsqueeze(1)
+
     def process(
         self,
         text_seq: list[str],
@@ -213,12 +229,16 @@ class TextVectorizer:
         truncate: bool = True,
         padding: bool = True,
         max_len: int = 1024,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # Combines tokenization (text -> indices)
-        return self.tokenize(
+        indices = self.tokenize(
             text_seq,
             lang_seq=lang_seq,
             truncate=truncate,
             padding=padding,
             max_len=max_len,
         )
+        # Derive lengths from indices (non-zero counts)
+        lengths = (indices > 0).sum(dim=1)
+        mask = self.length_to_mask(lengths, max_len=indices.size(1))
+        return indices, mask

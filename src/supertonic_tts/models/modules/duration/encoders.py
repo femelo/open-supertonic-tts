@@ -86,18 +86,44 @@ class DPTextEncoder(nn.Module):
     def forward(
         self: DPTextEncoder,
         txt_seq: torch.Tensor,  # vectorized text (B, T, C)
+        text_mask: torch.Tensor | None = None, # (B, 1, T)
     ) -> torch.Tensor:
         x = self.embedder(txt_seq)
 
         for conv_block in self.cn_layers:
             x = conv_block(x)
+        
+        if text_mask is not None:
+            x = x * text_mask.transpose(1, 2)
 
         # Append utterance token
         batch_size = x.size(0)
         utt_token_expanded = self.utt_token.reshape(1, 1, -1).expand(batch_size, -1, -1)
         x = torch.cat((utt_token_expanded, x), dim=1)  # (B, T + 1, D)
 
-        x, _ = self.self_attn(q=x, k=x, v=x)
+        if text_mask is not None:
+             # attn_mask should be (B, T_q, T_k)
+             # q has T+1 tokens (1 utt token + T text tokens)
+             # k has T+1 tokens
+             # We want to mask the padding tokens in k.
+             # text_mask is (B, 1, T). 1 means valid, 0 means pad.
+             # attn_mask expects 0 for valid, -inf (or True for bool mask) for pad.
+             
+             # Create a mask of size (B, T+1) where the first token is always valid
+             # Use float mask for compatibility with SDPA or bool mask for MHA
+             full_mask = torch.ones((batch_size, x.size(1)), device=x.device)
+             full_mask[:, 1:] = text_mask.squeeze(1)
+             
+             # MHA attn_mask: (B * num_heads, T_q, T_k) or (B, T_q, T_k)
+             # If we want to mask keys, we can use key_padding_mask (B, T_k)
+             # or attn_mask (B, T_q, T_k). 
+             # Let's use key_padding_mask which is simpler.
+             # key_padding_mask: (B, T_k). True means masked.
+             key_padding_mask = full_mask == 0
+        else:
+             key_padding_mask = None
+
+        x, _ = self.self_attn(q=x, k=x, v=x, key_padding_mask=key_padding_mask)
         y = self.linear(x[:, 0, :])  # (B, D=64)
 
         return y

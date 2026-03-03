@@ -76,15 +76,34 @@ class TextEncoder(nn.Module):
         self: TextEncoder,
         txt_seq: torch.Tensor,    # (B, T, C)
         ref_embed: torch.Tensor,  # (B, T_ref=50, C_ref=128)
+        text_mask: torch.Tensor | None = None, # (B, 1, T)
     ) -> torch.Tensor:
         x = self.embedder(txt_seq)
 
         for conv_block in self.cn_layers:
             x = conv_block(x)
+        
+        if text_mask is not None:
+             x = x * text_mask.transpose(1, 2)
 
-        x, _ = self.self_attn(q=x, k=x, v=x)
+        if text_mask is not None:
+             # key_padding_mask: (B, T). True means masked.
+             key_padding_mask = text_mask.squeeze(1) == 0
+             # attn_mask for cross_attn1/2: (B, T_q, T_k)
+             # q is x (T tokens), k is ref_embed (always valid 50 tokens)
+             # So we don't need attn_mask for cross_attn unless we mask q.
+             # In helper.py, text_mask is used in text_encoder.
+        else:
+             key_padding_mask = None
+
+        x_attn, _ = self.self_attn(q=x, k=x, v=x, key_padding_mask=key_padding_mask)
+        x = x + x_attn # residual as per typical transformer block
+        
         y, _ = self.cross_attn1(k=ref_embed, v=ref_embed, q=x)
         y, _ = self.cross_attn2(k=ref_embed, v=ref_embed, q=y + x)
         y += x
+
+        if text_mask is not None:
+            y = y * text_mask.transpose(1, 2)
 
         return y

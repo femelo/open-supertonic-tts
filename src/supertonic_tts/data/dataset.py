@@ -47,6 +47,7 @@ class TensorfiedUtterance:
 class Batch:
     token_sequence: Tensor
     token_seq_length: Tensor
+    token_seq_mask: Tensor
     spect_sequence: Tensor
     spect_seq_length: Tensor
     audio_sequence: Tensor
@@ -207,6 +208,9 @@ class UtteranceCollate:
             audio_padded[utt_idx, :, :audio_len] = utt.audio_norm
             audio_length[utt_idx] = audio_len
 
+        # Generate token sequence mask (B, 1, T)
+        token_seq_mask = _VECTORIZER.length_to_mask(token_seq_length, max_len=max_token_length)
+
         latent_sequence: Tensor | None = None
         latent_seq_length: Tensor | None = None
         if self.encoder is not None:
@@ -216,6 +220,7 @@ class UtteranceCollate:
         return Batch(
             token_sequence=token_seq_padded,
             token_seq_length=token_seq_length,
+            token_seq_mask=token_seq_mask,
             spect_sequence=spect_seq_padded,
             spect_seq_length=spect_seq_length,
             audio_sequence=audio_padded,

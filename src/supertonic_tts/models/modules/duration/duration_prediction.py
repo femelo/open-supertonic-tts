@@ -37,14 +37,14 @@ class DurationPredictor(nn.Module):
         self.estimator: DurationEstimator = DurationEstimator(embed_dim=hidden_dim)
 
     def predict(
-        self: DurationPredictor, x_ref: torch.Tensor, x_txt: torch.Tensor
+        self: DurationPredictor, x_ref: torch.Tensor, x_txt: torch.Tensor, text_mask: torch.Tensor | None = None
     ) -> torch.Tensor:
-        return self(x_ref, x_txt).int()  # (B,)
+        return self(x_ref, x_txt, text_mask=text_mask).int()  # (B,)
 
     def forward(
-        self: DurationPredictor, x_ref: torch.Tensor, x_txt: torch.Tensor
+        self: DurationPredictor, x_ref: torch.Tensor, x_txt: torch.Tensor, text_mask: torch.Tensor | None = None
     ) -> torch.Tensor:
         ref_embed = self.ref_encoder(x_ref)
-        utt_embed = self.utt_encoder(x_txt)
+        utt_embed = self.utt_encoder(x_txt, text_mask=text_mask)
         duration_pred = self.estimator(ref_embed, utt_embed)
         return duration_pred  # (B,)

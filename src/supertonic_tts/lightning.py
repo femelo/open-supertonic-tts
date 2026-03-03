@@ -137,11 +137,13 @@ class SupertonicModel(lightning.LightningModule):
         x_txt: torch.Tensor,
         x_ref: torch.Tensor | None = None,
         n_steps: int = 10,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.predict_step(
             x_txt,
             x_ref=x_ref,
             n_steps=n_steps,
+            text_mask=text_mask,
         )
 
     def predict_step(
@@ -149,6 +151,7 @@ class SupertonicModel(lightning.LightningModule):
         x_txt: torch.Tensor,
         x_ref: torch.Tensor | None = None,
         n_steps: int = 10,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.speech_decoder is None:
             raise AttributeError("Speech decoder not loaded.")
@@ -157,6 +160,7 @@ class SupertonicModel(lightning.LightningModule):
                 x_txt,
                 x_ref=x_ref,
                 n_steps=n_steps,
+                text_mask=text_mask,
             )
             audio = self.speech_decoder(x_lat_hat)
         return audio
@@ -165,9 +169,10 @@ class SupertonicModel(lightning.LightningModule):
         self: SupertonicModel, batch: Batch
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_txt = batch.token_sequence
+        x_mask = batch.token_seq_mask
         y_lat = batch.latent_sequence
         y_len = batch.latent_seq_length
-        v_hat, dx_t, x_len = self.generator(x_txt, y_lat)
+        v_hat, dx_t, x_len = self.generator(x_txt, y_lat, text_mask=x_mask)
 
         with torch.autocast(self.device.type, enabled=False):
             loss_duration = self.duration_loss(y_len, x_len)
@@ -188,7 +193,8 @@ class SupertonicModel(lightning.LightningModule):
         if self.logger is not None and isinstance(self.logger, WandbLogger):
             # Generate audio examples
             x_txt = batch.token_sequence
-            batch_test_audio = self.predict(x_txt).detach()
+            x_mask = batch.token_seq_mask
+            batch_test_audio = self.predict(x_txt, text_mask=x_mask).detach()
 
             # Log audio to WandB
             items = []

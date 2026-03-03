@@ -3,6 +3,7 @@ import torch
 import torch.nn as nn
 import random
 import math
+from pathlib import Path
 
 from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictor
 from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import LatentEncoder
@@ -138,15 +139,15 @@ class SpeechGenerator(nn.Module):
         load_speech_generator_from_onnx(self, onnx_dir)
 
     def forward(
-        self: SpeechGenerator, x_txt: torch.Tensor, x_lat: torch.Tensor
+        self: SpeechGenerator, x_txt: torch.Tensor, x_lat: torch.Tensor, text_mask: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, ...]:
         device = x_lat.device
         x_lat = self.lat_compressor(x_lat)  # B, T, C
         mask = self.sample_mask(x_lat.size(1))
         mask = mask.to(device)
         x_ref = x_lat[:, mask, :]
-        x_len = self.dur_predictor(x_ref, x_txt)
-        v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat)
+        x_len = self.dur_predictor(x_ref, x_txt, text_mask=text_mask)
+        v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat, text_mask=text_mask)
         mask = torch.logical_not(mask)
         return v_hat[:, mask, :], dx_t[:, mask, :], x_len
 
@@ -155,12 +156,14 @@ class SpeechGenerator(nn.Module):
         x_txt: torch.Tensor,
         x_ref: torch.Tensor | None = None,
         n_steps: int = 10,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_ref = x_ref or self.x_ref
         assert x_ref is not None
-        x_ref = x_ref[None, :, :]
+        if x_ref.ndim == 2:
+            x_ref = x_ref[None, :, :]
         with torch.no_grad():
-            x_len = self.dur_predictor.predict(x_ref, x_txt)
+            x_len = self.dur_predictor.predict(x_ref, x_txt, text_mask=text_mask)
             max_batch_len = math.ceil(x_len.max().item() / self.lat_compressor.compression_factor)
             max_len = max_batch_len * self.lat_compressor.compression_factor
             mask = torch.stack(
@@ -170,6 +173,6 @@ class SpeechGenerator(nn.Module):
                     ) for item_len in x_len.tolist()
                 ], dim=0
             )[:, :, None].to(x_txt.device)
-            x_lat_hat = self.lat_encoder.predict(x_ref, x_txt, max_batch_len, n_steps=n_steps)
+            x_lat_hat = self.lat_encoder.predict(x_ref, x_txt, max_batch_len, n_steps=n_steps, text_mask=text_mask)
             x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
         return x_lat_hat * mask

@@ -32,8 +32,18 @@ class TextConditioningBlock(nn.Module):
         self: TextConditioningBlock,
         x: torch.Tensor,
         text_embed: torch.Tensor,  # (B, T, C=128)
+        text_mask: torch.Tensor | None = None, # (B, 1, T)
     ) -> torch.Tensor:
-        y, _ = self.cross_attn1(k=text_embed, v=text_embed, q=x)
+        # text_mask is (B, 1, T). 1 means valid, 0 means pad.
+        # SDPA attn_mask should be (B, 1, T_q, T_k) or (B, T_q, T_k)
+        # q is x (B, T_lat, C), k is text_embed (B, T_txt, C)
+        if text_mask is not None:
+             # attn_mask: (B, 1, 1, T_txt) for SDPA to mask keys
+             attn_mask = text_mask.unsqueeze(2) # (B, 1, 1, T_txt)
+        else:
+             attn_mask = None
+             
+        y, _ = self.cross_attn1(k=text_embed, v=text_embed, q=x, attn_mask=attn_mask)
         y += x
         return y
 
@@ -104,12 +114,13 @@ class VectorFieldBlock(nn.Module):
         time_embed: torch.Tensor,
         text_embed: torch.Tensor,
         lref_embed: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for conv_block in self.dl_cn_layers:
             x = conv_block(x)
         x = self.time_cond(x, time_embed)
         x = self.conv_next1(x)
-        x = self.text_cond(x, text_embed)
+        x = self.text_cond(x, text_embed, text_mask=text_mask)
         x = self.conv_next2(x)
         x = self.ref_cond(x, lref_embed)
         return x
@@ -163,10 +174,11 @@ class VectorFieldEstimator(nn.Module):
         time_embed: torch.Tensor,
         text_embed: torch.Tensor,
         lref_embed: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x = self.linear1(x)
         for block in self.vector_field:
-            x = block(x, time_embed, text_embed, lref_embed)
+            x = block(x, time_embed, text_embed, lref_embed, text_mask=text_mask)
         for conv_block in self.cn_layers:
             x = conv_block(x)
         v = self.linear2(x)
@@ -177,7 +189,7 @@ class VectorFieldEstimator(nn.Module):
         x_t: torch.Tensor,  # (B, T, C) or scalar
         t_i: torch.Tensor,  # (B, T, C) or scalar
         t_f: torch.Tensor | None = None,  # (B, T, C)
-        **cond_vars: Any,  # time_embed, text_embed, lref_embed
+        **cond_vars: Any,  # time_embed, text_embed, lref_embed, text_mask
     ) -> torch.Tensor:
         if t_i.ndim == 0:
             t_i = t_i.view(1, 1, 1)
