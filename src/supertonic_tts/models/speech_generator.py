@@ -12,6 +12,43 @@ from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor i
 
 
 class SpeechGenerator(nn.Module):
+    @staticmethod
+    def from_config(config_path: str | Path) -> SpeechGenerator:
+        import json
+        with open(config_path, "r") as f:
+            config = json.load(f)
+        
+        ttl = config["ttl"]
+        dp = config["dp"]
+        
+        ldim = ttl["vector_field"]["proj_in"]["ldim"]
+        factor = ttl["vector_field"]["proj_in"]["chunk_compress_factor"]
+        
+        return SpeechGenerator(
+            latent_dim=ldim * factor,
+            compressed_dim=ldim,
+            ref_enc_hidden_dim=ttl["style_encoder"]["convnext"]["idim"],
+            ref_enc_interm_dim=ttl["style_encoder"]["convnext"]["intermediate_dim"],
+            ref_enc_cn_layers=ttl["style_encoder"]["convnext"]["num_layers"],
+            txt_enc_vocab_size=163, # Hardcoded for now based on ONNX observation
+            txt_enc_hidden_dim=ttl["text_encoder"]["convnext"]["idim"],
+            txt_enc_interm_dim=ttl["text_encoder"]["convnext"]["intermediate_dim"],
+            txt_enc_cn_layers=ttl["text_encoder"]["convnext"]["num_layers"],
+            vf_est_hidden_dim=ttl["vector_field"]["main_blocks"]["convnext_0"]["idim"],
+            vf_est_interm_dim=ttl["vector_field"]["main_blocks"]["convnext_0"]["intermediate_dim"],
+            vf_est_blocks=ttl["vector_field"]["main_blocks"]["n_blocks"],
+            vf_est_cn_layers=ttl["vector_field"]["main_blocks"]["convnext_0"]["num_layers"],
+            dur_prd_hidden_dim=dp["sentence_encoder"]["convnext"]["idim"],
+            dur_ref_interm_dim=dp["sentence_encoder"]["convnext"]["intermediate_dim"],
+            dur_ref_attn_dim=dp["sentence_encoder"]["attn_encoder"]["hidden_channels"],
+            dur_ref_cn_layers=dp["sentence_encoder"]["convnext"]["num_layers"],
+            utt_enc_interm_dim=dp["sentence_encoder"]["convnext"]["intermediate_dim"],
+            utt_enc_attn_dim=dp["sentence_encoder"]["attn_encoder"]["hidden_channels"],
+            utt_enc_cn_layers=dp["sentence_encoder"]["convnext"]["num_layers"],
+            lref_embed_dim=ttl["style_encoder"]["style_token_layer"]["style_value_dim"],
+            text_embed_dim=ttl["text_encoder"]["proj_out"]["odim"],
+        )
+
     def __init__(
         self: SpeechGenerator,
         latent_dim: int = 144,
@@ -41,6 +78,7 @@ class SpeechGenerator(nn.Module):
         lat_p_uncond: float = 0.05,
         lat_crop_len: int = 50,
     ) -> None:
+        super().__init__()
         self.lat_compressor: TemporalLatentCompressor = TemporalLatentCompressor(
             input_dim=compressed_dim,
             output_dim=latent_dim,
@@ -94,6 +132,10 @@ class SpeechGenerator(nn.Module):
         idx = random.randint(0, seq_len - self.crop_len)
         mask[idx : idx + self.crop_len] = True
         return mask
+
+    def load_from_onnx(self: SpeechGenerator, onnx_dir: str | Path) -> None:
+        from supertonic_tts.utils.onnx_loader import load_speech_generator_from_onnx
+        load_speech_generator_from_onnx(self, onnx_dir)
 
     def forward(
         self: SpeechGenerator, x_txt: torch.Tensor, x_lat: torch.Tensor

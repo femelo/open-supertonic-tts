@@ -111,7 +111,7 @@ class VectorFieldBlock(nn.Module):
         x = self.conv_next1(x)
         x = self.text_cond(x, text_embed)
         x = self.conv_next2(x)
-        x = self.ref_cond(x, k=lref_embed, v=lref_embed)
+        x = self.ref_cond(x, lref_embed)
         return x
 
 
@@ -165,7 +165,8 @@ class VectorFieldEstimator(nn.Module):
         lref_embed: torch.Tensor,
     ) -> torch.Tensor:
         x = self.linear1(x)
-        x = self.vector_field(x, time_embed, text_embed, lref_embed)
+        for block in self.vector_field:
+            x = block(x, time_embed, text_embed, lref_embed)
         for conv_block in self.cn_layers:
             x = conv_block(x)
         v = self.linear2(x)
