@@ -604,3 +604,52 @@ class CrossAttentionBlock(nn.Module):
             attn_out = self.norm(attn_out)
 
         return attn_out, query
+
+
+class FFNBlock(nn.Module):
+    def __init__(self, dim: int, intermediate_dim: int):
+        super().__init__()
+        self.conv_1 = nn.Conv1d(dim, intermediate_dim, 1)
+        self.conv_2 = nn.Conv1d(intermediate_dim, dim, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x is (B, C, T)
+        x = self.conv_1(x)
+        x = torch.nn.functional.gelu(x)
+        x = self.conv_2(x)
+        return x
+
+
+class TransformerAttnEncoder(nn.Module):
+    def __init__(self, dim: int, intermediate_dim: int, n_layers: int, rel_dim: int):
+        super().__init__()
+        self.attn_layers = nn.ModuleList(
+            [
+                RelativeMultiHeadAttention(dim, num_heads=2, rel_dim=rel_dim)
+                for _ in range(n_layers)
+            ]
+        )
+        self.norm_layers_1 = nn.ModuleList(
+            [LayerNormWrapper(dim) for _ in range(n_layers)]
+        )
+        self.ffn_layers = nn.ModuleList(
+            [FFNBlock(dim, intermediate_dim) for _ in range(n_layers)]
+        )
+        self.norm_layers_2 = nn.ModuleList(
+            [LayerNormWrapper(dim) for _ in range(n_layers)]
+        )
+
+    def forward(
+        self, x: torch.Tensor, key_padding_mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        for i in range(len(self.attn_layers)):
+            res = x
+            x = self.attn_layers[i](x, key_padding_mask=key_padding_mask)
+            x = self.norm_layers_1[i](x + res)
+
+            res = x
+            x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
+            x = self.ffn_layers[i](x)
+            x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
+            x = self.norm_layers_2[i](x + res)
+        return x

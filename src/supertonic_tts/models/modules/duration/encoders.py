@@ -5,10 +5,9 @@ from supertonic_tts.models.modules.components import (
     ConvNeXtBlock,
     CrossAttentionBlock,
     ConvNextLayerList,
-    RelativeMultiHeadAttention,
+    TransformerAttnEncoder,
     LinearLayerWrapper,
     NetLayerWrapper,
-    LayerNormWrapper,
 )
 from supertonic_tts.models.modules.text_embedder import TextEmbedder
 
@@ -24,10 +23,6 @@ class DPReferenceEncoder(nn.Module):
         cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
-        # In ONNX duration_predictor, there is NO style_encoder!
-        # It seems the duration predictor only uses the sentence_encoder.
-        # But our SpeechGenerator expects a style_encoder.
-        # Let's keep it but it might not load any weights from duration_predictor.onnx
         self.proj_in = LinearLayerWrapper(input_dim, hidden_dim)
         cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
         self.convnext = ConvNextLayerList(
@@ -83,7 +78,7 @@ class DPTextEncoder(nn.Module):
         vocab_size: int = 256,
         hidden_dim: int = 64,
         intermediate_dim: int = 256,
-        attn_dim: int = 64,  # Matches hidden_dim
+        attn_dim: int = 64,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
     ) -> None:
@@ -102,34 +97,8 @@ class DPTextEncoder(nn.Module):
             ]
         )
         self.sentence_token = nn.Parameter(torch.randn(hidden_dim))
-
-        # Match ONNX exactly: tts.dp.sentence_encoder.attn_encoder.attn_layers.0...
-        self.attn_encoder = nn.ModuleDict(
-            {
-                "attn_layers": nn.ModuleList(
-                    [
-                        RelativeMultiHeadAttention(hidden_dim, num_heads=2, rel_dim=32)
-                        for _ in range(2)
-                    ]
-                ),
-                "norm_layers_1": nn.ModuleList(
-                    [LayerNormWrapper(hidden_dim) for _ in range(2)]
-                ),
-                "ffn_layers": nn.ModuleList(
-                    [
-                        nn.ModuleDict(
-                            {
-                                "conv_1": nn.Conv1d(hidden_dim, intermediate_dim, 1),
-                                "conv_2": nn.Conv1d(intermediate_dim, hidden_dim, 1),
-                            }
-                        )
-                        for _ in range(2)
-                    ]
-                ),
-                "norm_layers_2": nn.ModuleList(
-                    [LayerNormWrapper(hidden_dim) for _ in range(2)]
-                ),
-            }
+        self.attn_encoder = TransformerAttnEncoder(
+            dim=hidden_dim, intermediate_dim=intermediate_dim, n_layers=2, rel_dim=32
         )
         self.proj_out = NetLayerWrapper(hidden_dim, hidden_dim, bias=False)
 
@@ -158,21 +127,7 @@ class DPTextEncoder(nn.Module):
         else:
             key_padding_mask = None
 
-        for i in range(2):
-            res = x
-            x = self.attn_encoder["attn_layers"][i](
-                x, key_padding_mask=key_padding_mask
-            )
-            x = self.attn_encoder["norm_layers_1"][i](x + res)
-
-            res = x
-            x = x.transpose(1, 2)
-            x = self.attn_encoder["ffn_layers"][i]["conv_1"](x)
-            x = torch.nn.functional.gelu(x)
-            x = self.attn_encoder["ffn_layers"][i]["conv_2"](x)
-            x = x.transpose(1, 2)
-            x = self.attn_encoder["norm_layers_2"][i](x + res)
-
+        x = self.attn_encoder(x, key_padding_mask=key_padding_mask)
         y = self.proj_out(x[:, 0, :])  # (B, D=64)
 
         return y

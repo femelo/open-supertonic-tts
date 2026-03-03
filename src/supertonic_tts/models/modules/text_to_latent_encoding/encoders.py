@@ -5,10 +5,9 @@ from supertonic_tts.models.modules.components import (
     ConvNeXtBlock,
     CrossAttentionBlock,
     ConvNextLayerList,
-    RelativeMultiHeadAttention,
     LinearLayerWrapper,
-    NetLayerWrapper,
     LayerNormWrapper,
+    TransformerAttnEncoder,
 )
 from supertonic_tts.models.modules.text_embedder import TextEmbedder
 
@@ -90,32 +89,8 @@ class TextEncoder(nn.Module):
             ]
         )
         # Match ONNX hierarchy exactly
-        self.attn_encoder = nn.ModuleDict(
-            {
-                "attn_layers": nn.ModuleList(
-                    [
-                        RelativeMultiHeadAttention(hidden_dim, num_heads=2)
-                        for _ in range(4)
-                    ]
-                ),
-                "norm_layers_1": nn.ModuleList(
-                    [LayerNormWrapper(hidden_dim) for _ in range(4)]
-                ),
-                "ffn_layers": nn.ModuleList(
-                    [
-                        nn.ModuleDict(
-                            {
-                                "conv_1": nn.Conv1d(hidden_dim, intermediate_dim, 1),
-                                "conv_2": nn.Conv1d(intermediate_dim, hidden_dim, 1),
-                            }
-                        )
-                        for _ in range(4)
-                    ]
-                ),
-                "norm_layers_2": nn.ModuleList(
-                    [LayerNormWrapper(hidden_dim) for _ in range(4)]
-                ),
-            }
+        self.attn_encoder = TransformerAttnEncoder(
+            dim=hidden_dim, intermediate_dim=intermediate_dim, n_layers=4, rel_dim=64
         )
 
     def forward(
@@ -124,32 +99,13 @@ class TextEncoder(nn.Module):
     ) -> torch.Tensor:
         x = self.text_embedder(txt_seq)
         x = self.convnext(x)
-
-        for i in range(4):
-            # Attention block
-            res = x
-            x = self.attn_encoder["attn_layers"][i](x)
-            x = self.attn_encoder["norm_layers_1"][i](x + res)
-
-            # FFN block
-            res = x
-            # x is (B, T, C) -> (B, C, T) for Conv1d
-            x = x.transpose(1, 2)
-            x = self.attn_encoder["ffn_layers"][i]["conv_1"](x)
-            x = torch.nn.functional.gelu(x)
-            x = self.attn_encoder["ffn_layers"][i]["conv_2"](x)
-            x = x.transpose(1, 2)
-            x = self.attn_encoder["norm_layers_2"][i](x + res)
-
+        x = self.attn_encoder(x)
         return x
 
 
 class SpeechPromptedTextEncoder(nn.Module):
     def __init__(self, hidden_dim: int = 128):
         super().__init__()
-        # In ONNX, speech_prompted_text_encoder uses individual projection weights
-        # but W_key/W_value weight initializers are MISSING (exported as MatMul nodes).
-        # We'll use CrossAttentionBlock and rely on the loader's MatMul matcher.
         self.attention1 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
         self.attention2 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
         self.norm = LayerNormWrapper(hidden_dim)
