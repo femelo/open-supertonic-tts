@@ -6,6 +6,8 @@ from supertonic_tts.models.modules.components import (
     CrossAttentionBlock,
     ConvNextLayerList,
     RelativeMultiHeadAttention,
+    LinearLayerWrapper,
+    NetLayerWrapper,
 )
 from supertonic_tts.models.modules.text_embedder import TextEmbedder
 
@@ -20,7 +22,7 @@ class ReferenceEncoder(nn.Module):
         cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
-        self.proj_in = nn.Sequential(nn.Linear(input_dim, hidden_dim))
+        self.proj_in = LinearLayerWrapper(input_dim, hidden_dim)
         cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
         self.convnext = ConvNextLayerList(
             [
@@ -39,12 +41,14 @@ class ReferenceEncoder(nn.Module):
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     learnable_query_size=8,
+                    include_pos_params=False,
                 ),
                 "attention2": CrossAttentionBlock(
                     dim=hidden_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     output_dim=hidden_dim,
+                    include_pos_params=False,
                 ),
             }
         )
@@ -94,7 +98,7 @@ class TextEncoder(nn.Module):
                 )
             }
         )
-        self.proj_out = nn.Sequential(nn.Linear(hidden_dim, hidden_dim))
+        self.proj_out = LinearLayerWrapper(hidden_dim, hidden_dim)
 
     def forward(
         self: TextEncoder,
@@ -103,7 +107,7 @@ class TextEncoder(nn.Module):
         x = self.text_embedder(txt_seq)
         x = self.convnext(x)
 
-        for attn in self.attn_encoder["attn_layers"]:  # type: ignore
+        for attn in self.attn_encoder["attn_layers"]:
             x = attn(x)
 
         x = self.proj_out(x)
@@ -113,8 +117,8 @@ class TextEncoder(nn.Module):
 class SpeechPromptedTextEncoder(nn.Module):
     def __init__(self, hidden_dim: int = 128):
         super().__init__()
-        self.attention1 = CrossAttentionBlock(dim=hidden_dim)
-        self.attention2 = CrossAttentionBlock(dim=hidden_dim)
+        self.attention1 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
+        self.attention2 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
 
     def forward(self, x: torch.Tensor, ref_embed: torch.Tensor) -> torch.Tensor:
         y, _ = self.attention1(k=ref_embed, v=ref_embed, q=x)

@@ -39,9 +39,7 @@ class SpeechGenerator(nn.Module):
             txt_enc_interm_dim=ttl["text_encoder"]["convnext"]["intermediate_dim"],
             txt_enc_cn_layers=ttl["text_encoder"]["convnext"]["num_layers"],
             vf_est_hidden_dim=512,  # Based on ONNX shapes
-            vf_est_interm_dim=ttl["vector_field"]["main_blocks"]["convnext_0"][
-                "intermediate_dim"
-            ],
+            vf_est_interm_dim=1024,  # Based on ONNX shapes
             vf_est_blocks=ttl["vector_field"]["main_blocks"]["n_blocks"],
             vf_est_cn_layers=ttl["vector_field"]["main_blocks"]["convnext_0"][
                 "num_layers"

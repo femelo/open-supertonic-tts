@@ -6,6 +6,7 @@ from supertonic_tts.models.modules.components import (
     CrossAttentionBlock,
     ConvNextLayerList,
     RelativeMultiHeadAttention,
+    LinearLayerWrapper,
 )
 from supertonic_tts.models.modules.text_embedder import TextEmbedder
 
@@ -21,7 +22,8 @@ class DPReferenceEncoder(nn.Module):
         cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
-        self.proj_in = nn.Sequential(nn.Linear(input_dim, hidden_dim))
+        # ONNX: tts.dp.style_encoder.proj_in.linear.weight
+        self.proj_in = LinearLayerWrapper(input_dim, hidden_dim)
         cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
         self.convnext = ConvNextLayerList(
             [
@@ -41,12 +43,14 @@ class DPReferenceEncoder(nn.Module):
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     learnable_query_size=8,
+                    include_pos_params=False,
                 ),
                 "attention2": CrossAttentionBlock(
                     dim=attn_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     output_dim=attn_dim,
+                    include_pos_params=False,
                 ),
             }
         )
@@ -103,7 +107,8 @@ class DPTextEncoder(nn.Module):
                 )
             }
         )
-        self.proj_out = nn.Sequential(nn.Linear(hidden_dim, hidden_dim, bias=False))
+        # ONNX: tts.dp.sentence_encoder.proj_out.linear.weight
+        self.proj_out = LinearLayerWrapper(hidden_dim, hidden_dim, bias=False)
 
     def forward(
         self: DPTextEncoder,
@@ -130,7 +135,7 @@ class DPTextEncoder(nn.Module):
         else:
             key_padding_mask = None
 
-        for attn in self.attn_encoder["attn_layers"]:  # type: ignore
+        for attn in self.attn_encoder["attn_layers"]:
             x = attn(x, key_padding_mask=key_padding_mask)
 
         y = self.proj_out(x[:, 0, :])  # (B, D=64)

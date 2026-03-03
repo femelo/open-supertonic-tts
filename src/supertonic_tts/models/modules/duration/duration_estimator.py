@@ -8,18 +8,23 @@ class DurationEstimator(nn.Module):
         self: DurationEstimator,
         ref_embed_dim: int = 128,
         utt_embed_dim: int = 64,
-        embed_dim: int = 64,
+        embed_dim: int = 128,
+        n_layers: int = 2,
     ) -> None:
         super().__init__()
-        self.linear1 = nn.Linear(ref_embed_dim + utt_embed_dim, embed_dim)
-        self.prerelu = nn.PReLU()
-        self.linear2 = nn.Linear(embed_dim, 1, bias=False)
+        self.layers = nn.ModuleList()
+        self.layers.append(nn.Linear(ref_embed_dim + utt_embed_dim, embed_dim))
+
+        # In ONNX it seems there's an 'activation' layer which is a PReLU or similar
+        self.activation = nn.PReLU(1)
+
+        self.layers.append(nn.Linear(embed_dim, 1))
 
     def forward(
         self: DurationEstimator, ref_embed: torch.Tensor, utt_embed: torch.Tensor
     ) -> torch.Tensor:
         x = torch.cat((ref_embed, utt_embed), dim=-1)  # (B, D_ref + D_utt)
-        x = self.linear1(x)
-        x = self.prerelu(x)
-        x = self.linear2(x)
+        x = self.layers[0](x)
+        x = self.activation(x)
+        x = self.layers[1](x)
         return x.squeeze(-1)  # (B,)

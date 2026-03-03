@@ -9,14 +9,9 @@ from supertonic_tts.models.modules.components import (
     ConvNextLayerList,
     TimeEncoder,
     LinearLayerWrapper,
+    NetLayerWrapper,
+    LayerNormWrapper,
 )
-
-
-class VectorFieldBlock(nn.Module):
-    # This class might be used as a grouping but the ONNX is flat.
-    # To match ONNX exactly, VectorFieldEstimator.main_blocks should be a ModuleList
-    # of the exact sequence of layers.
-    pass
 
 
 class VectorFieldEstimator(nn.Module):
@@ -32,20 +27,14 @@ class VectorFieldEstimator(nn.Module):
     ) -> None:
         super().__init__()
         self.input_dim = input_dim
-        self.proj_in = LinearLayerWrapper(input_dim, hidden_dim)
+        # ONNX: tts.ttl.vector_field.proj_in.net.weight
+        self.proj_in = NetLayerWrapper(input_dim, hidden_dim, bias=True)
         self.time_encoder = TimeEncoder(hidden_dim)
 
-        # Based on ONNX names:
-        # 0, 6, 12, 18 -> convnext (list of 4)
-        # 1, 7, 13, 19 -> linear
-        # 2, 8, 14, 20 -> convnext (list of 1)
-        # 3, 9, 15, 21 -> attn (Time condition)
-        # 4, 10, 16, 22 -> convnext (list of 1)
-        # 5, 11, 17, 23 -> attention (Text condition)
-
+        # main_blocks is a flat list of components indexed 0 to 23
         self.main_blocks = nn.ModuleList()
         for i in range(n_blocks):
-            # 0. convnext
+            # 0. convnext (Dilated list)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [
@@ -53,33 +42,39 @@ class VectorFieldEstimator(nn.Module):
                             dim=hidden_dim,
                             intermediate_dim=intermediate_dim,
                             dilation=3**j,
+                            kernel_size=5,
                         )
                         for j in range(n_cn_layers)
                     ]
                 )
             )
             # 1. linear
-            self.main_blocks.append(LinearLayerWrapper(hidden_dim, hidden_dim))
-            # 2. convnext
+            self.main_blocks.append(NetLayerWrapper(hidden_dim, hidden_dim, bias=True))
+            # 2. convnext (Single block)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
                 )
             )
-            # 3. attn
-            self.main_blocks.append(
-                CrossAttentionBlock(dim=hidden_dim, k_dim=hidden_dim, v_dim=hidden_dim)
-            )
-            # 4. convnext
-            self.main_blocks.append(
-                ConvNextLayerList(
-                    [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
-                )
-            )
-            # 5. attention
+            # 3. attn (Time)
             self.main_blocks.append(
                 CrossAttentionBlock(
-                    dim=hidden_dim, k_dim=text_embed_dim, v_dim=text_embed_dim
+                    dim=hidden_dim, k_dim=hidden_dim, v_dim=hidden_dim, layer_norm=True
+                )
+            )
+            # 4. convnext (Single block)
+            self.main_blocks.append(
+                ConvNextLayerList(
+                    [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
+                )
+            )
+            # 5. attention (Text)
+            self.main_blocks.append(
+                CrossAttentionBlock(
+                    dim=hidden_dim,
+                    k_dim=text_embed_dim,
+                    v_dim=text_embed_dim,
+                    layer_norm=True,
                 )
             )
 
@@ -89,7 +84,8 @@ class VectorFieldEstimator(nn.Module):
                 for _ in range(n_cn_layers)
             ]
         )
-        self.proj_out = LinearLayerWrapper(hidden_dim, input_dim)
+        # ONNX: tts.ttl.vector_field.proj_out.net.weight
+        self.proj_out = NetLayerWrapper(hidden_dim, input_dim, bias=True)
 
     def forward(
         self: VectorFieldEstimator,

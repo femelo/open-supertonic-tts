@@ -28,10 +28,11 @@ class LayerNorm(nn.Module):
 class LayerNormWrapper(nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
-        self.norm = nn.LayerNorm(dim, eps=eps)
+        self.norm = nn.Module()
+        self.norm.norm = nn.LayerNorm(dim, eps=eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.norm(x)
+        return self.norm.norm(x)
 
 
 class LinearLayerWrapper(nn.Module):
@@ -41,6 +42,15 @@ class LinearLayerWrapper(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.linear(x)
+
+
+class NetLayerWrapper(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int, bias: bool = True) -> None:
+        super().__init__()
+        self.net = nn.Linear(in_dim, out_dim, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
 
 
 class ConvNextLayerList(nn.Module):
@@ -515,11 +525,11 @@ class SinusoidalPositionalEmbedding(nn.Module):
 class TimeEncoder(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
-        self.sinusoidal = SinusoidalPositionalEmbedding(dim)
+        # In VectorFieldEstimator, ONNX shows mlp.2.linear.weight as (64, 256)
+        # regardless of the hidden_dim (512) used elsewhere.
+        self.sinusoidal = SinusoidalPositionalEmbedding(64)
         self.mlp = nn.Sequential(
-            LinearLayerWrapper(dim, dim * 4),
-            nn.Mish(),
-            LinearLayerWrapper(dim * 4, dim),
+            LinearLayerWrapper(64, 256), nn.Mish(), LinearLayerWrapper(256, 64)
         )
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
@@ -536,6 +546,7 @@ class CrossAttentionBlock(nn.Module):
         learnable_query_size: int = 0,
         dropout_p: float = 0.0,
         layer_norm: bool = False,
+        include_pos_params: bool = True,
     ) -> None:
         super().__init__()
         self.learnable_query: bool = learnable_query_size > 0
@@ -549,14 +560,13 @@ class CrossAttentionBlock(nn.Module):
         self.W_value = LinearLayerWrapper(v_dim or dim, output_dim or dim)
         self.out_fc = LinearLayerWrapper(output_dim or dim, output_dim or dim)
 
-        # RoPE-like / Sine positional parameters seen in ONNX
-        self.theta = nn.Parameter(torch.randn(1, 1, 32))
-        self.increments = nn.Parameter(torch.randn(1, 1000, 1))
+        if include_pos_params:
+            # RoPE-like / Sine positional parameters seen in ONNX
+            self.theta = nn.Parameter(torch.randn(1, 1, 32))
+            self.increments = nn.Parameter(torch.randn(1, 1000, 1))
 
         self.dropout_p: float = dropout_p
-        self.layer_norm: nn.LayerNorm | None = (
-            nn.LayerNorm(output_dim or dim) if layer_norm else None
-        )
+        self.norm = LayerNormWrapper(output_dim or dim) if layer_norm else None
 
     def forward(
         self,
@@ -579,8 +589,6 @@ class CrossAttentionBlock(nn.Module):
         k_proj = self.W_key(k)
         v_proj = self.W_value(v)
 
-        # Simplified attention matching the standard implementation
-        # but using the individual projections
         attn_out = nn.functional.scaled_dot_product_attention(
             q_proj,
             k_proj,
@@ -592,7 +600,7 @@ class CrossAttentionBlock(nn.Module):
 
         attn_out = self.out_fc(attn_out)
 
-        if self.layer_norm is not None:
-            attn_out = self.layer_norm(attn_out)
+        if self.norm is not None:
+            attn_out = self.norm(attn_out)
 
         return attn_out, query
