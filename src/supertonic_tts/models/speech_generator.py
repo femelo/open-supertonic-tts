@@ -2,16 +2,17 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 import random
-import math
 from pathlib import Path
 
 from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictor
+from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
 from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import (
     LatentEncoder,
 )
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
 )
+from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 class SpeechGenerator(nn.Module):
@@ -123,6 +124,8 @@ class SpeechGenerator(nn.Module):
         )
         self.crop_len: int = lat_crop_len
         self.x_ref: torch.Tensor | None = None
+        self.sample_rate: int = 22050
+        self.base_chunk_size: int = 16
 
     @property
     def reference(self: SpeechGenerator) -> torch.Tensor | None:
@@ -133,6 +136,16 @@ class SpeechGenerator(nn.Module):
         len = value.size(-2)
         mask = self.sample_mask(len)
         self.x_ref = mask[:, None] * value
+
+    def get_latent_attributes(
+        self: SpeechGenerator,
+        duration: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        wav_length = (duration * self.sample_rate).long()
+        latent_size = self.base_chunk_size * self.lat_compressor.compression_factor
+        latent_length = (wav_length + latent_size - 1) // latent_size
+        latent_mask = length_to_mask(latent_length)
+        return latent_length, latent_mask
 
     def sample_mask(self: SpeechGenerator, seq_len: int) -> torch.Tensor:
         seq_len = max(seq_len, self.crop_len)
@@ -157,7 +170,7 @@ class SpeechGenerator(nn.Module):
         mask = self.sample_mask(x_lat.size(1))
         mask = mask.to(device)
         x_ref = x_lat[:, mask, :]
-        x_len = self.dur_predictor(x_ref, x_txt)
+        x_len = self.dur_predictor(x_ref, x_txt, text_mask=text_mask)
         v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat)
         mask = torch.logical_not(mask)
         return v_hat[:, mask, :], dx_t[:, mask, :], x_len
@@ -165,29 +178,23 @@ class SpeechGenerator(nn.Module):
     def predict(
         self: SpeechGenerator,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None = None,
+        x_ref: torch.Tensor | None,
+        text_mask: torch.Tensor | None,
+        speech_decoder: SpeechDecoder,
         n_steps: int = 10,
-        text_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        speed: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         x_ref = x_ref or self.x_ref
         assert x_ref is not None
         if x_ref.ndim == 2:
             x_ref = x_ref[None, :, :]
         with torch.no_grad():
-            x_len = self.dur_predictor(x_ref, x_txt)  # Simple forward for now
-            max_batch_len = math.ceil(
-                x_len.max().item() / self.lat_compressor.compression_factor
-            )
-            max_len = max_batch_len * self.lat_compressor.compression_factor
-            mask = torch.stack(
-                [
-                    nn.functional.pad(torch.ones(item_len), (0, max_len - item_len))
-                    for item_len in x_len.tolist()
-                ],
-                dim=0,
-            )[:, :, None].to(x_txt.device)
+            x_len = self.dur_predictor(x_ref, x_txt, text_mask=text_mask)  # Simple forward for now
+            duration = x_len / speed
+            latent_length, latent_mask = self.get_latent_attributes(duration)
             x_lat_hat = self.lat_encoder.predict(
-                x_ref, x_txt, max_batch_len, n_steps=n_steps
+                x_ref, x_txt, text_mask, latent_length=latent_length, latent_mask=latent_mask, n_steps=n_steps
             )
-            x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
-        return x_lat_hat * mask
+            # x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
+            audio = speech_decoder.decode(x_lat_hat) 
+        return audio, duration

@@ -1,7 +1,6 @@
 from __future__ import annotations
 import torch
 from torch import nn
-import math
 
 from supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
     VectorFieldEstimator,
@@ -61,11 +60,12 @@ class LatentEncoder(nn.Module):
         self: LatentEncoder,
         x_ref: torch.Tensor,
         x_txt: torch.Tensor,
+        text_mask: torch.Tensor | None,
         seq_len: int,
         batch_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lref_embed = self.style_encoder(x_ref)
-        text_embed = self.text_encoder(x_txt)
+        text_embed = self.text_encoder(x_txt, text_mask=text_mask)
         text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
 
         time_steps = torch.linspace(0, 1, seq_len).to(x_ref.device)
@@ -77,10 +77,11 @@ class LatentEncoder(nn.Module):
         self: LatentEncoder,
         x_ref: torch.Tensor,
         x_txt: torch.Tensor,
+        text_mask: torch.Tensor | None,
         x_lat: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _C = x_lat.size()
-        lref_embed, text_embed, time_embed = self.encode_condition(x_ref, x_txt, T, B)
+        lref_embed, text_embed, time_embed = self.encode_condition(x_ref, x_txt, text_mask, T, B)
 
         v_hat = self.vector_field(x_lat, time_embed, text_embed, lref_embed)
         dx_t = v_hat
@@ -91,14 +92,16 @@ class LatentEncoder(nn.Module):
         self: LatentEncoder,
         x_ref: torch.Tensor,
         x_txt: torch.Tensor,
-        seq_len: int,
+        text_mask: torch.Tensor | None,
+        latent_length: torch.Tensor,
+        latent_mask: torch.Tensor,
         n_steps: int = 10,
     ) -> torch.Tensor:
         batch_size = x_ref.size(0)
+        seq_len = int(latent_length.max().item())
         lref_embed, text_embed, _ = self.encode_condition(
-            x_ref, x_txt, seq_len, batch_size
+            x_ref, x_txt, text_mask, seq_len, batch_size
         )
-
         x = torch.randn(batch_size, seq_len, self.vector_field.input_dim).to(x_ref.device)
         time_steps = torch.linspace(0, 1, n_steps + 1).to(x_ref.device)
 
@@ -115,4 +118,4 @@ class LatentEncoder(nn.Module):
                     time_steps[i + 1],
                     **cond_vars,
                 )
-        return x
+        return x * latent_mask

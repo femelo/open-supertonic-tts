@@ -136,8 +136,8 @@ class SupertonicModel(lightning.LightningModule):
         self: SupertonicModel,
         x_txt: torch.Tensor,
         x_ref: torch.Tensor | None = None,
-        n_steps: int = 10,
         text_mask: torch.Tensor | None = None,
+        n_steps: int = 10,
     ) -> torch.Tensor:
         return self.predict_step(
             x_txt,
@@ -150,19 +150,19 @@ class SupertonicModel(lightning.LightningModule):
         self: SupertonicModel,
         x_txt: torch.Tensor,
         x_ref: torch.Tensor | None = None,
-        n_steps: int = 10,
         text_mask: torch.Tensor | None = None,
+        n_steps: int = 10,
     ) -> torch.Tensor:
         if self.speech_decoder is None:
             raise AttributeError("Speech decoder not loaded.")
         with torch.no_grad():
-            x_lat_hat = self.generator.predict(
+            audio, _ = self.generator.predict(
                 x_txt,
                 x_ref=x_ref,
-                n_steps=n_steps,
                 text_mask=text_mask,
+                speech_decoder=self.speech_decoder,
+                n_steps=n_steps,
             )
-            audio = self.speech_decoder(x_lat_hat)
         return audio
 
     def forward(
