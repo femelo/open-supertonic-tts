@@ -13,15 +13,15 @@ class TextEmbedder(nn.Module):
     ) -> None:
         super().__init__()
         self.vectorizer = TextVectorizer()
-        self.embedding = nn.Embedding(vocab_size, embed_dim)
+        self.char_embedder = nn.Embedding(vocab_size, embed_dim)
 
     @property
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
     def encode(self: TextEmbedder, tokens: torch.Tensor) -> torch.Tensor:
-        # tokens are indices (B, T) from TextVectorizer
-        x = self.embedding(tokens)  # (B, T, E)
+        x = self.vectorizer.vectorize(index_seq=tokens)
+        x = self.char_embedder(x)  # (B, T, E)
         return x
 
     def forward(self: TextEmbedder, tokens: torch.Tensor) -> torch.Tensor:

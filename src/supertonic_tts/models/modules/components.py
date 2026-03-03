@@ -1,5 +1,6 @@
 from __future__ import annotations
 from typing import Any
+import math
 
 import torch
 from torch import nn
@@ -13,15 +14,50 @@ class LayerNorm(nn.Module):
         self.channels = channels
         self.eps = eps
 
-        self.gamma = nn.Parameter(torch.ones(channels))
-        self.beta = nn.Parameter(torch.zeros(channels))
+        self.weight = nn.Parameter(torch.ones(channels))
+        self.bias = nn.Parameter(torch.zeros(channels))
 
     def forward(self: LayerNorm, x: torch.Tensor) -> torch.Tensor:
         x = x.transpose(1, -1)
         x = nn.functional.layer_norm(
-            x, (self.channels,), self.gamma, self.beta, self.eps
+            x, (self.channels,), self.weight, self.bias, self.eps
         )
         return x.transpose(1, -1)
+
+
+class LayerNormWrapper(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.norm = nn.LayerNorm(dim, eps=eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(x)
+
+
+class LinearLayerWrapper(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int, bias: bool = True) -> None:
+        super().__init__()
+        self.linear = nn.Linear(in_dim, out_dim, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
+
+
+class ConvNextLayerList(nn.Module):
+    def __init__(self, layers: list[nn.Module]) -> None:
+        super().__init__()
+        self.convnext = nn.ModuleList(layers)
+
+    def __getitem__(self, idx: int) -> nn.Module:
+        return self.convnext[idx]
+
+    def __len__(self) -> int:
+        return len(self.convnext)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for layer in self.convnext:
+            x = layer(x)
+        return x
 
 
 class CausalConv1d(nn.Module):
@@ -276,7 +312,7 @@ class ConvNeXtBlock(nn.Module):
         self: ConvNeXtBlock,
         dim: int,
         intermediate_dim: int,
-        kernel_size: int = 7,
+        kernel_size: int = 5,
         dilation: int = 1,
         scale_init_value: float = 0.0,
     ) -> None:
@@ -289,7 +325,7 @@ class ConvNeXtBlock(nn.Module):
             dilation=dilation,
             groups=dim,
         )  # depthwise conv
-        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.norm = LayerNormWrapper(dim, eps=1e-6)
         self.pwconv1 = nn.Linear(
             dim, intermediate_dim
         )  # pointwise/1x1 convs, implemented with linear layers
@@ -358,7 +394,7 @@ class DilatedConvNeXtBlock(nn.Module):
                 dilation=dilation,
                 groups=dim,
             )  # depthwise conv
-        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        self.norm = LayerNormWrapper(dim, eps=1e-6)
         self.pwconv1 = nn.Linear(
             dim, intermediate_dim
         )  # pointwise/1x1 convs, implemented with linear layers
@@ -388,6 +424,108 @@ class DilatedConvNeXtBlock(nn.Module):
         return x
 
 
+class RelativeMultiHeadAttention(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int = 2,
+        dropout_p: float = 0.0,
+        window_size: int = 4,
+        rel_dim: int = 64,
+    ) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.window_size = window_size
+
+        self.conv_q = nn.Conv1d(dim, dim, 1)
+        self.conv_k = nn.Conv1d(dim, dim, 1)
+        self.conv_v = nn.Conv1d(dim, dim, 1)
+        self.conv_o = nn.Conv1d(dim, dim, 1)
+
+        self.emb_rel_k = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
+        self.emb_rel_v = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
+
+        self.dropout = nn.Dropout(dropout_p)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        key_padding_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        # x: (B, T, C)
+        B, T, C = x.shape
+        x = x.transpose(1, 2)  # (B, C, T)
+
+        q = self.conv_q(x).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
+        k = self.conv_k(x).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
+        v = self.conv_v(x).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
+
+        # q, k, v: (B, num_heads, T, head_dim)
+        attn = torch.matmul(q, k.transpose(-2, -1))  # (B, num_heads, T, T)
+
+        # Calculate relative position indices clipped to window_size
+        range_vec = torch.arange(T, device=x.device)
+        rel_indices = range_vec[None, :] - range_vec[:, None]
+        rel_indices = torch.clamp(rel_indices, -self.window_size, self.window_size)
+        rel_indices = rel_indices + self.window_size  # map to [0, 2*window_size]
+
+        # Relative key embeddings
+        rel_k = self.emb_rel_k[:, rel_indices]  # (1, T, T, rel_dim)
+
+        attn_rel = torch.einsum("bnth,tth->bntt", q, rel_k.squeeze(0))
+        attn = (attn + attn_rel) / math.sqrt(self.head_dim)
+
+        if key_padding_mask is not None:
+            # key_padding_mask: (B, T)
+            attn = attn.masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
+
+        attn = torch.softmax(attn, dim=-1)
+        attn = self.dropout(attn)
+
+        out = torch.matmul(attn, v)  # (B, num_heads, T, head_dim)
+
+        # Add relative positional encoding for values
+        rel_v = self.emb_rel_v[:, rel_indices]
+        out_rel = torch.einsum("bntt,tth->bnth", attn, rel_v.squeeze(0))
+        out = out + out_rel
+
+        out = out.transpose(2, 3).contiguous().view(B, C, T)
+        out = self.conv_o(out)
+
+        return out.transpose(1, 2)
+
+
+class SinusoidalPositionalEmbedding(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.dim = dim
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x is (B, T, 1) or (B, 1, 1)
+        device = x.device
+        half_dim = self.dim // 2
+        emb = math.log(10000) / (half_dim - 1)
+        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
+        emb = x * emb[None, None, :]
+        emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
+        return emb
+
+
+class TimeEncoder(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.sinusoidal = SinusoidalPositionalEmbedding(dim)
+        self.mlp = nn.Sequential(
+            LinearLayerWrapper(dim, dim * 4),
+            nn.Mish(),
+            LinearLayerWrapper(dim * 4, dim),
+        )
+
+    def forward(self, t: torch.Tensor) -> torch.Tensor:
+        return self.mlp(self.sinusoidal(t))
+
+
 class CrossAttentionBlock(nn.Module):
     def __init__(
         self: CrossAttentionBlock,
@@ -402,48 +540,57 @@ class CrossAttentionBlock(nn.Module):
         super().__init__()
         self.learnable_query: bool = learnable_query_size > 0
         self.query_param: nn.Parameter | None = None
-        self.q_proj: nn.Linear | None = None
 
         if self.learnable_query:
             self.query_param = nn.Parameter(torch.randn(1, learnable_query_size, dim))
-        else:
-            self.q_proj = nn.Linear(dim, dim)
-        k_dim = k_dim or dim
-        v_dim = v_dim or dim
-        output_dim = output_dim or dim
-        self.k_proj: nn.Linear = nn.Linear(k_dim, dim)
-        self.v_proj: nn.Linear = nn.Linear(v_dim, output_dim)
+
+        self.W_query = LinearLayerWrapper(dim, dim)
+        self.W_key = LinearLayerWrapper(k_dim or dim, dim)
+        self.W_value = LinearLayerWrapper(v_dim or dim, output_dim or dim)
+        self.out_fc = LinearLayerWrapper(output_dim or dim, output_dim or dim)
+
+        # RoPE-like / Sine positional parameters seen in ONNX
+        self.theta = nn.Parameter(torch.randn(1, 1, 32))
+        self.increments = nn.Parameter(torch.randn(1, 1000, 1))
+
         self.dropout_p: float = dropout_p
-        self.layer_norm: nn.LayerNorm | None = nn.LayerNorm(output_dim) if layer_norm else None
+        self.layer_norm: nn.LayerNorm | None = (
+            nn.LayerNorm(output_dim or dim) if layer_norm else None
+        )
 
     def forward(
-        self: CrossAttentionBlock,
+        self,
         k: torch.Tensor,  # (B, T, C)
         v: torch.Tensor,  # (B, T, C)
         q: torch.Tensor | None = None,  # (B, T, C_q) or None if learnable
         attn_mask: torch.Tensor | None = None,  # (B, T_q, T) or None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # 1. Compute query, key, value
+        batch_size = k.shape[0]
+
         if self.learnable_query:
-            batch_size = k.shape[0]
-            query = self.query_param.expand(batch_size, -1, -1)  # type: ignore  # (B, T_q, H)
+            query = self.query_param.expand(batch_size, -1, -1)  # type: ignore
         elif q is not None:
-            query = self.q_proj(q)  # type: ignore  # (B, T_q, H)
+            query = q
         else:
             raise ValueError("Query must be provided if not learnable.")
-        key = self.k_proj(k)  # (B, T, H)
-        value = self.v_proj(v)  # (B, T, H_v)
 
-        # 2. Use the optimized PyTorch kernel (FlashAttention)
-        kwargs.update({"dropout_p": self.dropout_p if self.training else 0.0})
+        q_proj = self.W_query(query)
+        k_proj = self.W_key(k)
+        v_proj = self.W_value(v)
+
+        # Simplified attention matching the standard implementation
+        # but using the individual projections
         attn_out = nn.functional.scaled_dot_product_attention(
-            query,  # (B, T_q, H)
-            key,  # (B, T, H)
-            value,  # (B, T, H_v),
+            q_proj,
+            k_proj,
+            v_proj,
             attn_mask=attn_mask,
+            dropout_p=self.dropout_p if self.training else 0.0,
             **kwargs,
-        )  # [(B, T_q, H) x (B, T, H)'] x (B, H_v, T) = (B, T_q, H_v)
+        )
+
+        attn_out = self.out_fc(attn_out)
 
         if self.layer_norm is not None:
             attn_out = self.layer_norm(attn_out)

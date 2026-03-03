@@ -6,7 +6,9 @@ import math
 from pathlib import Path
 
 from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictor
-from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import LatentEncoder
+from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import (
+    LatentEncoder,
+)
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
 )
@@ -16,33 +18,41 @@ class SpeechGenerator(nn.Module):
     @staticmethod
     def from_config(config_path: str | Path) -> SpeechGenerator:
         import json
+
         with open(config_path, "r") as f:
             config = json.load(f)
-        
+
         ttl = config["ttl"]
         dp = config["dp"]
-        
+
         ldim = ttl["vector_field"]["proj_in"]["ldim"]
         factor = ttl["vector_field"]["proj_in"]["chunk_compress_factor"]
-        
+
         return SpeechGenerator(
             latent_dim=ldim * factor,
             compressed_dim=ldim,
             ref_enc_hidden_dim=ttl["style_encoder"]["convnext"]["idim"],
             ref_enc_interm_dim=ttl["style_encoder"]["convnext"]["intermediate_dim"],
             ref_enc_cn_layers=ttl["style_encoder"]["convnext"]["num_layers"],
-            txt_enc_vocab_size=163, # Hardcoded for now based on ONNX observation
+            txt_enc_vocab_size=163,  # Hardcoded for now based on ONNX observation
             txt_enc_hidden_dim=ttl["text_encoder"]["convnext"]["idim"],
             txt_enc_interm_dim=ttl["text_encoder"]["convnext"]["intermediate_dim"],
             txt_enc_cn_layers=ttl["text_encoder"]["convnext"]["num_layers"],
-            vf_est_hidden_dim=ttl["vector_field"]["main_blocks"]["convnext_0"]["idim"],
-            vf_est_interm_dim=ttl["vector_field"]["main_blocks"]["convnext_0"]["intermediate_dim"],
+            vf_est_hidden_dim=512,  # Based on ONNX shapes
+            vf_est_interm_dim=ttl["vector_field"]["main_blocks"]["convnext_0"][
+                "intermediate_dim"
+            ],
             vf_est_blocks=ttl["vector_field"]["main_blocks"]["n_blocks"],
-            vf_est_cn_layers=ttl["vector_field"]["main_blocks"]["convnext_0"]["num_layers"],
-            dur_prd_hidden_dim=dp["sentence_encoder"]["convnext"]["idim"],
-            dur_ref_interm_dim=dp["sentence_encoder"]["convnext"]["intermediate_dim"],
-            dur_ref_attn_dim=dp["sentence_encoder"]["attn_encoder"]["hidden_channels"],
-            dur_ref_cn_layers=dp["sentence_encoder"]["convnext"]["num_layers"],
+            vf_est_cn_layers=ttl["vector_field"]["main_blocks"]["convnext_0"][
+                "num_layers"
+            ],
+            dur_prd_hidden_dim=dp["style_encoder"]["convnext"]["idim"],
+            dur_ref_interm_dim=dp["style_encoder"]["convnext"]["intermediate_dim"],
+            dur_ref_attn_dim=dp["style_encoder"]["style_token_layer"][
+                "style_value_dim"
+            ],
+            dur_ref_cn_layers=dp["style_encoder"]["convnext"]["num_layers"],
+            utt_enc_hidden_dim=dp["sentence_encoder"]["convnext"]["idim"],
             utt_enc_interm_dim=dp["sentence_encoder"]["convnext"]["intermediate_dim"],
             utt_enc_attn_dim=dp["sentence_encoder"]["attn_encoder"]["hidden_channels"],
             utt_enc_cn_layers=dp["sentence_encoder"]["convnext"]["num_layers"],
@@ -69,6 +79,7 @@ class SpeechGenerator(nn.Module):
         dur_ref_interm_dim: int = 256,
         dur_ref_attn_dim: int = 16,
         dur_ref_cn_layers: int = 4,
+        utt_enc_hidden_dim: int = 64,
         utt_enc_interm_dim: int = 256,
         utt_enc_attn_dim: int = 256,
         utt_enc_cn_layers: int = 6,
@@ -87,16 +98,17 @@ class SpeechGenerator(nn.Module):
         self.dur_predictor: DurationPredictor = DurationPredictor(
             input_dim=latent_dim,
             hidden_dim=dur_prd_hidden_dim,
-            ref_interm_dim=dur_ref_interm_dim,
-            ref_attn_dim=dur_ref_attn_dim,
-            ref_cn_layers=dur_ref_cn_layers,
-            utt_vocab_size=txt_enc_vocab_size,
-            utt_interm_dim=utt_enc_interm_dim,
-            utt_attn_dim=utt_enc_attn_dim,
-            utt_cn_layers=utt_enc_cn_layers,
+            intermediate_dim=dur_ref_interm_dim,
+            attn_dim=dur_ref_attn_dim,
+            n_cn_layers=dur_ref_cn_layers,
+            vocab_size=txt_enc_vocab_size,
+            txt_hidden_dim=utt_enc_hidden_dim,
+            txt_interm_dim=utt_enc_interm_dim,
+            txt_attn_dim=utt_enc_attn_dim,
+            txt_cn_layers=utt_enc_cn_layers,
         )
         self.lat_encoder: LatentEncoder = LatentEncoder(
-            input_dim=latent_dim,
+            latent_dim=latent_dim,
             ref_enc_hidden_dim=ref_enc_hidden_dim,
             ref_enc_interm_dim=ref_enc_interm_dim,
             ref_enc_cn_layers=ref_enc_cn_layers,
@@ -108,11 +120,8 @@ class SpeechGenerator(nn.Module):
             vf_est_interm_dim=vf_est_interm_dim,
             vf_est_blocks=vf_est_blocks,
             vf_est_cn_layers=vf_est_cn_layers,
-            time_embed_dim=time_embed_dim,
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
-            batch_exp_factor=lat_batch_exp_factor,
-            p_uncond=lat_p_uncond,
         )
         self.crop_len: int = lat_crop_len
         self.x_ref: torch.Tensor | None = None
@@ -136,18 +145,22 @@ class SpeechGenerator(nn.Module):
 
     def load_from_onnx(self: SpeechGenerator, onnx_dir: str | Path) -> None:
         from supertonic_tts.utils.onnx_loader import load_speech_generator_from_onnx
+
         load_speech_generator_from_onnx(self, onnx_dir)
 
     def forward(
-        self: SpeechGenerator, x_txt: torch.Tensor, x_lat: torch.Tensor, text_mask: torch.Tensor | None = None
+        self: SpeechGenerator,
+        x_txt: torch.Tensor,
+        x_lat: torch.Tensor,
+        text_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         device = x_lat.device
         x_lat = self.lat_compressor(x_lat)  # B, T, C
         mask = self.sample_mask(x_lat.size(1))
         mask = mask.to(device)
         x_ref = x_lat[:, mask, :]
-        x_len = self.dur_predictor(x_ref, x_txt, text_mask=text_mask)
-        v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat, text_mask=text_mask)
+        x_len = self.dur_predictor(x_ref, x_txt)
+        v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat)
         mask = torch.logical_not(mask)
         return v_hat[:, mask, :], dx_t[:, mask, :], x_len
 
@@ -163,16 +176,20 @@ class SpeechGenerator(nn.Module):
         if x_ref.ndim == 2:
             x_ref = x_ref[None, :, :]
         with torch.no_grad():
-            x_len = self.dur_predictor.predict(x_ref, x_txt, text_mask=text_mask)
-            max_batch_len = math.ceil(x_len.max().item() / self.lat_compressor.compression_factor)
+            x_len = self.dur_predictor(x_ref, x_txt)  # Simple forward for now
+            max_batch_len = math.ceil(
+                x_len.max().item() / self.lat_compressor.compression_factor
+            )
             max_len = max_batch_len * self.lat_compressor.compression_factor
             mask = torch.stack(
                 [
-                    nn.functional.pad(
-                        torch.ones(item_len), (0, max_len - item_len)
-                    ) for item_len in x_len.tolist()
-                ], dim=0
+                    nn.functional.pad(torch.ones(item_len), (0, max_len - item_len))
+                    for item_len in x_len.tolist()
+                ],
+                dim=0,
             )[:, :, None].to(x_txt.device)
-            x_lat_hat = self.lat_encoder.predict(x_ref, x_txt, max_batch_len, n_steps=n_steps, text_mask=text_mask)
+            x_lat_hat = self.lat_encoder.predict(
+                x_ref, x_txt, max_batch_len, n_steps=n_steps
+            )
             x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
         return x_lat_hat * mask
