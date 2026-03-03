@@ -21,40 +21,32 @@ def load_onnx_weights(
         i.name: numpy_helper.to_array(i) for i in onnx_model.graph.initializer
     }
 
-    # Map Linear layer weights that were exported as onnx::MatMul
-    # This is a heuristic based on observed patterns in the vector estimator
-    matmul_map = {}
-    if "vector_estimator" in str(onnx_path):
-        # Specific mappings for VectorFieldEstimator based on inspection
-        matmul_map = {
-            "time_encoder.mlp.0.linear.weight": "onnx::MatMul_3102",  # Example from previous log
-            "time_encoder.mlp.2.linear.weight": "onnx::MatMul_3103",
-            "main_blocks.3.W_query.linear.weight": "onnx::MatMul_3101",
-            "main_blocks.3.W_key.linear.weight": "onnx::MatMul_3102",  # reused? no, check logs
-            "main_blocks.3.W_value.linear.weight": "onnx::MatMul_3103",
-            "main_blocks.3.out_fc.linear.weight": "onnx::MatMul_3110",
-        }
-        # Generic MatMul search if direct mapping is too hard
-        matmuls = [
-            i.name for i in onnx_model.graph.initializer if "onnx::MatMul" in i.name
-        ]
-        matmuls.sort()  # Ensure consistent order
-
     state_dict = model.state_dict()
     loaded_keys = []
 
-    # For MatMul mapping in VectorField, we'll try a positional matching for Linear weights
-    vf_linear_weights = [
-        k
-        for k in state_dict.keys()
-        if k.endswith(".linear.weight") or k.endswith(".net.weight")
-    ]
+    # Generic MatMul search for anonymous weights
     matmul_inits = [
         i.name for i in onnx_model.graph.initializer if "onnx::MatMul" in i.name
     ]
-    # Filter out small ones that might be something else
-    matmul_inits = [m for m in matmul_inits if initializers[m].ndim == 2]
     matmul_inits.sort()
+
+    # Collect all linear/conv weights that might be mapped to MatMuls
+    target_weights = [
+        k
+        for k in state_dict.keys()
+        if any(
+            x in k
+            for x in [
+                ".linear.weight",
+                ".net.weight",
+                ".W_query.linear.weight",
+                ".W_key.linear.weight",
+                ".W_value.linear.weight",
+                ".out_fc.linear.weight",
+            ]
+        )
+    ]
+    target_weights.sort()
 
     for name, param in state_dict.items():
         # Direct mapping
@@ -71,25 +63,20 @@ def load_onnx_weights(
                 if alt in initializers:
                     onnx_name = alt
 
+        weight = None
         if onnx_name in initializers:
             weight = initializers[onnx_name]
-        elif name in matmul_map:
-            weight = initializers[matmul_map[name]]
-        else:
-            # Positional fallback for MatMul nodes in VectorField
-            if "vector_field" in prefix and (
-                ".linear.weight" in name or ".net.weight" in name
-            ):
-                try:
-                    idx = vf_linear_weights.index(name)
-                    if idx < len(matmul_inits):
-                        weight = initializers[matmul_inits[idx]]
-                    else:
-                        continue
-                except ValueError:
-                    continue
-            else:
-                continue
+        elif name in target_weights:
+            # Positional fallback for anonymous MatMul nodes
+            try:
+                idx = target_weights.index(name)
+                if idx < len(matmul_inits):
+                    weight = initializers[matmul_inits[idx]]
+            except ValueError:
+                pass
+
+        if weight is None:
+            continue
 
         # Handle dimension mismatches
         if weight.shape != param.shape:
