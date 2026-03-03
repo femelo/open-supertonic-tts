@@ -20,8 +20,8 @@ class TextEmbedder(nn.Module):
         return next(self.parameters()).device
 
     def encode(self: TextEmbedder, tokens: torch.Tensor) -> torch.Tensor:
-        x = self.vectorizer.vectorize(index_seq=tokens)
-        x = self.embedding(x)  # (B, T, E)
+        # tokens are indices (B, T) from TextVectorizer
+        x = self.embedding(tokens)  # (B, T, E)
         return x
 
     def forward(self: TextEmbedder, tokens: torch.Tensor) -> torch.Tensor:

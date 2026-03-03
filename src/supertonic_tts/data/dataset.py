@@ -18,6 +18,7 @@ from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
+_VECTORIZER = TextVectorizer()
 
 
 @dataclass
@@ -126,7 +127,7 @@ class UtteranceDataset(IterableDataset):
     def load_utterance(line: str) -> Utterance:
         utt_dict: dict[str, Any] = json.loads(line)
         return Utterance(
-            token_sequence=TextVectorizer.tokenize_str(
+            token_sequence=_VECTORIZER.tokenize_str(
                 utt_dict["text"], return_tensor=False
             ),  # type: ignore
             audio_path=Path(utt_dict["audio_path"]),
