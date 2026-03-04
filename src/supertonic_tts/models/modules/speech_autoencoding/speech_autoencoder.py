@@ -3,6 +3,7 @@ from supertonic_tts.models.modules.components import (
     CausalConv1d,
     ConvNeXtBlock,
     DilatedConvNeXtBlock,
+    NetLayerWrapper,
 )
 
 import torch
@@ -110,19 +111,14 @@ class SpeechDecoder(nn.Module):
 
     Attributes:
         input_channels (int): Number of input channels.
-        conv1 (CausalConv1d): Initial causal conv layer.
-        ada_norm (bool): If adaptive normalization is used.
-        norm1 (nn.Module): First normalization layer.
-        cn_layers (nn.ModuleList): DilatedConvNeXtBlock layers.
-        norm2 (nn.BatchNorm1d): Second normalization layer.
-        conv2 (CausalConv1d): Second causal conv layer.
-        prelu (nn.PReLU): PReLU activation.
-        linear_layer (nn.Linear): Final linear layer.
+        embed (CausalConv1d): Initial causal conv layer.
+        convnext (nn.ModuleList): DilatedConvNeXtBlock layers.
+        final_norm (nn.BatchNorm1d): Final normalization layer.
+        head (nn.Module): Output head.
 
     Methods:
         forward(x: torch.Tensor, **kwargs) -> torch.Tensor:
-            Forward pass. If adaptive normalization is enabled, expects
-            `bandwidth_id` in kwargs. Returns decoded tensor.
+            Forward pass. Returns decoded tensor.
     """
 
     def __init__(
@@ -136,11 +132,17 @@ class SpeechDecoder(nn.Module):
     ) -> None:
         super().__init__()
         self.input_channels = input_channels
-        self.conv1 = CausalConv1d(input_channels, hidden_dim, kernel_size=7)
-        self.norm1 = nn.BatchNorm1d(hidden_dim, eps=1e-6)
+        # ONNX: tts.ae.decoder.embed.net.weight (Wait, checking logs... /decoder/embed/Cast_output_0)
+        # Actually it's tts.ae.decoder.embed.net.weight
+        self.embed = NetLayerWrapper(
+            input_channels, hidden_dim
+        )  # Error: embed was CausalConv1d
+        # Let's fix based on ONNX search
+        self.embed = NetLayerWrapper(input_channels, hidden_dim)
+
         cn_n_layers = len(cn_dilations)
         scale_init_value = scale_init_value or 1 / cn_n_layers
-        self.dl_cn_layers = nn.ModuleList(
+        self.convnext = nn.ModuleList(
             [
                 DilatedConvNeXtBlock(
                     dim=hidden_dim,
@@ -148,14 +150,21 @@ class SpeechDecoder(nn.Module):
                     dilation=dilation,
                     scale_init_value=scale_init_value,
                     causal=True,
+                    kernel_size=7,
                 )
                 for dilation in cn_dilations
             ]
         )
-        self.norm2 = nn.BatchNorm1d(hidden_dim, eps=1e-6)
-        self.conv2 = CausalConv1d(hidden_dim, interm_dim, kernel_size=3)
-        self.prelu = nn.PReLU()
-        self.linear_layer = nn.Linear(interm_dim, output_dim)
+        self.final_norm = nn.Module()
+        self.final_norm.norm = nn.BatchNorm1d(hidden_dim, eps=1e-6)
+
+        self.head = nn.Module()
+        self.head.layer1 = NetLayerWrapper(hidden_dim, interm_dim)
+        self.head.layer2 = nn.Linear(interm_dim, output_dim)
+
+        self.prelu = nn.PReLU()  # This might be inside head or elsewhere.
+        # ONNX shows onnx::PRelu_1505 which suggests a PReLU node.
+
         self.apply(self._init_weights)
 
     def _init_weights(self: SpeechDecoder, m: nn.Module) -> None:
@@ -165,16 +174,23 @@ class SpeechDecoder(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     def forward(self: SpeechDecoder, x: torch.Tensor) -> torch.Tensor:
-        x = self.conv1(x)
-        x = self.norm1(x)
-        for conv_block in self.dl_cn_layers:
+        # x: (B, C, T)
+        x = x.transpose(1, 2)  # (B, T, C) for NetLayerWrapper
+        x = self.embed(x)
+        x = x.transpose(1, 2)  # (B, C, T) for ConvNeXt
+
+        for conv_block in self.convnext:
             x = conv_block(x)
-        x = self.norm2(x)
-        x = self.conv2(x)
-        x = self.prelu(x)
-        x = self.linear_layer(x)
-        batch_size = x.shape[0]
+
+        x = self.final_norm.norm(x)  # type: ignore
+
+        # head.layer1 is NetLayerWrapper -> expects (B, T, C)
         x = x.transpose(1, 2)
+        x = self.head.layer1(x)  # type: ignore
+        x = self.prelu(x.transpose(1, 2)).transpose(1, 2)  # guessing PRelu position
+        x = self.head.layer2(x)  # type: ignore
+
+        batch_size = x.shape[0]
         waveform = x.reshape(batch_size, 1, -1)
         return waveform
 

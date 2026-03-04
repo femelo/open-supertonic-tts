@@ -120,16 +120,30 @@ def load_speech_generator_from_onnx(
     onnx_dir = Path(onnx_dir)
 
     # TTL Components
-    if  hasattr(model, "lat_encoder") and isinstance(model.lat_encoder, nn.Module):
+    if hasattr(model, "lat_encoder"):
         load_onnx_weights(
-            model.lat_encoder, onnx_dir / "text_encoder.onnx", prefix=prefix
+            model.lat_encoder,  # type: ignore
+            onnx_dir / "text_encoder.onnx",
+            prefix=prefix,
         )
         load_onnx_weights(
-            model.lat_encoder, onnx_dir / "vector_estimator.onnx", prefix=prefix
+            model.lat_encoder,  # type: ignore
+            onnx_dir / "vector_estimator.onnx",
+            prefix=prefix,
         )
 
     # Duration Predictor
-    if hasattr(model, "dur_predictor") and isinstance(model.dur_predictor, nn.Module):
+    if hasattr(model, "dur_predictor"):
         load_onnx_weights(
-            model.dur_predictor, onnx_dir / "duration_predictor.onnx", prefix="tts.dp."
+            model.dur_predictor,  # type: ignore
+            onnx_dir / "duration_predictor.onnx",
+            prefix="tts.dp.",
+        )
+
+    # Vocoder / SpeechDecoder
+    if hasattr(model, "vocoder"):
+        load_onnx_weights(
+            model.vocoder,  # type: ignore
+            onnx_dir / "vocoder.onnx",
+            prefix="tts.ae.decoder.",
         )

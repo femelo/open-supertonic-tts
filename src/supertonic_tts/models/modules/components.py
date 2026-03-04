@@ -32,7 +32,7 @@ class LayerNormWrapper(nn.Module):
         self.norm.norm = nn.LayerNorm(dim, eps=eps)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.norm.norm(x)
+        return self.norm.norm(x)  # type: ignore
 
 
 class LinearLayerWrapper(nn.Module):
@@ -387,23 +387,28 @@ class DilatedConvNeXtBlock(nn.Module):
     ) -> None:
         super().__init__()
         if causal:
-            self.dwconv = CausalConv1d(
+            conv = CausalConv1d(
                 dim,
                 dim,
                 kernel_size=kernel_size,
                 padding=(kernel_size - 1) * dilation // 2,
                 dilation=dilation,
                 groups=dim,
-            )  # depthwise conv
+            )
         else:
-            self.dwconv = nn.Conv1d(
+            conv = nn.Conv1d(
                 dim,
                 dim,
                 kernel_size=kernel_size,
                 padding=(kernel_size - 1) * dilation // 2,
                 dilation=dilation,
                 groups=dim,
-            )  # depthwise conv
+            )
+
+        # Match ONNX nesting: dwconv.net.weight
+        self.dwconv = nn.Module()
+        self.dwconv.net = conv
+
         self.norm = LayerNormWrapper(dim, eps=1e-6)
         self.pwconv1 = nn.Linear(
             dim, intermediate_dim
@@ -422,7 +427,7 @@ class DilatedConvNeXtBlock(nn.Module):
     ) -> torch.Tensor:
         residual = x  # (B, T, C)
         x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
-        x = self.dwconv(x)
+        x = self.dwconv.net(x)  # type: ignore
         x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
         x = self.norm(x)
         x = self.pwconv1(x)
