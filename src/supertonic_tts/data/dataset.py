@@ -15,6 +15,7 @@ from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import
     SpeechEncoder,
 )
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
+from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
@@ -208,8 +209,8 @@ class UtteranceCollate:
             audio_padded[utt_idx, :, :audio_len] = utt.audio_norm
             audio_length[utt_idx] = audio_len
 
-        # Generate token sequence mask (B, 1, T)
-        token_seq_mask = _VECTORIZER.length_to_mask(token_seq_length, max_len=max_token_length)
+        # Generate token sequence mask (B, T)
+        token_seq_mask = length_to_mask(token_seq_length, max_len=max_token_length)
 
         latent_sequence: Tensor | None = None
         latent_seq_length: Tensor | None = None

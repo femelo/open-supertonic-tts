@@ -118,4 +118,4 @@ class LatentEncoder(nn.Module):
                     time_steps[i + 1],
                     **cond_vars,
                 )
-        return x * latent_mask
+        return x * latent_mask.unsqueeze(-1)

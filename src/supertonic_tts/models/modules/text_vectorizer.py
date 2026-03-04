@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 import torch.nn as nn
+from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 class TextVectorizer:
@@ -205,22 +206,6 @@ class TextVectorizer:
         ]
         return torch.stack(vector_seq, dim=0)  # (B, T, C)
 
-    def length_to_mask(self, lengths: torch.Tensor, max_len: int | None = None) -> torch.Tensor:
-        """
-        Convert lengths to binary mask.
-
-        Args:
-            lengths: (B,)
-            max_len: int
-
-        Returns:
-            mask: (B, 1, max_len)
-        """
-        max_len = max_len or int(lengths.max().item())
-        ids = torch.arange(0, max_len, device=lengths.device)
-        mask = (ids < lengths.unsqueeze(1)).float()
-        return mask.unsqueeze(1)
-
     def process(
         self,
         text_seq: list[str],
@@ -239,5 +224,5 @@ class TextVectorizer:
         )
         # Derive lengths from indices (non-zero counts)
         lengths = (indices > 0).sum(dim=1)
-        mask = self.length_to_mask(lengths, max_len=indices.size(1))
+        mask = length_to_mask(lengths, max_len=indices.size(1))
         return indices, mask

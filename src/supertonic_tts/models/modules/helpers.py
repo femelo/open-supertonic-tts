@@ -26,12 +26,12 @@ def length_to_mask(length: torch.Tensor, max_len: int | None = None) -> torch.Te
         max_len: int
 
     Returns:
-        mask: (B, max_len, 1)
+        mask: (B, max_len)
     """
     max_len = max_len or int(length.max().int().item())
     ids = torch.arange(0, max_len, device=length.device).unsqueeze(0)  # (1, max_len)
     mask = (ids < length.unsqueeze(1)).float()
-    return mask.reshape(-1, max_len, 1)
+    return mask
 
 
 def mag_stft(
