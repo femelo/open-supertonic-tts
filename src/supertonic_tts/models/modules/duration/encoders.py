@@ -105,13 +105,13 @@ class DPTextEncoder(nn.Module):
     def forward(
         self: DPTextEncoder,
         txt_seq: torch.Tensor,  # vectorized text (B, T, C)
-        text_mask: torch.Tensor | None = None,  # (B, 1, T)
+        text_mask: torch.Tensor | None = None,  # (B, T)
     ) -> torch.Tensor:
         x = self.text_embedder(txt_seq)
         x = self.convnext(x)
 
         if text_mask is not None:
-            x = x * text_mask.transpose(1, 2)
+            x = x * text_mask.unsqueeze(2)  # (B, T, C)
 
         # Append sentence token
         batch_size = x.size(0)

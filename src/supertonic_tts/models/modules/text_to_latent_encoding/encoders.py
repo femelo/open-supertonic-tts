@@ -96,10 +96,15 @@ class TextEncoder(nn.Module):
     def forward(
         self: TextEncoder,
         txt_seq: torch.Tensor,
+        text_mask: torch.Tensor | None = None,  # (B, T)
     ) -> torch.Tensor:
         x = self.text_embedder(txt_seq)
         x = self.convnext(x)
-        x = self.attn_encoder(x)
+
+        if text_mask is not None:
+            x = x * text_mask.unsqueeze(2)  # (B, T, C)
+
+        x = self.attn_encoder(x, keypadding_mask=text_mask)  # (B, T, C)
         return x
 
 
