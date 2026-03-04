@@ -76,6 +76,8 @@ class CausalConv1d(nn.Module):
         in_channels: int,
         out_channels: int,
         kernel_size: int,
+        stride: int = 1,
+        padding: int = 0,
         dilation: int = 1,
         **kwargs: Any,
     ) -> None:
@@ -85,8 +87,8 @@ class CausalConv1d(nn.Module):
             in_channels,
             out_channels,
             kernel_size,
-            stride=1,
-            padding=0,
+            stride=stride,
+            padding=padding,
             dilation=dilation,
             **kwargs,
         )

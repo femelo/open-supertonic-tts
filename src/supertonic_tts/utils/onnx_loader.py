@@ -147,3 +147,18 @@ def load_speech_generator_from_onnx(
             onnx_dir / "vocoder.onnx",
             prefix="tts.ae.decoder.",
         )
+
+
+def load_speech_decoder_from_onnx(
+    model: nn.Module, onnx_dir: str | Path,
+) -> None:
+    """Specialized loader for SpeechDecoder using an ONNX file."""
+    onnx_dir = Path(onnx_dir)
+
+    # Vocoder / SpeechDecoder
+    if hasattr(model, "vocoder"):
+        load_onnx_weights(
+            model.vocoder,  # type: ignore
+            onnx_dir / "vocoder.onnx",
+            prefix="tts.ae.decoder.",
+        )

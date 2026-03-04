@@ -10,7 +10,6 @@ from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 class TextVectorizer:
-    vocab_size: int = 256
     offset: int = 1  # reserve 0 for padding
     AVAILABLE_LANGS = ["en", "ko", "es", "pt", "fr"]
 
@@ -178,33 +177,6 @@ class TextVectorizer:
             index_seq = [x[:out_len] for x in index_seq]
 
         return torch.stack(index_seq, dim=0)  # (B, T)  # type: ignore
-
-    def vectorize_str(self, index_seq: torch.Tensor) -> torch.Tensor:
-        # index_seq: (T,)
-        # Mask for valid tokens (non-padding)
-        mask = index_seq > 0
-        # Prepare output: (T, vocab_size) initialized to 0
-        out = torch.zeros((index_seq.size(0), self.vocab_size), device=index_seq.device)
-        if mask.any():
-            # Subtract offset to get back to 0-based indexer values
-            indices = (index_seq[mask] - self.offset).to(torch.int64)
-            # One-hot returns (N_nonzero, vocab_size)
-            one_hot = nn.functional.one_hot(
-                indices, num_classes=self.vocab_size
-            ).float()
-            out[mask] = one_hot
-        return out
-
-    def vectorize(
-        self,
-        index_seq: torch.Tensor,
-    ) -> torch.Tensor:
-        # Batch version of vectorize_str
-        # split returns tensors of shape (1, T). We squeeze to (T,)
-        vector_seq = [
-            self.vectorize_str(s.squeeze(0)) for s in torch.split(index_seq, 1, dim=0)
-        ]
-        return torch.stack(vector_seq, dim=0)  # (B, T, C)
 
     def process(
         self,

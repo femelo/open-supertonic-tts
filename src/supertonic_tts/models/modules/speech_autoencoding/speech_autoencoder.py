@@ -167,6 +167,11 @@ class SpeechDecoder(nn.Module):
 
         self.apply(self._init_weights)
 
+    def load_from_onnx(self: SpeechDecoder, onnx_dir: str | Path) -> None:
+        from supertonic_tts.utils.onnx_loader import load_speech_decoder_from_onnx
+
+        load_speech_decoder_from_onnx(self, onnx_dir)
+
     def _init_weights(self: SpeechDecoder, m: nn.Module) -> None:
         if isinstance(m, (nn.Conv1d, nn.Linear)):
             nn.init.trunc_normal_(m.weight, std=0.02)
