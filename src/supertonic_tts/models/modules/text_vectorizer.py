@@ -3,7 +3,6 @@ import json
 import re
 import unicodedata
 from pathlib import Path
-from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -14,7 +13,7 @@ class TextVectorizer:
     offset: int = 1  # reserve 0 for padding
     AVAILABLE_LANGS = ["en", "ko", "es", "pt", "fr"]
 
-    def __init__(self, indexer_path: Optional[str | Path] = None):
+    def __init__(self, indexer_path: str | Path | None = None):
         if indexer_path is None:
             # Try to locate the default asset
             # src/supertonic_tts/models/modules/text_vectorizer.py -> ... -> assets/onnx/unicode_indexer.json
@@ -206,7 +205,7 @@ class TextVectorizer:
         ]
         return torch.stack(vector_seq, dim=0)  # (B, T, C)
 
-    def length_to_mask(self, lengths: torch.Tensor, max_len: Optional[int] = None) -> torch.Tensor:
+    def length_to_mask(self, lengths: torch.Tensor, max_len: int | None = None) -> torch.Tensor:
         """
         Convert lengths to binary mask.
 

@@ -2,7 +2,6 @@ import json
 import os
 import time
 from contextlib import contextmanager
-from typing import Optional
 from unicodedata import normalize
 
 import numpy as np
@@ -190,7 +189,7 @@ class TextToSpeech:
         dur_onnx, *_ = self.dp_ort.run(
             None, {"text_ids": text_ids, "style_dp": style.dp, "text_mask": text_mask}
         )
-        dur_onnx = dur_onnx / speed
+        dur_onnx = dur_onnx / speed  # type: ignore
         text_emb_onnx, *_ = self.text_enc_ort.run(
             None,
             {"text_ids": text_ids, "style_ttl": style.ttl, "text_mask": text_mask},
@@ -212,7 +211,7 @@ class TextToSpeech:
                 },
             )
         wav, *_ = self.vocoder_ort.run(None, {"latent": xt})
-        return wav, dur_onnx
+        return wav, dur_onnx  # type: ignore
 
     def __call__(
         self,
@@ -240,8 +239,8 @@ class TextToSpeech:
                     (1, int(silence_duration * self.sample_rate)), dtype=np.float32
                 )
                 wav_cat = np.concatenate([wav_cat, silence, wav], axis=1)
-                dur_cat += dur_onnx + silence_duration
-        return wav_cat, dur_cat
+                dur_cat += dur_onnx + silence_duration  # type: ignore
+        return wav_cat, dur_cat  # type: ignore
 
     def batch(
         self,
@@ -254,7 +253,7 @@ class TextToSpeech:
         return self._infer(text_list, lang_list, style, total_step, speed)
 
 
-def length_to_mask(lengths: np.ndarray, max_len: Optional[int] = None) -> np.ndarray:
+def length_to_mask(lengths: np.ndarray, max_len: int | None = None) -> np.ndarray:
     """
     Convert lengths to binary mask.
 
@@ -265,7 +264,7 @@ def length_to_mask(lengths: np.ndarray, max_len: Optional[int] = None) -> np.nda
     Returns:
         mask: (B, 1, max_len)
     """
-    max_len = max_len or lengths.max()
+    max_len = max_len or int(lengths.max())
     ids = np.arange(0, max_len)
     mask = (ids < np.expand_dims(lengths, axis=1)).astype(np.float32)
     return mask.reshape(-1, 1, max_len)

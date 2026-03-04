@@ -1,5 +1,4 @@
 import torch
-from typing import Optional
 
 
 @torch.jit.script
@@ -18,7 +17,7 @@ def get_padding(kernel_size: int, dilation: int = 1) -> int:
     return int((kernel_size * dilation - dilation) / 2)
 
 
-def length_to_mask(length: torch.Tensor, max_len: Optional[int] = None) -> torch.Tensor:
+def length_to_mask(length: torch.Tensor, max_len: int | None = None) -> torch.Tensor:
     """
     Convert length to binary mask.
 
