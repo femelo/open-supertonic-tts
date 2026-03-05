@@ -189,7 +189,12 @@ class SpeechGenerator(nn.Module):
             duration = x_len / speed
             latent_length, latent_mask = self.get_latent_attributes(duration)
             x_lat_hat = self.lat_encoder.predict(
-                x_ref, x_txt, text_mask, latent_length=latent_length, latent_mask=latent_mask, n_steps=n_steps
+                x_ref,
+                x_txt,
+                text_mask,
+                latent_length=latent_length,
+                latent_mask=latent_mask,
+                n_steps=n_steps,
             )
             # x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
             audio = speech_decoder.decode(x_lat_hat) 
