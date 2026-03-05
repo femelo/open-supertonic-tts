@@ -16,64 +16,63 @@ class VectorFieldEstimator(nn.Module):
     def __init__(
         self: VectorFieldEstimator,
         input_dim: int = 144,
-        hidden_dim: int = 1024,
-        intermediate_dim: int = 4096,
+        hidden_dim: int = 512,
+        intermediate_dim: int = 1024,
         n_blocks: int = 4,
         n_cn_layers: int = 4,
-        lref_embed_dim: int = 128,
-        text_embed_dim: int = 128,
+        time_hidden_dim: int = 256,
+        time_embed_dim: int = 64,
+        text_embed_dim: int = 256,
+        lref_embed_dim: int = 256,
     ) -> None:
         super().__init__()
         self.input_dim = input_dim
         # ONNX: tts.ttl.vector_field.proj_in.net.weight
         self.proj_in = NetLayerWrapper(input_dim, hidden_dim, bias=True)
-        self.time_encoder = TimeEncoder(hidden_dim)
+        self.time_encoder = TimeEncoder(embed_dim=time_embed_dim, hidden_dim=time_hidden_dim)
 
         # main_blocks is a flat list of components indexed 0 to 23
         self.main_blocks = nn.ModuleList()
         for i in range(n_blocks):
-            # 0. convnext (Dilated list)
+            # 1. Dilated ConvNext (dilated list)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [
                         DilatedConvNeXtBlock(
                             dim=hidden_dim,
                             intermediate_dim=intermediate_dim,
-                            dilation=3**j,
+                            dilation=2 ** j,
                             kernel_size=5,
                         )
                         for j in range(n_cn_layers)
                     ]
                 )
             )
-            # 1. linear
-            self.main_blocks.append(NetLayerWrapper(hidden_dim, hidden_dim, bias=True))
-            # 2. convnext (Single block)
+            # 2. Time conditioning (Linear)
+            self.main_blocks.append(
+                NetLayerWrapper(time_embed_dim, hidden_dim, bias=True)
+            )
+            # 3. ConvNext (single block)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
                 )
             )
-            # 3. attn (Time)
+            # 4. Text conditioning
             self.main_blocks.append(
                 CrossAttentionBlock(
-                    dim=hidden_dim, k_dim=hidden_dim, v_dim=hidden_dim, layer_norm=True
+                    dim=text_embed_dim, k_dim=hidden_dim, v_dim=hidden_dim, layer_norm=True
                 )
             )
-            # 4. convnext (Single block)
+            # 5. ConvNext (single block)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
                 )
             )
-            # 5. attention (Text)
+            # 6. Reference conditioning
             self.main_blocks.append(
-                CrossAttentionBlock(
-                    dim=hidden_dim,
-                    k_dim=text_embed_dim,
-                    v_dim=text_embed_dim,
-                    layer_norm=True,
-                )
+                NetLayerWrapper(lref_embed_dim, hidden_dim, bias=True)
             )
 
         self.last_convnext = ConvNextLayerList(
@@ -93,21 +92,21 @@ class VectorFieldEstimator(nn.Module):
         lref_embed: torch.Tensor,
     ) -> torch.Tensor:
         x = self.proj_in(x)
-        t_embed = self.time_encoder(time_embed)
+        time_embed = self.time_encoder(time_embed)
 
         for i in range(0, len(self.main_blocks), 6):
-            # 0. convnext
+            # 1. Dilated ConvNext (dilated list)
             x = self.main_blocks[i](x)
-            # 1. linear
-            x = self.main_blocks[i + 1](x)
-            # 2. convnext
+            # 2. Time conditioning
+            x += self.main_blocks[i + 1](time_embed)
+            # 3. ConvNext
             x = self.main_blocks[i + 2](x)
-            # 3. attn (Time)
-            x = self.main_blocks[i + 3](k=t_embed, v=t_embed, q=x)[0]
-            # 4. convnext
+            # 4. Text conditioning
+            x = self.main_blocks[i + 3](k=x, v=x, q=text_embed)[0]
+            # 5. ConvNext
             x = self.main_blocks[i + 4](x)
-            # 5. attention (Text)
-            x = self.main_blocks[i + 5](k=text_embed, v=text_embed, q=x)[0]
+            # 6. Reference conditioning
+            x += self.main_blocks[i + 5](lref_embed)
 
         x = self.last_convnext(x)
         v = self.proj_out(x)

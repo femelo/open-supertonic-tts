@@ -530,13 +530,15 @@ class SinusoidalPositionalEmbedding(nn.Module):
 
 
 class TimeEncoder(nn.Module):
-    def __init__(self, dim: int):
+    def __init__(self: TimeEncoder, embed_dim: int = 64, hidden_dim: int = 256) -> None:
         super().__init__()
         # In VectorFieldEstimator, ONNX shows mlp.2.linear.weight as (64, 256)
         # regardless of the hidden_dim (512) used elsewhere.
-        self.sinusoidal = SinusoidalPositionalEmbedding(64)
+        self.sinusoidal = SinusoidalPositionalEmbedding(embed_dim)
         self.mlp = nn.Sequential(
-            LinearLayerWrapper(64, 256), nn.Mish(), LinearLayerWrapper(256, 64)
+            LinearLayerWrapper(embed_dim, hidden_dim),
+            nn.Mish(),
+            LinearLayerWrapper(hidden_dim, embed_dim),
         )
 
     def forward(self, t: torch.Tensor) -> torch.Tensor:
@@ -550,17 +552,11 @@ class CrossAttentionBlock(nn.Module):
         output_dim: int | None = None,
         k_dim: int | None = None,
         v_dim: int | None = None,
-        learnable_query_size: int = 0,
         dropout_p: float = 0.0,
         layer_norm: bool = False,
         include_pos_params: bool = True,
     ) -> None:
         super().__init__()
-        self.learnable_query: bool = learnable_query_size > 0
-        self.query_param: nn.Parameter | None = None
-
-        if self.learnable_query:
-            self.query_param = nn.Parameter(torch.randn(1, learnable_query_size, dim))
 
         self.W_query = LinearLayerWrapper(dim, dim)
         self.W_key = LinearLayerWrapper(k_dim or dim, dim)
@@ -579,20 +575,11 @@ class CrossAttentionBlock(nn.Module):
         self,
         k: torch.Tensor,  # (B, T, C)
         v: torch.Tensor,  # (B, T, C)
-        q: torch.Tensor | None = None,  # (B, T, C_q) or None if learnable
+        q: torch.Tensor,  # (B, T, C_q)
         attn_mask: torch.Tensor | None = None,  # (B, T_q, T) or None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        batch_size = k.shape[0]
-
-        if self.learnable_query:
-            query = self.query_param.expand(batch_size, -1, -1)  # type: ignore
-        elif q is not None:
-            query = q
-        else:
-            raise ValueError("Query must be provided if not learnable.")
-
-        q_proj = self.W_query(query)
+        q_proj = self.W_query(q)
         k_proj = self.W_key(k)
         v_proj = self.W_value(v)
 
@@ -610,7 +597,7 @@ class CrossAttentionBlock(nn.Module):
         if self.norm is not None:
             attn_out = self.norm(attn_out)
 
-        return attn_out, query
+        return attn_out, q
 
 
 class FFNBlock(nn.Module):
