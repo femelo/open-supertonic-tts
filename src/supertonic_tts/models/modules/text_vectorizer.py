@@ -10,7 +10,6 @@ from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 class TextVectorizer:
-    offset: int = 1  # reserve 0 for padding
     AVAILABLE_LANGS = ["en", "ko", "es", "pt", "fr"]
 
     def __init__(self, indexer_path: str | Path | None = None):
@@ -128,21 +127,7 @@ class TextVectorizer:
         text = self._preprocess_text(text, lang)
 
         unicode_values = [ord(char) for char in text]
-
-        # Map via indexer and apply offset
-        # Handle cases where unicode value might be out of range of indexer
-        token_lst = []
-        for val in unicode_values:
-            if val < len(self.indexer):
-                idx = self.indexer[val]
-                if (
-                    idx != -1
-                ):  # assuming -1 is invalid in indexer based on file inspection
-                    token_lst.append(idx + self.offset)
-            # If val >= len(indexer) or idx == -1, skip or use unknown?
-            # Helper implementation:
-            # text_ids[i, : len(unicode_vals)] = np.array([self.indexer[val] for val in unicode_vals], dtype=np.int64)
-            # It assumes all vals are in range and valid.
+        token_lst = [self.indexer[val] for val in unicode_values]
 
         if return_tensor:
             return torch.tensor(token_lst, dtype=torch.int64)
@@ -155,7 +140,7 @@ class TextVectorizer:
         truncate: bool = True,
         padding: bool = True,
         max_len: int = 1024,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         if isinstance(lang_seq, str):
             lang_seq = [lang_seq] * len(text_seq)
 
@@ -163,20 +148,24 @@ class TextVectorizer:
             "Text sequence and language sequence must have the same length"
         )
 
-        index_seq = [self.tokenize_str(txt, lng) for txt, lng in zip(text_seq, lang_seq)]
+        ind_seq = [self.tokenize_str(txt, lng) for txt, lng in zip(text_seq, lang_seq)]
+        len_seq = [idx.size(0) for idx in ind_seq]  # type: ignore
 
-        max_len_ = max([idx.size(0) for idx in index_seq]) if index_seq else 0  # type: ignore
+        max_len_ = max(len_seq) if ind_seq else 0  # type: ignore
         out_len = min(max_len_, max_len) if truncate else max_len_
 
         if padding:
-            index_seq = [
+            ind_seq = [
                 nn.functional.pad(x, (0, max(0, out_len - x.size(0))))[:out_len]  # type: ignore
-                for x in index_seq
+                for x in ind_seq
             ]
         elif truncate:
-            index_seq = [x[:out_len] for x in index_seq]
+            ind_seq = [x[:out_len] for x in ind_seq]
 
-        return torch.stack(index_seq, dim=0)  # (B, T)  # type: ignore
+        token_seq = torch.stack(ind_seq, dim=0)  # (B, T)  # type: ignore
+        mask = length_to_mask(len_seq, max_len=out_len)  # (B, T)  # type: ignore
+
+        return token_seq, mask
 
     def process(
         self,
@@ -186,15 +175,11 @@ class TextVectorizer:
         padding: bool = True,
         max_len: int = 1024,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Combines tokenization (text -> indices)
-        indices = self.tokenize(
+        tokens, mask = self.tokenize(
             text_seq,
             lang_seq=lang_seq,
             truncate=truncate,
             padding=padding,
             max_len=max_len,
         )
-        # Derive lengths from indices (non-zero counts)
-        lengths = (indices > 0).sum(dim=1)
-        mask = length_to_mask(lengths, max_len=indices.size(1))
-        return indices, mask
+        return tokens, mask
