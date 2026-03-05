@@ -61,7 +61,14 @@ class VectorFieldEstimator(nn.Module):
             # 4. Text conditioning
             self.main_blocks.append(
                 CrossAttentionBlock(
-                    dim=text_embed_dim, k_dim=hidden_dim, v_dim=hidden_dim, layer_norm=True
+                    dim=hidden_dim,
+                    k_dim=text_embed_dim,
+                    v_dim=text_embed_dim,
+                    layer_norm=True,
+                    n_heads=4,
+                    use_residual=True,
+                    rotary_base=10000,
+                    rotary_scale=1.0,
                 )
             )
             # 5. ConvNext (single block)
@@ -102,7 +109,7 @@ class VectorFieldEstimator(nn.Module):
             # 3. ConvNext
             x = self.main_blocks[i + 2](x)
             # 4. Text conditioning
-            x = self.main_blocks[i + 3](k=x, v=x, q=text_embed)[0]
+            x = self.main_blocks[i + 3](k=text_embed, v=text_embed, q=x)
             # 5. ConvNext
             x = self.main_blocks[i + 4](x)
             # 6. Reference conditioning

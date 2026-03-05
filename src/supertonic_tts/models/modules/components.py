@@ -5,6 +5,7 @@ import math
 import torch
 from torch import nn
 from torch.nn.utils import remove_weight_norm, weight_norm
+from einops import rearrange
 from supertonic_tts.models.modules.helpers import fused_add_tanh_sigmoid_multiply
 
 
@@ -547,42 +548,84 @@ class TimeEncoder(nn.Module):
 
 class CrossAttentionBlock(nn.Module):
     def __init__(
-        self: CrossAttentionBlock,
+        self,
         dim: int,
         output_dim: int | None = None,
         k_dim: int | None = None,
         v_dim: int | None = None,
         dropout_p: float = 0.0,
         layer_norm: bool = False,
-        include_pos_params: bool = True,
+        n_heads: int = 1,
+        use_residual: bool = True,
+        rotary_base: int = 10000,
+        rotary_scale: float = 1.0,  # Usually a float for scaling
     ) -> None:
         super().__init__()
+        self.dim = dim
+        self.n_heads = n_heads
+        self.use_residual = use_residual
+        self.head_dim = dim // n_heads
 
-        self.W_query = LinearLayerWrapper(dim, dim)
-        self.W_key = LinearLayerWrapper(k_dim or dim, dim)
-        self.W_value = LinearLayerWrapper(v_dim or dim, output_dim or dim)
+        # Projections
+        self.W_query = LinearLayerWrapper(dim, dim, bias=False)
+        self.W_key = LinearLayerWrapper(k_dim or dim, dim, bias=False)
+        self.W_value = LinearLayerWrapper(v_dim or dim, output_dim or dim, bias=False)
         self.out_fc = LinearLayerWrapper(output_dim or dim, output_dim or dim)
 
-        if include_pos_params:
-            # RoPE-like / Sine positional parameters seen in ONNX
-            self.theta = nn.Parameter(torch.randn(1, 1, 32))
-            self.increments = nn.Parameter(torch.randn(1, 1000, 1))
+        # RoPE parameters
+        self.rotary_base = rotary_base
+        self.rotary_scale = rotary_scale
+        # Precompute inverse frequencies
+        inv_freq = 1.0 / (
+            rotary_base ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
+        )
+        self.register_buffer("inv_freq", inv_freq)
 
-        self.dropout_p: float = dropout_p
-        self.norm = LayerNormWrapper(output_dim or dim) if layer_norm else None
+        self.dropout_p = dropout_p
+        self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
+
+    def _apply_rope(self, x: torch.Tensor, seq_len: int):
+        # x shape: (batch, n_heads, seq_len, head_dim)
+        t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
+        t = t * self.rotary_scale
+        freqs = torch.einsum("i,j->ij", t, self.inv_freq)  # (seq_len, head_dim/2)
+        emb = torch.cat((freqs, freqs), dim=-1)  # (seq_len, head_dim)
+
+        # Broadcase to (1, 1, seq_len, head_dim)
+        cos = emb.cos()[None, None, :, :]
+        sin = emb.sin()[None, None, :, :]
+
+        # Standard RoPE rotation: x * cos + rotate_half(x) * sin
+        x1 = x[..., : self.head_dim // 2]
+        x2 = x[..., self.head_dim // 2 :]
+        x_half = torch.cat((-x2, x1), dim=-1)
+
+        return (x * cos) + (x_half * sin)
 
     def forward(
         self,
-        k: torch.Tensor,  # (B, T, C)
-        v: torch.Tensor,  # (B, T, C)
-        q: torch.Tensor,  # (B, T, C_q)
-        attn_mask: torch.Tensor | None = None,  # (B, T_q, T) or None,
-        **kwargs: Any,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        q_proj = self.W_query(q)
-        k_proj = self.W_key(k)
-        v_proj = self.W_value(v)
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        B, T_q, _ = q.shape
+        T_kv = k.shape[1]
+        residual = q
 
+        # 1. Projections & Multi-head split
+        # Reshape to (B, n_heads, T, head_dim)
+        q_proj = rearrange(self.W_query(q), "B T (H C) -> B H T C", h=self.n_heads)
+        k_proj = rearrange(self.W_key(k), "B T (H C) -> B H T C", h=self.n_heads)
+        v_proj = rearrange(self.W_value(v), "B T (H C) -> B H T C", h=self.n_heads)
+
+        # 2. Apply RoPE
+        q_proj = self._apply_rope(q_proj, T_q)
+        k_proj = self._apply_rope(k_proj, T_kv)
+
+        # 3. Scaled Dot Product Attention
+        # Note: SDPA expects (B, H, T, C)
         attn_out = nn.functional.scaled_dot_product_attention(
             q_proj,
             k_proj,
@@ -592,12 +635,18 @@ class CrossAttentionBlock(nn.Module):
             **kwargs,
         )
 
+        # 4. Recombine heads and output
+        attn_out = rearrange(attn_out, "B H T C -> B T (H C)")
         attn_out = self.out_fc(attn_out)
+
+        # 5. Residual and Norm
+        if self.use_residual:
+            attn_out = attn_out + residual
 
         if self.norm is not None:
             attn_out = self.norm(attn_out)
 
-        return attn_out, q
+        return attn_out
 
 
 class FFNBlock(nn.Module):
