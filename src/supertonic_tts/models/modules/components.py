@@ -128,7 +128,10 @@ class ConvReluNorm(nn.Module):
             )
         )
         self.norm_layers.append(LayerNorm(hidden_channels))
-        self.relu_drop = nn.Sequential(nn.ReLU(), nn.Dropout(p_dropout))
+        self.relu_drop = nn.Sequential(
+            nn.ReLU(),
+            nn.Dropout(p_dropout if self.training else 0.0),
+        )
         for _ in range(n_layers - 1):
             self.conv_layers.append(
                 nn.Conv1d(
@@ -174,7 +177,7 @@ class DDSConv(nn.Module):
         self.n_layers = n_layers
         self.p_dropout = p_dropout
 
-        self.drop = nn.Dropout(p_dropout)
+        self.drop = nn.Dropout(p_dropout if self.training else 0.0)
         self.convs_sep = nn.ModuleList()
         self.convs_1x1 = nn.ModuleList()
         self.norms_1 = nn.ModuleList()
@@ -237,7 +240,7 @@ class WN(nn.Module):
 
         self.in_layers = nn.ModuleList()
         self.res_skip_layers = nn.ModuleList()
-        self.drop = nn.Dropout(p_dropout)
+        self.drop = nn.Dropout(p_dropout if self.training else 0.0)
 
         if gin_channels != 0:
             cond_layer = torch.nn.Conv1d(
@@ -464,7 +467,7 @@ class RelativeMultiHeadAttention(nn.Module):
         self.emb_rel_k = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
         self.emb_rel_v = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
 
-        self.dropout = nn.Dropout(dropout_p)
+        self.dropout = nn.Dropout(dropout_p if self.training else 0.0)
 
     def forward(
         self,
@@ -583,6 +586,8 @@ class CrossAttentionBlock(nn.Module):
                 rotary_base ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
             )
             self.register_buffer("inv_freq", inv_freq)
+        else:
+            self.inv_freq = torch.empty()
 
         self.dropout_p = dropout_p
         self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
@@ -683,7 +688,7 @@ class TransformerAttnEncoder(nn.Module):
                 RelativeMultiHeadAttention(
                     dim,
                     n_heads=n_heads,
-                    dropout_p=p_dropout,
+                    dropout_p=p_dropout if self.training else 0.0,
                     rel_dim=rel_dim,
                 )
                 for _ in range(n_layers)
