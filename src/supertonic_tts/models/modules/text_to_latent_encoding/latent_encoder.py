@@ -63,7 +63,7 @@ class LatentEncoder(nn.Module):
         batch_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lref_embed = self.style_encoder(x_ref)
-        text_embed = self.text_encoder(x_txt, text_mask=text_mask)
+        text_embed = self.text_encoder(x_txt, x_msk=text_mask)
         text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
 
         time_steps = torch.linspace(0, 1, seq_len).to(x_ref.device)

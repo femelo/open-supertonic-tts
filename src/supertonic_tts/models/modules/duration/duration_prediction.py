@@ -49,6 +49,6 @@ class DurationPredictor(nn.Module):
         text_mask: torch.Tensor | None = None,  # (B, 1, T)
     ) -> torch.Tensor:
         ref_embed = self.style_encoder(x_ref)
-        utt_embed = self.sentence_encoder(x_txt, text_mask=text_mask)
+        utt_embed = self.sentence_encoder(x_txt, x_msk=text_mask)
         duration_pred = self.predictor(ref_embed, utt_embed)
         return duration_pred  # (B,)
