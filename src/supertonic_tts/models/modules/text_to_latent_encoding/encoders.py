@@ -15,9 +15,9 @@ from supertonic_tts.models.modules.text_embedder import TextEmbedder
 class ReferenceEncoder(nn.Module):
     def __init__(
         self: ReferenceEncoder,
-        input_dim: int = 128,
-        hidden_dim: int = 128,
-        intermediate_dim: int = 512,
+        input_dim: int = 256,
+        hidden_dim: int = 256,
+        intermediate_dim: int = 1024,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
     ) -> None:
@@ -61,7 +61,7 @@ class ReferenceEncoder(nn.Module):
         y, q = self.style_token_layer["attention1"](k=x, v=x, q=None)  # learnable query
         y, _ = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
-        )  # (B, T_y=8, C_y=128)
+        )  # (B, T_y=8, C_y=256)
 
         return y
 
@@ -69,7 +69,7 @@ class ReferenceEncoder(nn.Module):
 class TextEncoder(nn.Module):
     def __init__(
         self: TextEncoder,
-        hidden_dim: int = 128,
+        hidden_dim: int = 256,
         intermediate_dim: int = 512,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
@@ -89,7 +89,12 @@ class TextEncoder(nn.Module):
         )
         # Match ONNX hierarchy exactly
         self.attn_encoder = TransformerAttnEncoder(
-            dim=hidden_dim, intermediate_dim=intermediate_dim, n_layers=4, rel_dim=64
+            dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            n_heads=4,
+            n_layers=4,
+            rel_dim=64,
+            p_dropout=0.1,
         )
 
     def forward(
@@ -108,7 +113,7 @@ class TextEncoder(nn.Module):
 
 
 class SpeechPromptedTextEncoder(nn.Module):
-    def __init__(self, hidden_dim: int = 128):
+    def __init__(self, hidden_dim: int = 256):
         super().__init__()
         self.attention1 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
         self.attention2 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)

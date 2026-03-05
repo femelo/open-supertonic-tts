@@ -77,7 +77,7 @@ class DPTextEncoder(nn.Module):
         self: DPTextEncoder,
         hidden_dim: int = 64,
         intermediate_dim: int = 256,
-        attn_dim: int = 64,
+        attn_dim: int = 32,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
     ) -> None:
@@ -97,7 +97,12 @@ class DPTextEncoder(nn.Module):
         )
         self.sentence_token = nn.Parameter(torch.randn(hidden_dim))
         self.attn_encoder = TransformerAttnEncoder(
-            dim=hidden_dim, intermediate_dim=intermediate_dim, n_layers=2, rel_dim=32
+            dim=hidden_dim,
+            intermediate_dim=intermediate_dim,
+            n_heads=2,
+            n_layers=2,
+            rel_dim=attn_dim,
+            p_dropout=0.0,
         )
         self.proj_out = NetLayerWrapper(hidden_dim, hidden_dim, bias=False)
 

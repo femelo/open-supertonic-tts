@@ -445,14 +445,14 @@ class RelativeMultiHeadAttention(nn.Module):
     def __init__(
         self,
         dim: int,
-        num_heads: int = 2,
+        n_heads: int = 2,
         dropout_p: float = 0.0,
         window_size: int = 4,
         rel_dim: int = 64,
     ) -> None:
         super().__init__()
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
+        self.num_heads = n_heads
+        self.head_dim = dim // n_heads
         self.window_size = window_size
 
         self.conv_q = nn.Conv1d(dim, dim, 1)
@@ -628,11 +628,24 @@ class FFNBlock(nn.Module):
 
 
 class TransformerAttnEncoder(nn.Module):
-    def __init__(self, dim: int, intermediate_dim: int, n_layers: int, rel_dim: int):
+    def __init__(
+        self: TransformerAttnEncoder,
+        dim: int,
+        intermediate_dim: int,
+        n_layers: int,
+        n_heads: int,
+        rel_dim: int,
+        p_dropout: float = 0.0,
+    ) -> None:
         super().__init__()
         self.attn_layers = nn.ModuleList(
             [
-                RelativeMultiHeadAttention(dim, num_heads=2, rel_dim=rel_dim)
+                RelativeMultiHeadAttention(
+                    dim,
+                    n_heads=n_heads,
+                    dropout_p=p_dropout,
+                    rel_dim=rel_dim,
+                )
                 for _ in range(n_layers)
             ]
         )
