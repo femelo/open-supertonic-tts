@@ -8,9 +8,7 @@ from supertonic_tts.models.modules.components import (
     CrossAttentionBlock,
     ConvNextLayerList,
     TimeEncoder,
-    LinearLayerWrapper,
     NetLayerWrapper,
-    LayerNormWrapper,
 )
 
 

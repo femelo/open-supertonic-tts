@@ -1,6 +1,5 @@
 from __future__ import annotations
 from supertonic_tts.models.modules.components import (
-    CausalConv1d,
     ConvNeXtBlock,
     DilatedConvNeXtBlock,
     NetLayerWrapper,
