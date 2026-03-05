@@ -75,7 +75,6 @@ class DPReferenceEncoder(nn.Module):
 class DPTextEncoder(nn.Module):
     def __init__(
         self: DPTextEncoder,
-        vocab_size: int = 256,
         hidden_dim: int = 64,
         intermediate_dim: int = 256,
         attn_dim: int = 64,
@@ -83,7 +82,7 @@ class DPTextEncoder(nn.Module):
         cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
-        self.text_embedder = TextEmbedder(vocab_size=vocab_size, embed_dim=hidden_dim)
+        self.text_embedder = TextEmbedder(embed_dim=hidden_dim)
         cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
         self.convnext = ConvNextLayerList(
             [
@@ -104,14 +103,14 @@ class DPTextEncoder(nn.Module):
 
     def forward(
         self: DPTextEncoder,
-        txt_seq: torch.Tensor,  # vectorized text (B, T, C)
-        text_mask: torch.Tensor | None = None,  # (B, T)
+        x_txt: torch.Tensor,  # vectorized text (B, T, C)
+        x_msk: torch.Tensor | None = None,  # (B, T)
     ) -> torch.Tensor:
-        x = self.text_embedder(txt_seq)
+        x = self.text_embedder(x_txt)  # (B, T, C)
         x = self.convnext(x)
 
-        if text_mask is not None:
-            x = x * text_mask.unsqueeze(2)  # (B, T, C)
+        if x_msk is not None:
+            x = x * x_msk.unsqueeze(2)  # (B, T, C)
 
         # Append sentence token
         batch_size = x.size(0)
@@ -120,9 +119,9 @@ class DPTextEncoder(nn.Module):
         )
         x = torch.cat((utt_token_expanded, x), dim=1)  # (B, T + 1, D)
 
-        if text_mask is not None:
+        if x_msk is not None:
             full_mask = torch.ones((batch_size, x.size(1)), device=x.device)
-            full_mask[:, 1:] = text_mask.squeeze(1)
+            full_mask[:, 1:] = x_msk.squeeze(1)
             key_padding_mask = full_mask == 0
         else:
             key_padding_mask = None

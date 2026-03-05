@@ -130,7 +130,7 @@ class UtteranceDataset(IterableDataset):
         utt_dict: dict[str, Any] = json.loads(line)
         return Utterance(
             token_sequence=_VECTORIZER.tokenize_str(
-                utt_dict["text"], return_tensor=False
+                utt_dict["text"], lang=utt_dict["lang"], return_tensor=False
             ),  # type: ignore
             audio_path=Path(utt_dict["audio_path"]),
             spect_path=Path(utt_dict["spect_path"]),

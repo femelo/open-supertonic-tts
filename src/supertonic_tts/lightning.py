@@ -45,7 +45,6 @@ class SupertonicModel(lightning.LightningModule):
         ref_enc_interm_dim: int = 512,
         ref_enc_cn_layers: int = 6,
         # text-to-latent encoder
-        txt_enc_vocab_size: int = 256,
         txt_enc_hidden_dim: int = 128,
         txt_enc_interm_dim: int = 512,
         txt_enc_cn_layers: int = 6,
@@ -64,13 +63,14 @@ class SupertonicModel(lightning.LightningModule):
         utt_enc_attn_dim: int = 256,
         utt_enc_cn_layers: int = 6,
         # conditional variables embeddings
-        time_embed_dim: int = 64,
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
         # latent variables modifiers
         lat_batch_exp_factor: int = 4,
         lat_p_uncond: float = 0.05,
         lat_crop_len: int = 50,
+        lat_sample_rate: int = 44100,
+        lat_base_chunk_size: int = 512,
         # training
         learning_rate: float = 2e-4,
         betas: tuple[float, float] = (0.8, 0.99),
@@ -94,7 +94,6 @@ class SupertonicModel(lightning.LightningModule):
             ref_enc_hidden_dim=ref_enc_hidden_dim,
             ref_enc_interm_dim=ref_enc_interm_dim,
             ref_enc_cn_layers=ref_enc_cn_layers,
-            txt_enc_vocab_size=txt_enc_vocab_size,
             txt_enc_hidden_dim=txt_enc_hidden_dim,
             txt_enc_interm_dim=txt_enc_interm_dim,
             txt_enc_cn_layers=txt_enc_cn_layers,
@@ -109,12 +108,11 @@ class SupertonicModel(lightning.LightningModule):
             utt_enc_interm_dim=utt_enc_interm_dim,
             utt_enc_attn_dim=utt_enc_attn_dim,
             utt_enc_cn_layers=utt_enc_cn_layers,
-            time_embed_dim=time_embed_dim,
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
-            lat_batch_exp_factor=lat_batch_exp_factor,
-            lat_p_uncond=lat_p_uncond,
             lat_crop_len=lat_crop_len,
+            lat_sample_rate=lat_sample_rate,
+            lat_base_chunk_size=lat_base_chunk_size,
         ).to(self.device)
         self.duration_loss: Any = nn.L1Loss()
         self.flow_matching_loss: Any = nn.MSELoss()

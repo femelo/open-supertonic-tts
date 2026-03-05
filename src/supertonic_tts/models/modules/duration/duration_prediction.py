@@ -17,7 +17,6 @@ class DurationPredictor(nn.Module):
         intermediate_dim: int = 256,
         attn_dim: int = 16,
         n_cn_layers: int = 4,
-        vocab_size: int = 256,
         txt_hidden_dim: int = 64,
         txt_interm_dim: int = 256,
         txt_attn_dim: int = 256,
@@ -32,7 +31,6 @@ class DurationPredictor(nn.Module):
             n_cn_layers=n_cn_layers,
         )
         self.sentence_encoder = DPTextEncoder(
-            vocab_size=vocab_size,
             hidden_dim=txt_hidden_dim,
             intermediate_dim=txt_interm_dim,
             attn_dim=txt_attn_dim,

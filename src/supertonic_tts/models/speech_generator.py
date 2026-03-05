@@ -35,7 +35,7 @@ class SpeechGenerator(nn.Module):
             ref_enc_hidden_dim=ttl["style_encoder"]["convnext"]["idim"],
             ref_enc_interm_dim=ttl["style_encoder"]["convnext"]["intermediate_dim"],
             ref_enc_cn_layers=ttl["style_encoder"]["convnext"]["num_layers"],
-            txt_enc_vocab_size=163,  # Hardcoded for now based on ONNX observation
+            # txt_enc_vocab_size=163,  # Hardcoded for now based on ONNX observation
             txt_enc_hidden_dim=ttl["text_encoder"]["convnext"]["idim"],
             txt_enc_interm_dim=ttl["text_encoder"]["convnext"]["intermediate_dim"],
             txt_enc_cn_layers=ttl["text_encoder"]["convnext"]["num_layers"],
@@ -66,7 +66,6 @@ class SpeechGenerator(nn.Module):
         ref_enc_hidden_dim: int = 128,
         ref_enc_interm_dim: int = 512,
         ref_enc_cn_layers: int = 6,
-        txt_enc_vocab_size: int = 256,
         txt_enc_hidden_dim: int = 128,
         txt_enc_interm_dim: int = 512,
         txt_enc_cn_layers: int = 6,
@@ -82,12 +81,11 @@ class SpeechGenerator(nn.Module):
         utt_enc_interm_dim: int = 256,
         utt_enc_attn_dim: int = 256,
         utt_enc_cn_layers: int = 6,
-        time_embed_dim: int = 64,
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
-        lat_batch_exp_factor: int = 4,
-        lat_p_uncond: float = 0.05,
         lat_crop_len: int = 50,
+        lat_sample_rate: int = 44100,
+        lat_base_chunk_size: int = 512,
     ) -> None:
         super().__init__()
         self.lat_compressor: TemporalLatentCompressor = TemporalLatentCompressor(
@@ -100,7 +98,6 @@ class SpeechGenerator(nn.Module):
             intermediate_dim=dur_ref_interm_dim,
             attn_dim=dur_ref_attn_dim,
             n_cn_layers=dur_ref_cn_layers,
-            vocab_size=txt_enc_vocab_size,
             txt_hidden_dim=utt_enc_hidden_dim,
             txt_interm_dim=utt_enc_interm_dim,
             txt_attn_dim=utt_enc_attn_dim,
@@ -111,7 +108,6 @@ class SpeechGenerator(nn.Module):
             ref_enc_hidden_dim=ref_enc_hidden_dim,
             ref_enc_interm_dim=ref_enc_interm_dim,
             ref_enc_cn_layers=ref_enc_cn_layers,
-            txt_enc_vocab_size=txt_enc_vocab_size,
             txt_enc_hidden_dim=txt_enc_hidden_dim,
             txt_enc_interm_dim=txt_enc_interm_dim,
             txt_enc_cn_layers=txt_enc_cn_layers,
@@ -124,8 +120,8 @@ class SpeechGenerator(nn.Module):
         )
         self.crop_len: int = lat_crop_len
         self.x_ref: torch.Tensor | None = None
-        self.sample_rate: int = 22050
-        self.base_chunk_size: int = 16
+        self.sample_rate: int = lat_sample_rate
+        self.base_chunk_size: int = lat_base_chunk_size
 
     @property
     def reference(self: SpeechGenerator) -> torch.Tensor | None:

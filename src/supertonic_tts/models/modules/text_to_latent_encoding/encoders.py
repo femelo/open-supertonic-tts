@@ -69,14 +69,13 @@ class ReferenceEncoder(nn.Module):
 class TextEncoder(nn.Module):
     def __init__(
         self: TextEncoder,
-        vocab_size: int = 256,
         hidden_dim: int = 128,
         intermediate_dim: int = 512,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
     ) -> None:
         super().__init__()
-        self.text_embedder = TextEmbedder(vocab_size=vocab_size, embed_dim=hidden_dim)
+        self.text_embedder = TextEmbedder(embed_dim=hidden_dim)
         cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
         self.convnext = ConvNextLayerList(
             [
@@ -95,16 +94,16 @@ class TextEncoder(nn.Module):
 
     def forward(
         self: TextEncoder,
-        txt_seq: torch.Tensor,
-        text_mask: torch.Tensor | None = None,  # (B, T)
+        x_txt: torch.Tensor,
+        x_msk: torch.Tensor | None = None,  # (B, T)
     ) -> torch.Tensor:
-        x = self.text_embedder(txt_seq)
+        x = self.text_embedder(x_txt)  # (B, T, C)
         x = self.convnext(x)
 
-        if text_mask is not None:
-            x = x * text_mask.unsqueeze(2)  # (B, T, C)
+        if x_msk is not None:
+            x = x * x_msk.unsqueeze(2)  # (B, T, C)
 
-        x = self.attn_encoder(x, keypadding_mask=text_mask)  # (B, T, C)
+        x = self.attn_encoder(x, keypadding_mask=x_msk)  # (B, T, C)
         return x
 
 

@@ -19,7 +19,6 @@ class LatentEncoder(nn.Module):
         ref_enc_hidden_dim: int = 128,
         ref_enc_interm_dim: int = 512,
         ref_enc_cn_layers: int = 6,
-        txt_enc_vocab_size: int = 256,
         txt_enc_hidden_dim: int = 128,
         txt_enc_interm_dim: int = 512,
         txt_enc_cn_layers: int = 6,
@@ -38,7 +37,6 @@ class LatentEncoder(nn.Module):
             n_cn_layers=ref_enc_cn_layers,
         )
         self.text_encoder = TextEncoder(
-            vocab_size=txt_enc_vocab_size,
             hidden_dim=txt_enc_hidden_dim,
             intermediate_dim=txt_enc_interm_dim,
             n_cn_layers=txt_enc_cn_layers,

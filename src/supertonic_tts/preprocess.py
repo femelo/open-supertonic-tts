@@ -26,6 +26,7 @@ _LOGGER = logging.getLogger("supertonic_tts.preprocess")
 class DatasetItem:
     text: str
     input_wave_path: Path
+    lang: str = "en"
     speaker: str | None = None
     speaker_id: int | None = None
     audio_path: Path | None = None
@@ -90,6 +91,7 @@ def process_batch(args: argparse.Namespace, queue_in: JoinableQueue, queue_out: 
 # Helpers for loading dataset items
 def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
     dataset_dir = args.input_dir
+    lang = args.language
     is_single_speaker = args.single_speaker
     speaker_id = args.speaker_id
     skip_audio = args.skip_audio
@@ -141,6 +143,7 @@ def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
             yield DatasetItem(
                 text=text,
                 input_wave_path=wav_path,
+                lang=lang,
                 speaker=speaker,
                 speaker_id=speaker_id,
             )
@@ -148,6 +151,7 @@ def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
 
 def mycroft_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
     dataset_dir = args.input_dir
+    lang = args.language
     is_single_speaker = args.single_speaker
     skip_audio = args.skip_audio
 
@@ -164,6 +168,7 @@ def mycroft_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
                     yield DatasetItem(
                         text=text,
                         input_wave_path=wav_path,
+                        lang=lang,
                         speaker=speaker,
                         speaker_id=speaker_id if not is_single_speaker else None,
                     )
