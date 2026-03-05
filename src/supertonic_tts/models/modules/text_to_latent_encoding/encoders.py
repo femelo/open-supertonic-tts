@@ -42,14 +42,14 @@ class ReferenceEncoder(nn.Module):
                     dim=hidden_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
-                    include_pos_params=False,
+                    use_pos_embed=False,
                 ),
                 "attention2": CrossAttentionBlock(
                     dim=hidden_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     output_dim=hidden_dim,
-                    include_pos_params=False,
+                    use_pos_embed=False,
                 ),
             }
         )
@@ -67,8 +67,8 @@ class ReferenceEncoder(nn.Module):
         x = self.proj_in(x)
         x = self.convnext(x)
         q = x_ref or self.style_query
-        y, _ = self.style_token_layer["attention1"](k=x, v=x, q=q)  # learnable query
-        y, _ = self.style_token_layer["attention2"](
+        y = self.style_token_layer["attention1"](k=x, v=x, q=q)
+        y = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
         )  # (B, T_y=8, C_y=256)
 
@@ -124,12 +124,12 @@ class TextEncoder(nn.Module):
 class SpeechPromptedTextEncoder(nn.Module):
     def __init__(self, hidden_dim: int = 256):
         super().__init__()
-        self.attention1 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
-        self.attention2 = CrossAttentionBlock(dim=hidden_dim, include_pos_params=False)
+        self.attention1 = CrossAttentionBlock(dim=hidden_dim, use_pos_embed=False)
+        self.attention2 = CrossAttentionBlock(dim=hidden_dim, use_pos_embed=False)
         self.norm = LayerNormWrapper(hidden_dim)
 
     def forward(self, x: torch.Tensor, ref_embed: torch.Tensor) -> torch.Tensor:
-        y, _ = self.attention1(k=ref_embed, v=ref_embed, q=x)
-        y, _ = self.attention2(k=ref_embed, v=ref_embed, q=y + x)
+        y = self.attention1(k=ref_embed, v=ref_embed, q=x)
+        y = self.attention2(k=ref_embed, v=ref_embed, q=y + x)
         y = self.norm(y + x)
         return y

@@ -557,6 +557,7 @@ class CrossAttentionBlock(nn.Module):
         layer_norm: bool = False,
         n_heads: int = 1,
         use_residual: bool = True,
+        use_pos_embed: bool = False,
         rotary_base: int = 10000,
         rotary_scale: float = 1.0,  # Usually a float for scaling
     ) -> None:
@@ -564,6 +565,7 @@ class CrossAttentionBlock(nn.Module):
         self.dim = dim
         self.n_heads = n_heads
         self.use_residual = use_residual
+        self.use_pos_embed = use_pos_embed
         self.head_dim = dim // n_heads
 
         # Projections
@@ -576,10 +578,11 @@ class CrossAttentionBlock(nn.Module):
         self.rotary_base = rotary_base
         self.rotary_scale = rotary_scale
         # Precompute inverse frequencies
-        inv_freq = 1.0 / (
-            rotary_base ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
-        )
-        self.register_buffer("inv_freq", inv_freq)
+        if self.use_pos_embed:
+            inv_freq = 1.0 / (
+                rotary_base ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
+            )
+            self.register_buffer("inv_freq", inv_freq)
 
         self.dropout_p = dropout_p
         self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
@@ -621,8 +624,9 @@ class CrossAttentionBlock(nn.Module):
         v_proj = rearrange(self.W_value(v), "B T (H C) -> B H T C", h=self.n_heads)
 
         # 2. Apply RoPE
-        q_proj = self._apply_rope(q_proj, T_q)
-        k_proj = self._apply_rope(k_proj, T_kv)
+        if self.use_pos_embed:
+            q_proj = self._apply_rope(q_proj, T_q)
+            k_proj = self._apply_rope(k_proj, T_kv)
 
         # 3. Scaled Dot Product Attention
         # Note: SDPA expects (B, H, T, C)

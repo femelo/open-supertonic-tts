@@ -67,6 +67,7 @@ class VectorFieldEstimator(nn.Module):
                     layer_norm=True,
                     n_heads=4,
                     use_residual=True,
+                    use_pos_embed=True,
                     rotary_base=10000,
                     rotary_scale=1.0,
                 )

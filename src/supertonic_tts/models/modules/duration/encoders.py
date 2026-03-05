@@ -45,14 +45,14 @@ class DPReferenceEncoder(nn.Module):
                     dim=attn_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
-                    include_pos_params=False,
+                    use_pos_embed=False,
                 ),
                 "attention2": CrossAttentionBlock(
                     dim=attn_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     output_dim=attn_dim,
-                    include_pos_params=False,
+                    use_pos_embed=False,
                 ),
             }
         )
@@ -69,8 +69,8 @@ class DPReferenceEncoder(nn.Module):
         x = self.proj_in(x)
         x = self.convnext(x)
         q = x_ref or self.style_query
-        y, _ = self.style_token_layer["attention1"](k=x, v=x, q=q)  # learnable query
-        y, _ = self.style_token_layer["attention2"](
+        y = self.style_token_layer["attention1"](k=x, v=x, q=q)
+        y = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
         )  # (B, T_y=8, C_y=16)
 
