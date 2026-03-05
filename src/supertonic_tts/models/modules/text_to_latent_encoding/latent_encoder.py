@@ -56,30 +56,38 @@ class LatentEncoder(nn.Module):
 
     def encode_condition(
         self: LatentEncoder,
-        x_ref: torch.Tensor,
+        x_lat: torch.Tensor,
         x_txt: torch.Tensor,
+        x_ref: torch.Tensor | None,
         text_mask: torch.Tensor | None,
-        seq_len: int,
-        batch_size: int,
+        size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        lref_embed = self.style_encoder(x_ref)
+        lref_embed = self.style_encoder(x_lat, x_ref)
         text_embed = self.text_encoder(x_txt, x_msk=text_mask)
         text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
 
-        time_steps = torch.linspace(0, 1, seq_len).to(x_ref.device)
-        time_embed = time_steps[None, :, None].expand(batch_size, -1, 1)
+        with torch.no_grad():
+            B, T = size
+            time_steps = torch.linspace(0, 1, T).to(x_lat.device)
+            time_embed = time_steps[None, :, None].expand(B, -1, 1)
 
         return lref_embed, text_embed, time_embed
 
     def forward(
         self: LatentEncoder,
-        x_ref: torch.Tensor,
-        x_txt: torch.Tensor,
-        text_mask: torch.Tensor | None,
         x_lat: torch.Tensor,
+        x_txt: torch.Tensor,
+        x_ref: torch.Tensor | None = None,
+        txt_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _C = x_lat.size()
-        lref_embed, text_embed, time_embed = self.encode_condition(x_ref, x_txt, text_mask, T, B)
+        lref_embed, text_embed, time_embed = self.encode_condition(
+            x_lat,
+            x_txt,
+            x_ref=x_ref,
+            text_mask=txt_mask,
+            size=(B, T),
+        )
 
         v_hat = self.vector_field(x_lat, time_embed, text_embed, lref_embed)
         dx_t = v_hat
@@ -88,24 +96,26 @@ class LatentEncoder(nn.Module):
 
     def predict(
         self: LatentEncoder,
-        x_ref: torch.Tensor,
+        x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        text_mask: torch.Tensor | None,
-        latent_length: torch.Tensor,
-        latent_mask: torch.Tensor,
+        x_ref: torch.Tensor,
+        txt_mask: torch.Tensor | None,
+        lat_mask: torch.Tensor | None,
         n_steps: int = 10,
     ) -> torch.Tensor:
-        batch_size = x_ref.size(0)
-        seq_len = int(latent_length.max().item())
-        lref_embed, text_embed, _ = self.encode_condition(
-            x_ref, x_txt, text_mask, seq_len, batch_size
+        B = x_lat.size(0)
+        T = lat_mask.size(1) if lat_mask is not None else x_lat.size(1)
+        lref_embed, text_embed, time_embed = self.encode_condition(
+            x_lat, x_txt, x_ref=x_ref, text_mask=txt_mask, size=(B, T),
         )
-        x = torch.randn(batch_size, seq_len, self.vector_field.input_dim).to(x_ref.device)
-        time_steps = torch.linspace(0, 1, n_steps + 1).to(x_ref.device)
+        x = torch.randn(B, T, self.vector_field.input_dim).to(x_lat.device)
+        time_steps = torch.linspace(0, 1, n_steps + 1).to(x_lat.device)
 
         cond_vars = {
+            "time_embed": time_embed,
             "text_embed": text_embed,
             "lref_embed": lref_embed,
+
         }
 
         with torch.no_grad():
@@ -116,4 +126,6 @@ class LatentEncoder(nn.Module):
                     time_steps[i + 1],
                     **cond_vars,
                 )
-        return x * latent_mask.unsqueeze(-1)
+        if lat_mask is not None:
+            x *= lat_mask.unsqueeze(2)
+        return x

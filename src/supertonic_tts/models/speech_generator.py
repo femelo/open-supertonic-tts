@@ -13,6 +13,7 @@ from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor i
     TemporalLatentCompressor,
 )
 from supertonic_tts.models.modules.helpers import length_to_mask
+from supertonic_tts.utils.style import Style
 
 
 class SpeechGenerator(nn.Module):
@@ -119,29 +120,45 @@ class SpeechGenerator(nn.Module):
             text_embed_dim=text_embed_dim,
         )
         self.crop_len: int = lat_crop_len
-        self.x_ref: torch.Tensor | None = None
+        self.style: Style = Style(ttl_enc=torch.empty(), dur_prd=torch.empty())
         self.sample_rate: int = lat_sample_rate
         self.base_chunk_size: int = lat_base_chunk_size
 
     @property
-    def reference(self: SpeechGenerator) -> torch.Tensor | None:
-        return self.x_ref
+    def ttl_enc_ref(self: SpeechGenerator) -> torch.Tensor:
+        return self.style.ttl_enc
 
-    @reference.setter
-    def reference(self: SpeechGenerator, value: torch.Tensor) -> None:
-        len = value.size(-2)
-        mask = self.sample_mask(len)
-        self.x_ref = mask[:, None] * value
+    @ttl_enc_ref.setter
+    def ttl_enc_ref(self: SpeechGenerator, value: torch.Tensor) -> None:
+        length = value.size(-2)
+        mask = self.sample_mask(length)
+        self.style.ttl_enc = value.view(1, -1, -1)[:, mask, :]
+
+    @property
+    def dur_prd_ref(self: SpeechGenerator) -> torch.Tensor:
+        return self.style.dur_prd
+
+    @dur_prd_ref.setter
+    def dur_prd_ref(self: SpeechGenerator, value: torch.Tensor) -> None:
+        length = value.size(-2)
+        mask = self.sample_mask(length)
+        self.style.dur_prd = value.view(1, -1, -1)[:, mask, :]
+
+    def load_style(
+        self: SpeechGenerator,
+        style_path: str | Path,
+    ) -> None:
+        self.style = Style.load(style_path)
 
     def get_latent_attributes(
         self: SpeechGenerator,
         duration: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         wav_length = (duration * self.sample_rate).long()
         latent_size = self.base_chunk_size * self.lat_compressor.compression_factor
         latent_length = (wav_length + latent_size - 1) // latent_size
         latent_mask = length_to_mask(latent_length)
-        return latent_length, latent_mask
+        return latent_mask
 
     def sample_mask(self: SpeechGenerator, seq_len: int) -> torch.Tensor:
         seq_len = max(seq_len, self.crop_len)
@@ -165,35 +182,35 @@ class SpeechGenerator(nn.Module):
         x_lat = self.lat_compressor(x_lat)  # B, T, C
         mask = self.sample_mask(x_lat.size(1))
         mask = mask.to(device)
-        x_ref = x_lat[:, mask, :]
-        x_len = self.dur_predictor(x_ref, x_txt, text_mask=text_mask)
-        v_hat, dx_t = self.lat_encoder(x_ref, x_txt, x_lat)
+        x_lat = mask.view(1, -1, 1) * x_lat
+        x_len = self.dur_predictor(x_lat, x_txt, x_ref=None, text_mask=text_mask)
+        v_hat, dx_t = self.lat_encoder(x_lat, x_txt, x_ref=None, text_mask=text_mask)
         mask = torch.logical_not(mask)
         return v_hat[:, mask, :], dx_t[:, mask, :], x_len
 
     def predict(
         self: SpeechGenerator,
+        x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None,
-        text_mask: torch.Tensor | None,
+        x_lat_ref: torch.Tensor | None,
+        x_dur_ref: torch.Tensor | None,
+        txt_mask: torch.Tensor | None,
         speech_decoder: SpeechDecoder,
         n_steps: int = 10,
         speed: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x_ref = x_ref or self.x_ref
-        assert x_ref is not None
-        if x_ref.ndim == 2:
-            x_ref = x_ref[None, :, :]
+        x_lat_ref = x_lat_ref if x_lat_ref is not None else self.ttl_enc_ref
+        x_dur_ref = x_dur_ref if x_dur_ref is not None else self.dur_prd_ref
         with torch.no_grad():
-            x_len = self.dur_predictor(x_ref, x_txt, text_mask=text_mask)  # Simple forward for now
+            x_len = self.dur_predictor(x_lat, x_txt, x_ref=x_dur_ref, txt_mask=txt_mask)  # Simple forward for now
             duration = x_len / speed
-            latent_length, latent_mask = self.get_latent_attributes(duration)
+            lat_mask = self.get_latent_attributes(duration)
             x_lat_hat = self.lat_encoder.predict(
-                x_ref,
+                x_lat,
                 x_txt,
-                text_mask,
-                latent_length=latent_length,
-                latent_mask=latent_mask,
+                x_ref=x_lat_ref,
+                txt_mask=txt_mask,
+                lat_mask=lat_mask,
                 n_steps=n_steps,
             )
             # x_lat_hat = self.lat_compressor.decompress(x_lat_hat)

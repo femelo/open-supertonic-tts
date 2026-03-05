@@ -44,11 +44,12 @@ class DurationPredictor(nn.Module):
 
     def forward(
         self: DurationPredictor,
-        x_ref: torch.Tensor,
+        x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        text_mask: torch.Tensor | None = None,  # (B, 1, T)
+        x_ref: torch.Tensor | None = None,
+        txt_mask: torch.Tensor | None = None,  # (B, T)
     ) -> torch.Tensor:
-        ref_embed = self.style_encoder(x_ref)
-        utt_embed = self.sentence_encoder(x_txt, x_msk=text_mask)
+        ref_embed = self.style_encoder(x_lat, x_ref)
+        utt_embed = self.sentence_encoder(x_txt, x_msk=txt_mask)
         duration_pred = self.predictor(ref_embed, utt_embed)
         return duration_pred  # (B,)

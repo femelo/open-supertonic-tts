@@ -1,5 +1,6 @@
 from __future__ import annotations
 import torch
+import torch
 from torch import nn
 from supertonic_tts.models.modules.components import (
     ConvNeXtBlock,
@@ -18,6 +19,7 @@ class DPReferenceEncoder(nn.Module):
         input_dim: int = 144,
         hidden_dim: int = 64,
         intermediate_dim: int = 256,
+        style_ref_len: int = 8,
         attn_dim: int = 16,
         n_cn_layers: int = 4,
         cn_scale_init_value: float | None = None,
@@ -36,13 +38,13 @@ class DPReferenceEncoder(nn.Module):
                 for _ in range(n_cn_layers)
             ]
         )
+        self.style_query = nn.Parameter(torch.randn(1, style_ref_len, attn_dim))
         self.style_token_layer = nn.ModuleDict(
             {
                 "attention1": CrossAttentionBlock(
                     dim=attn_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
-                    learnable_query_size=8,
                     include_pos_params=False,
                 ),
                 "attention2": CrossAttentionBlock(
@@ -55,19 +57,28 @@ class DPReferenceEncoder(nn.Module):
             }
         )
 
-    def forward(self: DPReferenceEncoder, x: torch.Tensor) -> torch.Tensor:
+    @property
+    def style_ref(self: DPReferenceEncoder) -> torch.Tensor:
+        return self.style_query.detach()
+
+    def forward(
+        self: DPReferenceEncoder,
+        x: torch.Tensor,
+        x_ref: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = self.proj_in(x)
         x = self.convnext(x)
-
-        y, q = self.style_token_layer["attention1"](k=x, v=x, q=None)  # learnable query
+        q = x_ref or self.style_query
+        y, _ = self.style_token_layer["attention1"](k=x, v=x, q=q)  # learnable query
         y, _ = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
         )  # (B, T_y=8, C_y=16)
 
         # Stack over channel dimension
-        y = torch.cat(torch.split(y, split_size_or_sections=1, dim=1), dim=2).squeeze(
-            1
-        )  # (B, C=128)
+        y = torch.cat(
+            torch.split(y, split_size_or_sections=1, dim=1),
+            dim=2,
+        ).squeeze(1)  # (B, C=128)
 
         return y
 

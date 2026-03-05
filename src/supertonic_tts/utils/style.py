@@ -1,7 +1,7 @@
 from __future__ import annotations
-import os
 import torch
 import json
+from pathlib import Path
 from dataclasses import dataclass
 
 
@@ -11,11 +11,14 @@ class Style:
     dur_prd: torch.Tensor
 
     @staticmethod
-    def load(style_path: str) -> Style:
-        if not os.path.exists(style_path):
+    def load(style_path: str | Path) -> Style:
+        if isinstance(style_path, str):
+            style_path = Path(style_path)
+
+        if not style_path.exists():
             raise ValueError(f"Invalid style path: {style_path}.")
 
-        with open(style_path, "r") as f:
+        with style_path.open("r") as f:
             style_dict = json.load(f)
 
         if "style_ttl_enc" not in style_dict:
@@ -41,7 +44,7 @@ class Style:
         )
 
     @staticmethod
-    def load_batch(style_paths: list[str]) -> Style:
+    def load_batch(style_paths: list[str | Path]) -> Style:
         styles = [Style.load(path) for path in style_paths]
         ttl_enc_batch = torch.cat([s.ttl_enc for s in styles], dim=0)
         dur_prd_batch = torch.cat([s.dur_prd for s in styles], dim=0)

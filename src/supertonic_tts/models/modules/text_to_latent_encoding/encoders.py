@@ -18,6 +18,7 @@ class ReferenceEncoder(nn.Module):
         input_dim: int = 256,
         hidden_dim: int = 256,
         intermediate_dim: int = 1024,
+        style_ref_len: int = 50,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
     ) -> None:
@@ -34,13 +35,13 @@ class ReferenceEncoder(nn.Module):
                 for _ in range(n_cn_layers)
             ]
         )
+        self.style_query = nn.Parameter(torch.randn(1, style_ref_len, hidden_dim))
         self.style_token_layer = nn.ModuleDict(
             {
                 "attention1": CrossAttentionBlock(
                     dim=hidden_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
-                    learnable_query_size=8,
                     include_pos_params=False,
                 ),
                 "attention2": CrossAttentionBlock(
@@ -53,12 +54,20 @@ class ReferenceEncoder(nn.Module):
             }
         )
 
-    def forward(self: ReferenceEncoder, x: torch.Tensor) -> torch.Tensor:
+    @property
+    def style_ref(self: ReferenceEncoder) -> torch.Tensor:
+        return self.style_query.detach()
+
+    def forward(
+        self: ReferenceEncoder,
+        x: torch.Tensor,
+        x_ref: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # x is ref_latent (B, T_ref, C_ref)
         x = self.proj_in(x)
         x = self.convnext(x)
-
-        y, q = self.style_token_layer["attention1"](k=x, v=x, q=None)  # learnable query
+        q = x_ref or self.style_query
+        y, _ = self.style_token_layer["attention1"](k=x, v=x, q=q)  # learnable query
         y, _ = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
         )  # (B, T_y=8, C_y=256)
