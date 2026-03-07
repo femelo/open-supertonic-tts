@@ -78,14 +78,12 @@ def load_onnx_weights(
             final_names = []
             for name_variant in current_names:
                 final_names.append(name_variant)
-                if ".norm.weight" in name_variant:
-                    final_names.append(
-                        name_variant.replace(".norm.weight", ".norm.norm.weight")
-                    )
-                elif ".norm.bias" in name_variant:
-                    final_names.append(
-                        name_variant.replace(".norm.bias", ".norm.norm.bias")
-                    )
+                # Fix for LayerNormWrapper: PyTorch has .norm.norm.weight, ONNX might have .norm.weight
+                if ".norm.norm." in name_variant:
+                    final_names.append(name_variant.replace(".norm.norm.", ".norm."))
+                # Reverse fix just in case
+                elif ".norm." in name_variant:
+                    final_names.append(name_variant.replace(".norm.", ".norm.norm."))
             return final_names
 
         possible_onnx_names = get_possible_names(onnx_name)

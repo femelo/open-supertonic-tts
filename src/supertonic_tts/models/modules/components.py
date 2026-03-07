@@ -330,7 +330,7 @@ class ConvNeXtBlock(nn.Module):
         intermediate_dim: int,
         kernel_size: int = 5,
         dilation: int = 1,
-        scale_init_value: float = 0.0,
+        scale_init_value: float = 1e-6,
     ) -> None:
         super().__init__()
         self.dwconv = nn.Conv1d(
@@ -347,10 +347,8 @@ class ConvNeXtBlock(nn.Module):
         )  # pointwise/1x1 convs, implemented with linear layers
         self.act = nn.GELU()
         self.pwconv2 = nn.Linear(intermediate_dim, dim)
-        self.gamma = (
-            nn.Parameter(scale_init_value * torch.ones(dim), requires_grad=True)
-            if scale_init_value > 0
-            else None
+        self.gamma = nn.Parameter(
+            scale_init_value * torch.ones(dim), requires_grad=True
         )
 
     def forward(
@@ -365,8 +363,7 @@ class ConvNeXtBlock(nn.Module):
         x = self.pwconv1(x)
         x = self.act(x)
         x = self.pwconv2(x)
-        if self.gamma is not None:
-            x = self.gamma * x
+        x = self.gamma * x
         x = residual + x  # (B, T, C)
         return x
 
@@ -388,7 +385,7 @@ class DilatedConvNeXtBlock(nn.Module):
         intermediate_dim: int,
         kernel_size: int = 7,
         dilation: int = 1,
-        scale_init_value: float = 0.0,
+        scale_init_value: float = 1e-6,
         causal: bool = False,
     ) -> None:
         super().__init__()
@@ -421,10 +418,8 @@ class DilatedConvNeXtBlock(nn.Module):
         )  # pointwise/1x1 convs, implemented with linear layers
         self.act = nn.GELU()
         self.pwconv2 = nn.Linear(intermediate_dim, dim)
-        self.gamma = (
-            nn.Parameter(scale_init_value * torch.ones(dim), requires_grad=True)
-            if scale_init_value > 0
-            else None
+        self.gamma = nn.Parameter(
+            scale_init_value * torch.ones(dim), requires_grad=True
         )
 
     def forward(
@@ -439,8 +434,7 @@ class DilatedConvNeXtBlock(nn.Module):
         x = self.pwconv1(x)
         x = self.act(x)
         x = self.pwconv2(x)
-        if self.gamma is not None:
-            x = self.gamma * x
+        x = self.gamma * x
         x = residual + x  # (B, T, C)
         return x
 
