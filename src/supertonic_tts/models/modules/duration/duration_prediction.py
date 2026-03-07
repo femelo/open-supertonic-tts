@@ -37,9 +37,9 @@ class DurationPredictor(nn.Module):
             n_cn_layers=txt_cn_layers,
         )
         self.estimator = DurationEstimator(
-            ref_embed_dim=256,  # Output dim of DPReferenceEncoder
+            ref_embed_dim=128,  # Output dim of DPReferenceEncoder (8 * 16)
             utt_embed_dim=64,  # Output dim of DPTextEncoder
-            embed_dim=256,
+            embed_dim=128,     # hidden dim of estimator
         )
 
     def forward(

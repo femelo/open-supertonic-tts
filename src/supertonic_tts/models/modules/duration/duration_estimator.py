@@ -6,9 +6,9 @@ from torch import nn
 class DurationEstimator(nn.Module):
     def __init__(
         self: DurationEstimator,
-        ref_embed_dim: int = 256,
+        ref_embed_dim: int = 128,
         utt_embed_dim: int = 64,
-        embed_dim: int = 256,
+        embed_dim: int = 128,
         n_layers: int = 2,
     ) -> None:
         super().__init__()

@@ -52,17 +52,31 @@ def load_onnx_weights(
         # Direct mapping
         onnx_name = f"{prefix}{name}"
 
-        # Handle 'attn' vs 'attention' mapping
+        # Handle naming variants: 'attn' vs 'attention', 'estimator' vs 'predictor'
         def get_possible_names(n):
-            names = [n]
-            if ".attn." in n:
-                names.append(n.replace(".attn.", ".attention."))
-            if ".attention." in n:
-                names.append(n.replace(".attention.", ".attn."))
+            # Replace variants iteratively to catch combinations
+            current_names = [n]
+
+            variants = [
+                (".attn.", ".attention."),
+                (".attention.", ".attn."),
+                (".estimator.", ".predictor."),
+                (".predictor.", ".estimator."),
+            ]
+
+            for old, new in variants:
+                next_names = []
+                for name_variant in current_names:
+                    if old in name_variant:
+                        next_names.append(name_variant.replace(old, new))
+                current_names.extend(next_names)
+
+            # Remove duplicates
+            current_names = list(set(current_names))
 
             # Add norm layer wrapper fixes for each name
             final_names = []
-            for name_variant in names:
+            for name_variant in current_names:
                 final_names.append(name_variant)
                 if ".norm.weight" in name_variant:
                     final_names.append(
@@ -87,13 +101,21 @@ def load_onnx_weights(
             # Try matching via node names
             search_names = []
             # Base name variants for node matching
-            variants = [onnx_name]
+            variants_to_check = [onnx_name]
             if ".attn." in onnx_name:
-                variants.append(onnx_name.replace(".attn.", ".attention."))
+                variants_to_check.append(onnx_name.replace(".attn.", ".attention."))
             if ".attention." in onnx_name:
-                variants.append(onnx_name.replace(".attention.", ".attn."))
+                variants_to_check.append(onnx_name.replace(".attention.", ".attn."))
+            if ".estimator." in onnx_name:
+                variants_to_check.append(
+                    onnx_name.replace(".estimator.", ".predictor.")
+                )
+            if ".predictor." in onnx_name:
+                variants_to_check.append(
+                    onnx_name.replace(".predictor.", ".estimator.")
+                )
 
-            for v in variants:
+            for v in list(set(variants_to_check)):
                 s = v
                 if s.endswith(".weight"):
                     s = s[:-7]
