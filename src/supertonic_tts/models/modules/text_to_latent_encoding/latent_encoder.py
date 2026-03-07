@@ -67,7 +67,7 @@ class LatentEncoder(nn.Module):
 
         with torch.no_grad():
             B, T = size
-            time_steps = torch.linspace(0, 1, T).to(x_txt.device)
+            time_steps = torch.arange(0, T).to(x_txt.device)
             time_embed = time_steps[None, :, None].expand(B, -1, 1)
 
         return lref_embed, text_embed, time_embed
@@ -102,7 +102,7 @@ class LatentEncoder(nn.Module):
         text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
 
         B, T = size
-        time_steps = torch.linspace(0, 1, T).to(x_txt.device)
+        time_steps = torch.arange(0, T).to(x_txt.device)
         time_embed = time_steps[None, :, None].expand(B, -1, 1)
 
         return lref_embed, text_embed, time_embed
