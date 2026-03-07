@@ -190,7 +190,7 @@ class SpeechGenerator(nn.Module):
             crop_mask
         )  # Invert mask to avoid leaking information through style encoding
         v_hat, dx_t = self.lat_encoder(
-            x_lat[:, mask, :], x_txt, x_ref=None, txt_mask=txt_mask
+            x_lat[:, mask, :], x_txt, txt_mask=txt_mask
         )
         return v_hat[:, mask, :], dx_t[:, mask, :], x_len
 
