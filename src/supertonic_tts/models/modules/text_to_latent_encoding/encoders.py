@@ -61,12 +61,11 @@ class ReferenceEncoder(nn.Module):
     def forward(
         self: ReferenceEncoder,
         x: torch.Tensor,
-        x_ref: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # x is ref_latent (B, T_ref, C_ref)
         x = self.proj_in(x)
         x = self.convnext(x)
-        q = x_ref or self.style_query
+        q = self.style_query
         y = self.style_token_layer["attention1"](k=x, v=x, q=q)
         y = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
@@ -79,7 +78,7 @@ class TextEncoder(nn.Module):
     def __init__(
         self: TextEncoder,
         hidden_dim: int = 256,
-        intermediate_dim: int = 512,
+        intermediate_dim: int = 1024,
         n_cn_layers: int = 6,
         cn_scale_init_value: float | None = None,
     ) -> None:
@@ -117,15 +116,19 @@ class TextEncoder(nn.Module):
         if x_msk is not None:
             x = x * x_msk.unsqueeze(2)  # (B, T, C)
 
-        x = self.attn_encoder(x, keypadding_mask=x_msk)  # (B, T, C)
+        x = self.attn_encoder(x, key_padding_mask=x_msk)  # (B, T, C)
         return x
 
 
 class SpeechPromptedTextEncoder(nn.Module):
     def __init__(self, hidden_dim: int = 256):
         super().__init__()
-        self.attention1 = CrossAttentionBlock(dim=hidden_dim, use_pos_embed=False)
-        self.attention2 = CrossAttentionBlock(dim=hidden_dim, use_pos_embed=False)
+        self.attention1 = CrossAttentionBlock(
+            dim=hidden_dim, use_pos_embed=False
+        )
+        self.attention2 = CrossAttentionBlock(
+            dim=hidden_dim, use_pos_embed=False
+        )
         self.norm = LayerNormWrapper(hidden_dim)
 
     def forward(self, x: torch.Tensor, ref_embed: torch.Tensor) -> torch.Tensor:

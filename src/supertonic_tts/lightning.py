@@ -115,7 +115,7 @@ class SupertonicModel(lightning.LightningModule):
             lat_base_chunk_size=lat_base_chunk_size,
         ).to(self.device)
         self.duration_loss: Any = nn.L1Loss()
-        self.flow_matching_loss: Any = nn.MSELoss()
+        self.flow_matching_loss: Any = nn.L1Loss()
 
         self.speech_encoder: SpeechEncoder | None = None
         self.speech_decoder: SpeechDecoder | None = None

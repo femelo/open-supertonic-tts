@@ -7,7 +7,10 @@ from pathlib import Path
 
 
 def load_onnx_weights(
-    model: nn.Module, onnx_path: str | Path, prefix: str = ""
+    model: nn.Module,
+    onnx_path: str | Path,
+    prefix: str = "",
+    filter_prefix: str | None = None,
 ) -> None:
     """Loads weights from an ONNX file into a PyTorch model.
 
@@ -15,65 +18,113 @@ def load_onnx_weights(
         model: The PyTorch model to load weights into.
         onnx_path: Path to the .onnx file.
         prefix: Optional prefix to prepend to PyTorch names to match ONNX.
+        filter_prefix: Optional prefix to filter PyTorch keys that should be considered for this file.
     """
     onnx_model = onnx.load(str(onnx_path))
     initializers = {
         i.name: numpy_helper.to_array(i) for i in onnx_model.graph.initializer
     }
 
+    # Map weight names from node names for anonymous weights
+    node_weight_map = {}
+    for node in onnx_model.graph.node:
+        if node.op_type in ["MatMul", "Conv"]:
+            # node.name is often /path/to/layer/MatMul
+            # node.input[1] is the weight name (often onnx::MatMul_xxxx)
+            weight_name = node.input[1]
+            if weight_name in initializers:
+                # Clean node name to match PyTorch style
+                clean_node_name = node.name.replace("/", ".").strip(".")
+                # Remove common suffixes to match state_dict keys
+                for suffix in ["MatMul", "Conv", "linear"]:
+                    if clean_node_name.endswith(f".{suffix}"):
+                        clean_node_name = clean_node_name[: -(len(suffix) + 1)]
+
+                node_weight_map[clean_node_name] = weight_name
+
     state_dict = model.state_dict()
     loaded_keys = []
 
-    # Generic MatMul search for anonymous weights
-    matmul_inits = [
-        i.name for i in onnx_model.graph.initializer if "onnx::MatMul" in i.name
-    ]
-    matmul_inits.sort()
-
-    # Collect all linear/conv weights that might be mapped to MatMuls
-    target_weights = [
-        k
-        for k in state_dict.keys()
-        if any(
-            x in k
-            for x in [
-                ".linear.weight",
-                ".net.weight",
-                ".W_query.linear.weight",
-                ".W_key.linear.weight",
-                ".W_value.linear.weight",
-                ".out_fc.linear.weight",
-            ]
-        )
-    ]
-    target_weights.sort()
-
     for name, param in state_dict.items():
+        if filter_prefix and not name.startswith(filter_prefix):
+            continue
+
         # Direct mapping
         onnx_name = f"{prefix}{name}"
 
-        # Norm layer wrapper fix
-        if onnx_name not in initializers:
-            if ".norm.weight" in onnx_name:
-                alt = onnx_name.replace(".norm.weight", ".norm.norm.weight")
-                if alt in initializers:
-                    onnx_name = alt
-            elif ".norm.bias" in onnx_name:
-                alt = onnx_name.replace(".norm.bias", ".norm.norm.bias")
-                if alt in initializers:
-                    onnx_name = alt
+        # Handle 'attn' vs 'attention' mapping
+        def get_possible_names(n):
+            names = [n]
+            if ".attn." in n:
+                names.append(n.replace(".attn.", ".attention."))
+            if ".attention." in n:
+                names.append(n.replace(".attention.", ".attn."))
+
+            # Add norm layer wrapper fixes for each name
+            final_names = []
+            for name_variant in names:
+                final_names.append(name_variant)
+                if ".norm.weight" in name_variant:
+                    final_names.append(
+                        name_variant.replace(".norm.weight", ".norm.norm.weight")
+                    )
+                elif ".norm.bias" in name_variant:
+                    final_names.append(
+                        name_variant.replace(".norm.bias", ".norm.norm.bias")
+                    )
+            return final_names
+
+        possible_onnx_names = get_possible_names(onnx_name)
 
         weight = None
-        if onnx_name in initializers:
-            weight = initializers[onnx_name]
-        elif name in target_weights:
-            # Positional fallback for anonymous MatMul nodes
-            try:
-                idx = target_weights.index(name)
-                if idx < len(matmul_inits):
-                    weight = initializers[matmul_inits[idx]]
-            except ValueError:
-                pass
+        for n in possible_onnx_names:
+            if n in initializers:
+                weight = initializers[n]
+                onnx_name = n
+                break
+
+        if weight is None:
+            # Try matching via node names
+            search_names = []
+            # Base name variants for node matching
+            variants = [onnx_name]
+            if ".attn." in onnx_name:
+                variants.append(onnx_name.replace(".attn.", ".attention."))
+            if ".attention." in onnx_name:
+                variants.append(onnx_name.replace(".attention.", ".attn."))
+
+            for v in variants:
+                s = v
+                if s.endswith(".weight"):
+                    s = s[:-7]
+                if s.endswith(".net"):
+                    s = s[:-4]
+                search_names.append(s)
+
+            for s in search_names:
+                if s in node_weight_map:
+                    weight = initializers[node_weight_map[s]]
+                    break
+                else:
+                    # Try fallback prefixes
+                    for p in ["", "tts.ttl.", "tts.dp.", "tts.ae.decoder."]:
+                        s_strip = s
+                        if s_strip.startswith(p):
+                            s_strip = s_strip[len(p) :]
+                        if s_strip in node_weight_map:
+                            weight = initializers[node_weight_map[s_strip]]
+                            break
+                        # Also try with the full path from ONNX
+                        s_alt = s_strip.replace(".", "/")
+                        for k, v_name in node_weight_map.items():
+                            k_alt = k.replace(".", "/")
+                            if s_alt in k_alt:
+                                weight = initializers[v_name]
+                                break
+                        if weight is not None:
+                            break
+                if weight is not None:
+                    break
 
         if weight is None:
             continue
@@ -86,13 +137,13 @@ def load_onnx_weights(
                 weight = weight.squeeze()
 
             if weight.ndim < param.ndim:
-                if "emb_rel" in onnx_name and param.ndim == 3:
+                if ("emb_rel" in onnx_name or "theta" in onnx_name) and param.ndim == 3:
                     weight = weight[None, ...]
                 else:
                     for _ in range(param.ndim - weight.ndim):
                         weight = weight[None, ...]
 
-            if weight.ndim == 3 and weight.shape[2] == 1:
+            if weight.ndim == 3 and weight.shape[2] == 1 and param.ndim == 2:
                 weight = weight.squeeze(2)
             elif weight.ndim == 4 and weight.shape[2] == 1 and weight.shape[3] == 1:
                 weight = weight.squeeze(3).squeeze(2)
@@ -104,9 +155,13 @@ def load_onnx_weights(
             param.copy_(torch.from_numpy(weight))
             loaded_keys.append(name)
         else:
-            print(
-                f"Shape mismatch for {name} ({onnx_name}): ONNX {weight.shape} vs PyTorch {param.shape}"
-            )
+            if weight.ndim == 2 and weight.T.shape == param.shape:
+                param.copy_(torch.from_numpy(weight.T))
+                loaded_keys.append(name)
+            else:
+                print(
+                    f"Shape mismatch for {name} ({onnx_name}): ONNX {weight.shape} vs PyTorch {param.shape}"
+                )
 
     print(
         f"Loaded {len(loaded_keys)} / {len(state_dict)} parameters from {Path(onnx_path).name}"
@@ -121,15 +176,26 @@ def load_speech_generator_from_onnx(
 
     # TTL Components
     if hasattr(model, "lat_encoder"):
+        # Load TextEncoder weights from text_encoder.onnx
         load_onnx_weights(
             model.lat_encoder,  # type: ignore
             onnx_dir / "text_encoder.onnx",
             prefix=prefix,
+            filter_prefix="text_encoder.",
         )
+        # Load SpeechPromptedTextEncoder weights from text_encoder.onnx
+        load_onnx_weights(
+            model.lat_encoder,  # type: ignore
+            onnx_dir / "text_encoder.onnx",
+            prefix=prefix,
+            filter_prefix="speech_prompted_text_encoder.",
+        )
+        # Load VectorFieldEstimator weights from vector_estimator.onnx
         load_onnx_weights(
             model.lat_encoder,  # type: ignore
             onnx_dir / "vector_estimator.onnx",
             prefix=prefix,
+            filter_prefix="vector_field.",
         )
 
     # Duration Predictor
@@ -150,7 +216,8 @@ def load_speech_generator_from_onnx(
 
 
 def load_speech_decoder_from_onnx(
-    model: nn.Module, onnx_dir: str | Path,
+    model: nn.Module,
+    onnx_dir: str | Path,
 ) -> None:
     """Specialized loader for SpeechDecoder using an ONNX file."""
     onnx_dir = Path(onnx_dir)

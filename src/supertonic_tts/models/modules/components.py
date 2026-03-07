@@ -449,20 +449,23 @@ class RelativeMultiHeadAttention(nn.Module):
     def __init__(
         self,
         dim: int,
+        out_dim: int | None = None,
         n_heads: int = 2,
         dropout_p: float = 0.0,
         window_size: int = 4,
-        rel_dim: int = 64,
+        rel_dim: int | None = None,
     ) -> None:
         super().__init__()
         self.num_heads = n_heads
-        self.head_dim = dim // n_heads
+        self.internal_dim = out_dim or dim
+        self.head_dim = self.internal_dim // n_heads
         self.window_size = window_size
+        rel_dim = rel_dim or self.head_dim
 
-        self.conv_q = nn.Conv1d(dim, dim, 1)
-        self.conv_k = nn.Conv1d(dim, dim, 1)
-        self.conv_v = nn.Conv1d(dim, dim, 1)
-        self.conv_o = nn.Conv1d(dim, dim, 1)
+        self.conv_q = nn.Conv1d(dim, self.internal_dim, 1)
+        self.conv_k = nn.Conv1d(dim, self.internal_dim, 1)
+        self.conv_v = nn.Conv1d(dim, self.internal_dim, 1)
+        self.conv_o = nn.Conv1d(self.internal_dim, dim, 1)
 
         self.emb_rel_k = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
         self.emb_rel_v = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
@@ -511,7 +514,7 @@ class RelativeMultiHeadAttention(nn.Module):
         out_rel = torch.einsum("bntt,tth->bnth", attn, rel_v.squeeze(0))
         out = out + out_rel
 
-        out = out.transpose(2, 3).contiguous().view(B, C, T)
+        out = out.transpose(2, 3).contiguous().view(B, self.internal_dim, T)
         out = self.conv_o(out)
 
         return out.transpose(1, 2)
@@ -556,6 +559,7 @@ class CrossAttentionBlock(nn.Module):
         output_dim: int | None = None,
         k_dim: int | None = None,
         v_dim: int | None = None,
+        q_dim: int | None = None,
         dropout_p: float = 0.0,
         layer_norm: bool = False,
         n_heads: int = 1,
@@ -572,36 +576,45 @@ class CrossAttentionBlock(nn.Module):
         self.head_dim = dim // n_heads
 
         # Projections
-        self.W_query = LinearLayerWrapper(dim, dim, bias=False)
-        self.W_key = LinearLayerWrapper(k_dim or dim, dim, bias=False)
-        self.W_value = LinearLayerWrapper(v_dim or dim, output_dim or dim, bias=False)
-        self.out_fc = LinearLayerWrapper(output_dim or dim, output_dim or dim)
+        self.W_query = LinearLayerWrapper(q_dim or dim, dim, bias=True)
+        self.W_key = LinearLayerWrapper(k_dim or dim, dim, bias=True)
+        self.W_value = LinearLayerWrapper(v_dim or dim, dim, bias=True)
+        self.out_fc = LinearLayerWrapper(dim, output_dim or dim, bias=True)
 
         # RoPE parameters
         self.rotary_base = rotary_base
         self.rotary_scale = rotary_scale
-        # Precompute inverse frequencies
+        # Precompute inverse frequencies or register theta/increments
         if self.use_pos_embed:
+            self.theta = nn.Parameter(torch.randn(1, 1, self.head_dim // 2))
+            self.increments = nn.Parameter(torch.randn(1, 1000, 1))
             inv_freq = 1.0 / (
-                rotary_base ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
+                rotary_base
+                ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
             )
             self.register_buffer("inv_freq", inv_freq)
         else:
-            self.inv_freq = torch.empty()
+            self.inv_freq = torch.empty(0)
 
         self.dropout_p = dropout_p
         self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
 
     def _apply_rope(self, x: torch.Tensor, seq_len: int):
         # x shape: (batch, n_heads, seq_len, head_dim)
-        t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
-        t = t * self.rotary_scale
-        freqs = torch.einsum("i,j->ij", t, self.inv_freq)  # (seq_len, head_dim/2)
-        emb = torch.cat((freqs, freqs), dim=-1)  # (seq_len, head_dim)
+        if hasattr(self, "theta") and hasattr(self, "increments"):
+            t = self.increments[:, :seq_len, :]  # (1, seq_len, 1)
+            freqs = torch.matmul(t, self.theta)  # (1, seq_len, head_dim / 2)
+        else:
+            t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
+            t = t * self.rotary_scale
+            freqs = torch.einsum("i,j->ij", t, self.inv_freq)  # (seq_len, head_dim / 2)
+            freqs = freqs[None, :, :]  # (1, seq_len, head_dim / 2)
 
-        # Broadcase to (1, 1, seq_len, head_dim)
-        cos = emb.cos()[None, None, :, :]
-        sin = emb.sin()[None, None, :, :]
+        emb = torch.cat((freqs, freqs), dim=-1)  # (1, seq_len, head_dim)
+
+        # Broadcast to (1, 1, seq_len, head_dim)
+        cos = emb.cos()[:, None, :, :]
+        sin = emb.sin()[:, None, :, :]
 
         # Standard RoPE rotation: x * cos + rotate_half(x) * sin
         x1 = x[..., : self.head_dim // 2]
@@ -679,7 +692,8 @@ class TransformerAttnEncoder(nn.Module):
         intermediate_dim: int,
         n_layers: int,
         n_heads: int,
-        rel_dim: int,
+        rel_dim: int | None = None,
+        internal_dim: int | None = None,
         p_dropout: float = 0.0,
     ) -> None:
         super().__init__()
@@ -687,6 +701,7 @@ class TransformerAttnEncoder(nn.Module):
             [
                 RelativeMultiHeadAttention(
                     dim,
+                    out_dim=internal_dim,
                     n_heads=n_heads,
                     dropout_p=p_dropout if self.training else 0.0,
                     rel_dim=rel_dim,
@@ -694,6 +709,7 @@ class TransformerAttnEncoder(nn.Module):
                 for _ in range(n_layers)
             ]
         )
+
         self.norm_layers_1 = nn.ModuleList(
             [LayerNormWrapper(dim) for _ in range(n_layers)]
         )

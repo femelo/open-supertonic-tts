@@ -54,21 +54,20 @@ class LatentEncoder(nn.Module):
             text_embed_dim=text_embed_dim,
         )
 
-    def encode_condition(
+    def encode_training_condition(
         self: LatentEncoder,
         x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None,
         text_mask: torch.Tensor | None,
         size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        lref_embed = self.style_encoder(x_lat, x_ref)
+        lref_embed = self.style_encoder(x_lat)
         text_embed = self.text_encoder(x_txt, x_msk=text_mask)
         text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
 
         with torch.no_grad():
             B, T = size
-            time_steps = torch.linspace(0, 1, T).to(x_lat.device)
+            time_steps = torch.linspace(0, 1, T).to(x_txt.device)
             time_embed = time_steps[None, :, None].expand(B, -1, 1)
 
         return lref_embed, text_embed, time_embed
@@ -77,14 +76,12 @@ class LatentEncoder(nn.Module):
         self: LatentEncoder,
         x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None = None,
         txt_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _C = x_lat.size()
-        lref_embed, text_embed, time_embed = self.encode_condition(
+        lref_embed, text_embed, time_embed = self.encode_training_condition(
             x_lat,
             x_txt,
-            x_ref=x_ref,
             text_mask=txt_mask,
             size=(B, T),
         )
@@ -94,31 +91,46 @@ class LatentEncoder(nn.Module):
 
         return v_hat, dx_t
 
+    def encode_inference_condition(
+        self: LatentEncoder,
+        x_txt: torch.Tensor,
+        txt_mask: torch.Tensor | None,
+        lref_embed: torch.Tensor,
+        size: tuple[int, int],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        text_embed = self.text_encoder(x_txt, x_msk=txt_mask)
+        text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
+
+        B, T = size
+        time_steps = torch.linspace(0, 1, T).to(x_txt.device)
+        time_embed = time_steps[None, :, None].expand(B, -1, 1)
+
+        return lref_embed, text_embed, time_embed
+
     def predict(
         self: LatentEncoder,
-        x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor,
         txt_mask: torch.Tensor | None,
-        lat_mask: torch.Tensor | None,
+        ref_embed: torch.Tensor,
+        lat_mask: torch.Tensor,
         n_steps: int = 10,
     ) -> torch.Tensor:
-        B = x_lat.size(0)
-        T = lat_mask.size(1) if lat_mask is not None else x_lat.size(1)
-        lref_embed, text_embed, time_embed = self.encode_condition(
-            x_lat, x_txt, x_ref=x_ref, text_mask=txt_mask, size=(B, T),
-        )
-        x = torch.randn(B, T, self.vector_field.input_dim).to(x_lat.device)
-        time_steps = torch.linspace(0, 1, n_steps + 1).to(x_lat.device)
-
-        cond_vars = {
-            "time_embed": time_embed,
-            "text_embed": text_embed,
-            "lref_embed": lref_embed,
-
-        }
-
         with torch.no_grad():
+            B = x_txt.size(0)
+            T = lat_mask.size(1)
+            lref_embed, text_embed, time_embed = self.encode_inference_condition(
+                x_txt, txt_mask, ref_embed, (B, T)
+            )
+            x = torch.randn(B, T, self.vector_field.input_dim).to(x_txt.device)
+            time_steps = torch.linspace(0, 1, n_steps + 1).to(x_txt.device)
+
+            cond_vars = {
+                "time_embed": time_embed,
+                "text_embed": text_embed,
+                "lref_embed": lref_embed,
+
+            }
+
             for i in range(n_steps):
                 x = self.vector_field.solve_midpoint(
                     x,
@@ -126,6 +138,5 @@ class LatentEncoder(nn.Module):
                     time_steps[i + 1],
                     **cond_vars,
                 )
-        if lat_mask is not None:
             x *= lat_mask.unsqueeze(2)
         return x

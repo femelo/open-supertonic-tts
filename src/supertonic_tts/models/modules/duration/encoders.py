@@ -1,6 +1,5 @@
 from __future__ import annotations
 import torch
-import torch
 from torch import nn
 from supertonic_tts.models.modules.components import (
     ConvNeXtBlock,
@@ -68,17 +67,11 @@ class DPReferenceEncoder(nn.Module):
     ) -> torch.Tensor:
         x = self.proj_in(x)
         x = self.convnext(x)
-        q = x_ref or self.style_query
+        q = self.style_query
         y = self.style_token_layer["attention1"](k=x, v=x, q=q)
         y = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
         )  # (B, T_y=8, C_y=16)
-
-        # Stack over channel dimension
-        y = torch.cat(
-            torch.split(y, split_size_or_sections=1, dim=1),
-            dim=2,
-        ).squeeze(1)  # (B, C=128)
 
         return y
 
@@ -145,4 +138,13 @@ class DPTextEncoder(nn.Module):
         x = self.attn_encoder(x, key_padding_mask=key_padding_mask)
         y = self.proj_out(x[:, 0, :])  # (B, D=64)
 
+        return y
+
+    def predict(
+        self: DPTextEncoder,
+        x_txt: torch.Tensor,  # vectorized text (B, T, C)
+        x_msk: torch.Tensor | None = None,  # (B, T)
+    ) -> torch.Tensor:
+        with torch.no_grad():
+            y = self.forward(x_txt, x_msk)
         return y

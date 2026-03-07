@@ -9,7 +9,61 @@ from supertonic_tts.models.modules.components import (
     ConvNextLayerList,
     TimeEncoder,
     NetLayerWrapper,
+    LinearLayerWrapper,
+    LayerNormWrapper,
 )
+
+
+class AttentionConditioningBlock(nn.Module):
+    def __init__(
+        self,
+        in_dim: int,
+        attn_dim: int,
+        k_dim: int,
+        v_dim: int,
+        n_heads: int = 4,
+        use_pos_embed: bool = False,
+    ) -> None:
+        super().__init__()
+        # Primary attribute for the attention mechanism
+        self.attn = CrossAttentionBlock(
+            dim=attn_dim,
+            q_dim=in_dim,
+            k_dim=k_dim,
+            v_dim=v_dim,
+            output_dim=in_dim,
+            n_heads=n_heads,
+            use_pos_embed=use_pos_embed,
+            use_residual=False,  # Residual is handled by the block itself
+        )
+        self.norm = LayerNormWrapper(in_dim)
+
+    @property
+    def attention(self) -> CrossAttentionBlock:
+        """Alias for ONNX naming compatibility where some blocks use 'attention'."""
+        return self.attn
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        res = x
+        x = self.attn(k=k, v=v, q=x, **kwargs)
+        x = self.norm(x + res)
+        return x
+
+
+class TimeConditioningBlock(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+        # Match ONNX: main_blocks.1.linear.linear.weight
+        self.linear = LinearLayerWrapper(in_dim, out_dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x)
 
 
 class VectorFieldEstimator(nn.Module):
@@ -34,7 +88,7 @@ class VectorFieldEstimator(nn.Module):
         # main_blocks is a flat list of components indexed 0 to 23
         self.main_blocks = nn.ModuleList()
         for i in range(n_blocks):
-            # 1. Dilated ConvNext (dilated list)
+            # 0. Dilated ConvNext (dilated list)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [
@@ -48,39 +102,43 @@ class VectorFieldEstimator(nn.Module):
                     ]
                 )
             )
-            # 2. Time conditioning (Linear)
+            # 1. Time conditioning (Linear)
             self.main_blocks.append(
-                NetLayerWrapper(time_embed_dim, hidden_dim, bias=True)
+                TimeConditioningBlock(time_embed_dim, hidden_dim)
             )
-            # 3. ConvNext (single block)
+            # 2. ConvNext (single block)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
                 )
             )
-            # 4. Text conditioning
+            # 3. Text conditioning (with RoPE)
             self.main_blocks.append(
-                CrossAttentionBlock(
-                    dim=hidden_dim,
+                AttentionConditioningBlock(
+                    in_dim=hidden_dim,
+                    attn_dim=256,
                     k_dim=text_embed_dim,
                     v_dim=text_embed_dim,
-                    layer_norm=True,
                     n_heads=4,
-                    use_residual=True,
                     use_pos_embed=True,
-                    rotary_base=10000,
-                    rotary_scale=1.0,
                 )
             )
-            # 5. ConvNext (single block)
+            # 4. ConvNext (single block)
             self.main_blocks.append(
                 ConvNextLayerList(
                     [ConvNeXtBlock(dim=hidden_dim, intermediate_dim=intermediate_dim)]
                 )
             )
-            # 6. Reference conditioning
+            # 5. Reference conditioning
             self.main_blocks.append(
-                NetLayerWrapper(lref_embed_dim, hidden_dim, bias=True)
+                AttentionConditioningBlock(
+                    in_dim=hidden_dim,
+                    attn_dim=256,
+                    k_dim=lref_embed_dim,
+                    v_dim=lref_embed_dim,
+                    n_heads=4,
+                    use_pos_embed=False,
+                )
             )
 
         self.last_convnext = ConvNextLayerList(
@@ -103,18 +161,18 @@ class VectorFieldEstimator(nn.Module):
         time_embed = self.time_encoder(time_embed)
 
         for i in range(0, len(self.main_blocks), 6):
-            # 1. Dilated ConvNext (dilated list)
+            # 0. Dilated ConvNext
             x = self.main_blocks[i](x)
-            # 2. Time conditioning
+            # 1. Time conditioning
             x += self.main_blocks[i + 1](time_embed)
-            # 3. ConvNext
+            # 2. ConvNext
             x = self.main_blocks[i + 2](x)
-            # 4. Text conditioning
-            x = self.main_blocks[i + 3](k=text_embed, v=text_embed, q=x)
-            # 5. ConvNext
+            # 3. Text conditioning
+            x = self.main_blocks[i + 3](x=x, k=text_embed, v=text_embed)
+            # 4. ConvNext
             x = self.main_blocks[i + 4](x)
-            # 6. Reference conditioning
-            x += self.main_blocks[i + 5](lref_embed)
+            # 5. Reference conditioning
+            x = self.main_blocks[i + 5](x=x, k=lref_embed, v=lref_embed)
 
         x = self.last_convnext(x)
         v = self.proj_out(x)

@@ -19,7 +19,7 @@ class DurationPredictor(nn.Module):
         n_cn_layers: int = 4,
         txt_hidden_dim: int = 64,
         txt_interm_dim: int = 256,
-        txt_attn_dim: int = 256,
+        txt_attn_dim: int = 32,
         txt_cn_layers: int = 6,
     ) -> None:
         super().__init__()
@@ -36,20 +36,29 @@ class DurationPredictor(nn.Module):
             attn_dim=txt_attn_dim,
             n_cn_layers=txt_cn_layers,
         )
-        self.predictor = DurationEstimator(
-            ref_embed_dim=128,  # Output dim of DPReferenceEncoder
+        self.estimator = DurationEstimator(
+            ref_embed_dim=256,  # Output dim of DPReferenceEncoder
             utt_embed_dim=64,  # Output dim of DPTextEncoder
-            embed_dim=128,
+            embed_dim=256,
         )
 
     def forward(
         self: DurationPredictor,
         x_lat: torch.Tensor,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None = None,
         txt_mask: torch.Tensor | None = None,  # (B, T)
     ) -> torch.Tensor:
-        ref_embed = self.style_encoder(x_lat, x_ref)
+        ref_embed = self.style_encoder(x_lat)
         utt_embed = self.sentence_encoder(x_txt, x_msk=txt_mask)
-        duration_pred = self.predictor(ref_embed, utt_embed)
+        duration_pred = self.estimator(ref_embed, utt_embed)
         return duration_pred  # (B,)
+    
+    def predict(
+        self: DurationPredictor,
+        x_txt: torch.Tensor,
+        txt_mask: torch.Tensor | None,  # (B, T)
+        ref_embed: torch.Tensor,
+    ) -> torch.Tensor:
+        utt_embed = self.sentence_encoder.predict(x_txt, x_msk=txt_mask)
+        duration_pred = self.estimator.predict(utt_embed, ref_embed)
+        return duration_pred
