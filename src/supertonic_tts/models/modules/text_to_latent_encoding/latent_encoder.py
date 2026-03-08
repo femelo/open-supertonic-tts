@@ -2,6 +2,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
+from supertonic_tts.models.modules.text_to_latent_encoding.batch_expander import BatchExpander
 from supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
     VectorFieldEstimator,
 )
@@ -28,6 +29,9 @@ class LatentEncoder(nn.Module):
         vf_est_cn_layers: int = 4,
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
+        batch_exp_factor: int = 4,
+        prob_both_uncond: float = 0.05,
+        prob_text_uncond: float = 0.01,
     ) -> None:
         super().__init__()
         self.style_encoder = ReferenceEncoder(
@@ -53,6 +57,13 @@ class LatentEncoder(nn.Module):
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
         )
+        self.bat_expander: BatchExpander = BatchExpander(
+            expansion_factor=batch_exp_factor,
+            prob_both_uncond=prob_both_uncond,
+            prob_text_uncond=prob_text_uncond,
+            lref_embed_dim=lref_embed_dim,
+            text_embed_dim=text_embed_dim,
+        )
 
     def encode_training_condition(
         self: LatentEncoder,
@@ -75,21 +86,31 @@ class LatentEncoder(nn.Module):
     def forward(
         self: LatentEncoder,
         x_lat: torch.Tensor,
+        crop_mask: torch.Tensor,
         x_txt: torch.Tensor,
         txt_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, T, _C = x_lat.size()
         lref_embed, text_embed, time_embed = self.encode_training_condition(
-            x_lat,
+            x_lat[:, crop_mask, :],
             x_txt,
             text_mask=txt_mask,
             size=(B, T),
         )
+        x_sample, dx_sample, time_embed_sample, lref_embed_sample, text_embed_sample = (
+            self.bat_expander.sample(x_lat, time_embed, lref_embed, text_embed)
+        )
+        # Invert mask to avoid leaking information through style encoding
+        mask = torch.logical_not(crop_mask)
+        v_hat = self.vector_field(
+            x_sample,
+            time_embed_sample,
+            lref_embed_sample,
+            text_embed_sample,
+        )
+        dx_t = dx_sample
 
-        v_hat = self.vector_field(x_lat, time_embed, text_embed, lref_embed)
-        dx_t = v_hat
-
-        return v_hat, dx_t
+        return v_hat[:, mask, :], dx_t[:, mask, :]
 
     def encode_inference_condition(
         self: LatentEncoder,

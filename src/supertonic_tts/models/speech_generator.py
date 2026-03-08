@@ -87,8 +87,9 @@ class SpeechGenerator(nn.Module):
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
         lat_crop_len: int = 50,
-        lat_sample_rate: int = 44100,
-        lat_base_chunk_size: int = 512,
+        dec_sample_rate: int = 44100,
+        dec_base_chunk_size: int = 512,
+        dec_compression_factor: int = 1,
     ) -> None:
         super().__init__()
         self.lat_compressor: TemporalLatentCompressor = TemporalLatentCompressor(
@@ -123,8 +124,9 @@ class SpeechGenerator(nn.Module):
         )
         self.crop_len: int = lat_crop_len
         self.style: Style = Style(ttl_enc=torch.empty(0), dur_prd=torch.empty(0))
-        self.sample_rate: int = lat_sample_rate
-        self.base_chunk_size: int = lat_base_chunk_size
+        self.sample_rate: int = dec_sample_rate
+        self.base_chunk_size: int = dec_base_chunk_size
+        self.compression_factor: int = dec_compression_factor
 
     @property
     def ttl_enc_ref(self: SpeechGenerator) -> torch.Tensor:
@@ -153,7 +155,7 @@ class SpeechGenerator(nn.Module):
         duration: torch.Tensor,
     ) -> torch.Tensor:
         wav_length = (duration * self.sample_rate).long()
-        latent_size = self.base_chunk_size * self.lat_compressor.compression_factor
+        latent_size = self.base_chunk_size * self.compression_factor
         latent_length = (wav_length + latent_size - 1) // latent_size
         latent_mask = length_to_mask(latent_length)
         return latent_mask
@@ -181,18 +183,15 @@ class SpeechGenerator(nn.Module):
         x_lat = self.lat_compressor(x_lat)  # B, T, C
         crop_mask = self.sample_crop_mask(x_lat.size(1))
         crop_mask = crop_mask.to(device)
-        x_len = self.dur_predictor(
+        duration = self.dur_predictor(
             x_lat[:, crop_mask, :],  # randomly cropped compressed latents
             x_txt,
             txt_mask=txt_mask,
         )
-        mask = torch.logical_not(
-            crop_mask
-        )  # Invert mask to avoid leaking information through style encoding
         v_hat, dx_t = self.lat_encoder(
-            x_lat[:, mask, :], x_txt, txt_mask=txt_mask
+            x_lat, crop_mask, x_txt, txt_mask=txt_mask
         )
-        return v_hat[:, mask, :], dx_t[:, mask, :], x_len
+        return v_hat, dx_t, duration
 
     def predict(
         self: SpeechGenerator,
@@ -206,12 +205,12 @@ class SpeechGenerator(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_lat_ref = x_lat_ref if x_lat_ref is not None else self.ttl_enc_ref
         x_dur_ref = x_dur_ref if x_dur_ref is not None else self.dur_prd_ref
-        x_len = self.dur_predictor.predict(
+        duration = self.dur_predictor.predict(
             x_txt,
             ref_embed=x_dur_ref,
             txt_mask=txt_mask,
         )  # Simple forward for now
-        duration = x_len / speed
+        duration /= speed
         lat_mask = self.get_latent_mask(duration)
         x_lat_hat = self.lat_encoder.predict(
             x_txt,
