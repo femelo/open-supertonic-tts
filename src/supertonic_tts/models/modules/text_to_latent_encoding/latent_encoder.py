@@ -32,6 +32,7 @@ class LatentEncoder(nn.Module):
         batch_exp_factor: int = 4,
         prob_both_uncond: float = 0.05,
         prob_text_uncond: float = 0.01,
+        sigma_min: float = 1e-8,
     ) -> None:
         super().__init__()
         self.style_encoder = ReferenceEncoder(
@@ -64,6 +65,7 @@ class LatentEncoder(nn.Module):
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
         )
+        self.alpha = 1.0 - sigma_min
 
     def encode_training_condition(
         self: LatentEncoder,
@@ -97,20 +99,23 @@ class LatentEncoder(nn.Module):
             text_mask=txt_mask,
             size=(B, T),
         )
-        x_sample, dx_sample, time_embed_sample, lref_embed_sample, text_embed_sample = (
+        # Sample latent vector and conditioning variables for flow matching
+        z_1, z_0, t, time_embed_aug, lref_embed_aug, text_embed_aug = (
             self.bat_expander.sample(x_lat, time_embed, lref_embed, text_embed)
         )
+        z_t = (1.0 - self.alpha * t) * z_0 + t * z_1
+        v_hat = self.vector_field(
+            z_t,
+            time_embed_aug,
+            lref_embed_aug,
+            text_embed_aug,
+        )
+        dz_t = z_t - self.alpha * z_0
+
         # Invert mask to avoid leaking information through style encoding
         mask = torch.logical_not(crop_mask)
-        v_hat = self.vector_field(
-            x_sample,
-            time_embed_sample,
-            lref_embed_sample,
-            text_embed_sample,
-        )
-        dx_t = dx_sample
 
-        return v_hat[:, mask, :], dx_t[:, mask, :]
+        return v_hat[:, mask, :], dz_t[:, mask, :]
 
     def encode_inference_condition(
         self: LatentEncoder,
