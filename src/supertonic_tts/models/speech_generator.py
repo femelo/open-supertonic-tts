@@ -219,6 +219,5 @@ class SpeechGenerator(nn.Module):
             lat_mask=lat_mask,
             n_steps=n_steps,
         )
-        x_lat_hat = self.lat_compressor.decompress(x_lat_hat)
         audio = speech_decoder.decode(x_lat_hat)
         return audio, duration
