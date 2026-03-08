@@ -593,7 +593,12 @@ class CrossAttentionBlock(nn.Module):
         self.dropout_p = dropout_p
         self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
 
-    def _apply_rope(self, x: torch.Tensor, seq_len: int):
+    def _apply_rope(
+        self,
+        x: torch.Tensor,
+        seq_len: int,
+        attn_mask: torch.Tensor | None = None,
+    ):
         # x shape: (batch, n_heads, seq_len, head_dim)
         if hasattr(self, "theta") and hasattr(self, "increments"):
             t = self.increments[:, :seq_len, :]  # (1, seq_len, 1)
@@ -637,8 +642,8 @@ class CrossAttentionBlock(nn.Module):
 
         # 2. Apply RoPE
         if self.use_pos_embed:
-            q_proj = self._apply_rope(q_proj, T_q)
-            k_proj = self._apply_rope(k_proj, T_kv)
+            q_proj = self._apply_rope(q_proj, T_q, attn_mask=attn_mask)
+            k_proj = self._apply_rope(k_proj, T_kv, attn_mask=attn_mask)
 
         # 3. Scaled Dot Product Attention
         # Note: SDPA expects (B, H, T, C)

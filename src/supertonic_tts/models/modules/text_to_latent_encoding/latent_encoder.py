@@ -147,7 +147,7 @@ class LatentEncoder(nn.Module):
             lref_embed, text_embed, time_embed = self.encode_inference_condition(
                 x_txt, txt_mask, ref_embed, (B, T)
             )
-            x = torch.randn(B, T, self.vector_field.input_dim).to(x_txt.device)
+            z = torch.randn(B, T, self.vector_field.input_dim).to(x_txt.device)
             time_steps = torch.linspace(0, 1, n_steps + 1).to(x_txt.device)
 
             cond_vars = {
@@ -158,11 +158,12 @@ class LatentEncoder(nn.Module):
             }
 
             for i in range(n_steps):
-                x = self.vector_field.solve_midpoint(
-                    x,
+                z = self.vector_field.solve_midpoint(
+                    z,
                     time_steps[i],
                     time_steps[i + 1],
+                    mask=lat_mask,
                     **cond_vars,
                 )
-            x *= lat_mask.unsqueeze(2)
-        return x
+            z *= lat_mask.unsqueeze(2)
+        return z

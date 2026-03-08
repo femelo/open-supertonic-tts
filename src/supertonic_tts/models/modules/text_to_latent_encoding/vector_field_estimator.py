@@ -48,10 +48,11 @@ class AttentionConditioningBlock(nn.Module):
         x: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> torch.Tensor:
         res = x
-        x = self.attn(k=k, v=v, q=x, **kwargs)
+        x = self.attn(k=k, v=v, q=x, attn_mask=attn_mask, **kwargs)
         x = self.norm(x + res)
         return x
 
@@ -153,6 +154,7 @@ class VectorFieldEstimator(nn.Module):
     def forward(
         self: VectorFieldEstimator,
         x: torch.Tensor,
+        mask: torch.Tensor | None,
         time_embed: torch.Tensor,
         text_embed: torch.Tensor,
         lref_embed: torch.Tensor,
@@ -168,11 +170,11 @@ class VectorFieldEstimator(nn.Module):
             # 2. ConvNext
             x = self.main_blocks[i + 2](x)
             # 3. Text conditioning
-            x = self.main_blocks[i + 3](x=x, k=text_embed, v=text_embed)
+            x = self.main_blocks[i + 3](x=x, k=text_embed, v=text_embed, attn_mask=mask)
             # 4. ConvNext
             x = self.main_blocks[i + 4](x)
             # 5. Reference conditioning
-            x = self.main_blocks[i + 5](x=x, k=lref_embed, v=lref_embed)
+            x = self.main_blocks[i + 5](x=x, k=lref_embed, v=lref_embed, attn_mask=mask)
 
         x = self.last_convnext(x)
         v = self.proj_out(x)
@@ -183,6 +185,7 @@ class VectorFieldEstimator(nn.Module):
         x_t: torch.Tensor,
         t_i: torch.Tensor,
         t_f: torch.Tensor,
+        mask: torch.Tensor | None,
         **cond_vars: Any,
     ) -> torch.Tensor:
         if t_i.ndim == 0:
@@ -192,5 +195,5 @@ class VectorFieldEstimator(nn.Module):
         dt = t_f - t_i
         # Midpoint ODE solver
         return x_t + dt * self(
-            x_t + self(x_t, t_i, **cond_vars) * dt / 2, t_i + dt / 2, **cond_vars
+            x_t + self(x_t, t_i, mask, **cond_vars) * dt / 2, t_i + dt / 2, mask, **cond_vars
         )
