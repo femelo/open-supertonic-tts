@@ -473,14 +473,13 @@ class RelativeMultiHeadAttention(nn.Module):
     ) -> torch.Tensor:
         # x: (B, T, C)
         B, T, C = x.shape
-        x = x.transpose(1, 2)  # (B, C, T)
+        x_conv = x.transpose(1, 2)  # (B, C, T)
 
-        q = self.conv_q(x).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
-        k = self.conv_k(x).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
-        v = self.conv_v(x).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
+        q = self.conv_q(x_conv).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
+        k = self.conv_k(x_conv).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
+        v = self.conv_v(x_conv).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
 
         # q, k, v: (B, num_heads, T, head_dim)
-        attn = torch.matmul(q, k.transpose(-2, -1))  # (B, num_heads, T, T)
 
         # Calculate relative position indices clipped to window_size
         range_vec = torch.arange(T, device=x.device)
@@ -488,30 +487,46 @@ class RelativeMultiHeadAttention(nn.Module):
         rel_indices = torch.clamp(rel_indices, -self.window_size, self.window_size)
         rel_indices = rel_indices + self.window_size  # map to [0, 2*window_size]
 
-        # Relative key embeddings
+        # Relative key bias
         rel_k = self.emb_rel_k[:, rel_indices]  # (1, T, T, rel_dim)
-
-        attn_rel = torch.einsum("bnth,tth->bntt", q, rel_k.squeeze(0))
-        attn = (attn + attn_rel) / math.sqrt(self.head_dim)
+        attn_rel = torch.einsum("bnth,tkh->bntk", q, rel_k.squeeze(0))
+        attn_bias = attn_rel / math.sqrt(self.head_dim)
 
         if key_padding_mask is not None:
-            # key_padding_mask: (B, T)
-            attn = attn.masked_fill(key_padding_mask[:, None, None, :], float("-inf"))
+            # key_padding_mask: (B, T) float mask, 1.0 is valid, 0.0 is padding.
+            # Convert to additive bias for SDPA (0.0 for valid, -inf for padding).
+            padding_bias = torch.zeros_like(key_padding_mask[:, None, None, :]).masked_fill(
+                key_padding_mask[:, None, None, :] == 0, float("-inf")
+            )
+            attn_bias = attn_bias + padding_bias
 
-        attn = torch.softmax(attn, dim=-1)
-        attn = self.dropout(attn)
+        # 1. Main attention using SDPA
+        out = nn.functional.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_bias,
+            dropout_p=self.dropout.p if self.training else 0.0,
+            is_causal=False,
+        )
 
-        out = torch.matmul(attn, v)  # (B, num_heads, T, head_dim)
+        # 2. Add relative positional encoding for values
+        # Compute weights manually for rel_v part. Redundant but necessary for SDPA interface.
+        attn_scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        attn_weights = torch.softmax(attn_scores + attn_bias, dim=-1)
+        attn_weights = self.dropout(attn_weights)
 
-        # Add relative positional encoding for values
         rel_v = self.emb_rel_v[:, rel_indices]
-        out_rel = torch.einsum("bntt,tth->bnth", attn, rel_v.squeeze(0))
+        out_rel = torch.einsum("bntt,tth->bnth", attn_weights, rel_v.squeeze(0))
         out = out + out_rel
 
         out = out.transpose(2, 3).contiguous().view(B, self.internal_dim, T)
         out = self.conv_o(out)
+        out = out.transpose(1, 2)  # (B, T, C)
+        if key_padding_mask is not None:
+            out = out * key_padding_mask.unsqueeze(2)  # (B, T, C)
 
-        return out.transpose(1, 2)
+        return out
 
 
 class SinusoidalPositionalEmbedding(nn.Module):
@@ -666,12 +681,7 @@ class CrossAttentionBlock(nn.Module):
 
         # Reshape mask
         if attn_mask is not None:
-            if attn_mask.dim() == 2:
-                attn_mask = attn_mask[:, None, None, :]  # (B, 1, 1, T_q)
-            elif attn_mask.dim() == 3:
-                attn_mask = attn_mask[:, None, :, :]  # (B, 1, T_q, T_q)
-            else:
-                pass
+            attn_mask_bool = attn_mask[:, None, None, :] != 0  # (B, 1, 1, T_q)
 
         # 3. Scaled Dot Product Attention
         # Note: SDPA expects (B, H, T, C)
@@ -679,8 +689,9 @@ class CrossAttentionBlock(nn.Module):
             q_proj,
             k_proj,
             v_proj,
-            attn_mask=attn_mask,
+            attn_mask=attn_mask_bool,
             dropout_p=self.dropout_p if self.training else 0.0,
+            is_causal=False,
             **kwargs,
         )
 
@@ -690,7 +701,7 @@ class CrossAttentionBlock(nn.Module):
 
         if attn_mask is not None:
             # Mask the output if needed
-            attn_out *= attn_mask.squeeze().unsqueeze(-1)  # (B, T, 1)
+            attn_out *= attn_mask.unsqueeze(2)  # (B, T, C)
 
         # 5. Residual and Norm
         if self.use_residual:
