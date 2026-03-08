@@ -601,17 +601,36 @@ class CrossAttentionBlock(nn.Module):
     ):
         # x shape: (batch, n_heads, seq_len, head_dim)
         if hasattr(self, "theta") and hasattr(self, "increments"):
-            t = self.increments[:, :seq_len, :]  # (1, seq_len, 1)
-            freqs = torch.matmul(t, self.theta)  # (1, seq_len, head_dim / 2)
+            t = self.increments[:, :seq_len, :].clone()  # (1, seq_len, 1)
+
+            if attn_mask is not None:
+                # attn_mask shape: (batch, seq_len) or (batch, 1, 1, seq_len)
+                # We need to calculate the sequence length for each item in the batch.
+                # If attn_mask is boolean (True for padding/mask), sum(~mask)
+                # If attn_mask is float (0 for padding, 1 for valid), sum(mask)
+
+                # Handling standard attention masks (B, T) or (B, 1, 1, T)
+                if attn_mask.dtype == torch.bool:
+                    # In PyTorch SDPA, True usually means mask out. We want valid length.
+                    lengths = (~attn_mask).float().sum(dim=-1).view(-1, 1, 1)
+                else:
+                    # Assuming float mask where 1 is valid, 0 is masked
+                    lengths = attn_mask.float().sum(dim=-1).view(-1, 1, 1)
+
+                # Avoid division by zero
+                lengths = torch.clamp(lengths, min=1.0)
+                t = t / lengths  # (B, seq_len, 1)
+
+            freqs = torch.matmul(t, self.theta)  # (B, seq_len, head_dim / 2)
         else:
             t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
             t = t * self.rotary_scale
             freqs = torch.einsum("i,j->ij", t, self.inv_freq)  # (seq_len, head_dim / 2)
             freqs = freqs[None, :, :]  # (1, seq_len, head_dim / 2)
 
-        emb = torch.cat((freqs, freqs), dim=-1)  # (1, seq_len, head_dim)
+        emb = torch.cat((freqs, freqs), dim=-1)  # (B, seq_len, head_dim)
 
-        # Broadcast to (1, 1, seq_len, head_dim)
+        # Broadcast to (B, 1, seq_len, head_dim)
         cos = emb.cos()[:, None, :, :]
         sin = emb.sin()[:, None, :, :]
 
@@ -645,6 +664,15 @@ class CrossAttentionBlock(nn.Module):
             q_proj = self._apply_rope(q_proj, T_q, attn_mask=attn_mask)
             k_proj = self._apply_rope(k_proj, T_kv, attn_mask=attn_mask)
 
+        # Reshape mask
+        if attn_mask is not None:
+            if attn_mask.dim() == 2:
+                attn_mask = attn_mask[:, None, None, :]  # (B, 1, 1, T_q)
+            elif attn_mask.dim() == 3:
+                attn_mask = attn_mask[:, None, :, :]  # (B, 1, T_q, T_q)
+            else:
+                pass
+
         # 3. Scaled Dot Product Attention
         # Note: SDPA expects (B, H, T, C)
         attn_out = nn.functional.scaled_dot_product_attention(
@@ -659,6 +687,10 @@ class CrossAttentionBlock(nn.Module):
         # 4. Recombine heads and output
         attn_out = rearrange(attn_out, "B H T C -> B T (H C)")
         attn_out = self.out_fc(attn_out)
+
+        if attn_mask is not None:
+            # Mask the output if needed
+            attn_out *= attn_mask.squeeze().unsqueeze(-1)  # (B, T, 1)
 
         # 5. Residual and Norm
         if self.use_residual:
