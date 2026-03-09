@@ -125,10 +125,10 @@ class SpeechGenerator(nn.Module):
             vf_est_cn_layers=vf_est_cn_layers,
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
-            batch_exp_factor=batch_exp_factor,
-            prob_both_uncond=prob_both_uncond,
-            prob_text_uncond=prob_text_uncond,
-            sigma_min=sigma_min,
+            batch_exp_factor=lat_batch_exp_factor,
+            prob_both_uncond=lat_prob_both_uncond,
+            prob_text_uncond=lat_prob_text_uncond,
+            sigma_min=lat_sigma_min,
         )
         self.crop_len: int = lat_crop_len
         self.style: Style = Style(ttl_enc=torch.empty(0), dur_prd=torch.empty(0))
