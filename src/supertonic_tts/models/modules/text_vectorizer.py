@@ -166,7 +166,11 @@ class TextVectorizer:
             ind_seq = [x[:out_len] for x in ind_seq]
 
         token_seq = torch.stack(ind_seq, dim=0)  # (B, T)  # type: ignore
-        mask = length_to_mask(len_seq, max_len=out_len)  # (B, T)  # type: ignore
+
+        mask = length_to_mask(
+            torch.tensor(len_seq, dtype=torch.int32),
+            max_len=out_len,
+        )  # (B, T)  # type: ignore
 
         return token_seq, mask
 

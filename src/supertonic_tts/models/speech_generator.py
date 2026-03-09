@@ -86,10 +86,14 @@ class SpeechGenerator(nn.Module):
         utt_enc_cn_layers: int = 6,
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
-        lat_crop_len: int = 50,
         dec_sample_rate: int = 44100,
         dec_base_chunk_size: int = 512,
         dec_compression_factor: int = 1,
+        lat_crop_len: int = 50,
+        lat_batch_exp_factor: int = 4,
+        lat_prob_both_uncond: float = 0.05,
+        lat_prob_text_uncond: float = 0.01,
+        lat_sigma_min: float = 1e-8,
     ) -> None:
         super().__init__()
         self.lat_compressor: TemporalLatentCompressor = TemporalLatentCompressor(
@@ -121,6 +125,10 @@ class SpeechGenerator(nn.Module):
             vf_est_cn_layers=vf_est_cn_layers,
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
+            batch_exp_factor=batch_exp_factor,
+            prob_both_uncond=prob_both_uncond,
+            prob_text_uncond=prob_text_uncond,
+            sigma_min=sigma_min,
         )
         self.crop_len: int = lat_crop_len
         self.style: Style = Style(ttl_enc=torch.empty(0), dur_prd=torch.empty(0))
@@ -199,12 +207,12 @@ class SpeechGenerator(nn.Module):
     def predict(
         self: SpeechGenerator,
         x_txt: torch.Tensor,
-        x_lat_ref: torch.Tensor | None,
-        x_dur_ref: torch.Tensor | None,
-        txt_mask: torch.Tensor | None,
-        speech_decoder: SpeechDecoder,
+        txt_mask: torch.Tensor | None = None,
+        x_lat_ref: torch.Tensor | None = None,
+        x_dur_ref: torch.Tensor | None = None,
         n_steps: int = 10,
         speed: float = 1.0,
+        speech_decoder: SpeechDecoder | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_lat_ref = x_lat_ref if x_lat_ref is not None else self.ttl_enc_ref
         x_dur_ref = x_dur_ref if x_dur_ref is not None else self.dur_prd_ref
@@ -222,5 +230,7 @@ class SpeechGenerator(nn.Module):
             lat_mask=lat_mask,
             n_steps=n_steps,
         )
+        if speech_decoder is None:
+            return x_lat_hat, duration
         audio = speech_decoder.decode(x_lat_hat)
         return audio, duration

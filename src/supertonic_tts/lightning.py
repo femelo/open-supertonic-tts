@@ -65,12 +65,16 @@ class SupertonicModel(lightning.LightningModule):
         # conditional variables embeddings
         lref_embed_dim: int = 128,
         text_embed_dim: int = 128,
+        # audio decoder
+        dec_sample_rate: int = 44100,
+        dec_base_chunk_size: int = 512,
+        dec_compression_factor: int = 1,
         # latent variables modifiers
-        lat_batch_exp_factor: int = 4,
-        lat_p_uncond: float = 0.05,
         lat_crop_len: int = 50,
-        lat_sample_rate: int = 44100,
-        lat_base_chunk_size: int = 512,
+        lat_batch_exp_factor: int = 4,
+        lat_prob_both_uncond: float = 0.05,
+        lat_prob_text_uncond: float = 0.01,
+        lat_sigma_min: float = 1e-8,
         # training
         learning_rate: float = 2e-4,
         betas: tuple[float, float] = (0.8, 0.99),
@@ -110,9 +114,14 @@ class SupertonicModel(lightning.LightningModule):
             utt_enc_cn_layers=utt_enc_cn_layers,
             lref_embed_dim=lref_embed_dim,
             text_embed_dim=text_embed_dim,
+            dec_sample_rate=dec_sample_rate,
+            dec_base_chunk_size=dec_base_chunk_size,
+            dec_compression_factor=dec_compression_factor,
             lat_crop_len=lat_crop_len,
-            lat_sample_rate=lat_sample_rate,
-            lat_base_chunk_size=lat_base_chunk_size,
+            lat_batch_exp_factor=lat_batch_exp_factor,
+            lat_prob_both_uncond=lat_prob_both_uncond,
+            lat_prob_text_uncond=lat_prob_text_uncond,
+            lat_sigma_min=lat_sigma_min,
         ).to(self.device)
         self.duration_loss: Any = nn.L1Loss()
         self.flow_matching_loss: Any = nn.L1Loss()
@@ -133,22 +142,19 @@ class SupertonicModel(lightning.LightningModule):
     def predict(
         self: SupertonicModel,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None = None,
-        text_mask: torch.Tensor | None = None,
+        txt_mask: torch.Tensor | None = None,
         n_steps: int = 10,
     ) -> torch.Tensor:
         return self.predict_step(
             x_txt,
-            x_ref=x_ref,
             n_steps=n_steps,
-            text_mask=text_mask,
+            txt_mask=txt_mask,
         )
 
     def predict_step(
         self: SupertonicModel,
         x_txt: torch.Tensor,
-        x_ref: torch.Tensor | None = None,
-        text_mask: torch.Tensor | None = None,
+        txt_mask: torch.Tensor | None = None,
         n_steps: int = 10,
     ) -> torch.Tensor:
         if self.speech_decoder is None:
@@ -156,10 +162,9 @@ class SupertonicModel(lightning.LightningModule):
         with torch.no_grad():
             audio, _ = self.generator.predict(
                 x_txt,
-                x_ref=x_ref,
-                text_mask=text_mask,
-                speech_decoder=self.speech_decoder,
+                txt_mask=txt_mask,
                 n_steps=n_steps,
+                speech_decoder=self.speech_decoder,
             )
         return audio
 
@@ -169,12 +174,12 @@ class SupertonicModel(lightning.LightningModule):
         x_txt = batch.token_sequence
         x_mask = batch.token_seq_mask
         y_lat = batch.latent_sequence
-        y_len = batch.latent_seq_length
-        v_hat, dx_t, x_len = self.generator(x_txt, y_lat, text_mask=x_mask)
+        y_dur = batch.latent_seq_length / self.hparams.dec_sample_rate
+        v_hat, dz_t, x_dur_hat = self.generator(x_txt, y_lat, txt_mask=x_mask)
 
         with torch.autocast(self.device.type, enabled=False):
-            loss_duration = self.duration_loss(y_len, x_len)
-            loss_matching = self.flow_matching_loss(v_hat, dx_t)
+            loss_duration = self.duration_loss(y_dur, x_dur_hat)
+            loss_matching = self.flow_matching_loss(v_hat, dz_t)
 
         self.log_dict(
             {
@@ -192,7 +197,10 @@ class SupertonicModel(lightning.LightningModule):
             # Generate audio examples
             x_txt = batch.token_sequence
             x_mask = batch.token_seq_mask
-            batch_test_audio = self.predict(x_txt, text_mask=x_mask).detach()
+            batch_test_audio = self.predict(
+                x_txt,
+                txt_mask=x_mask,
+            ).detach()
 
             # Log audio to WandB
             items = []
