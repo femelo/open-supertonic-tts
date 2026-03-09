@@ -25,7 +25,14 @@ def get_possible_names_logic(n):
             final_names.append(name_variant.replace(".norm.norm.", ".norm."))
         elif ".norm." in name_variant:
             final_names.append(name_variant.replace(".norm.", ".norm.norm."))
-    return list(set(final_names))
+
+    final_with_net_fixes = []
+    for fn in final_names:
+        final_with_net_fixes.append(fn)
+        if ".net." in fn:
+            final_with_net_fixes.append(fn.replace(".net.", "."))
+
+    return list(set(final_with_net_fixes))
 
 
 def get_matched_names(onnx_path, model, prefix="", filter_prefix=None):
@@ -78,13 +85,16 @@ def get_matched_names(onnx_path, model, prefix="", filter_prefix=None):
                 s = vb
                 if s.endswith(".weight"):
                     s = s[:-7]
-                if s.endswith(".net"):
-                    s = s[:-4]
+                elif s.endswith(".bias"):
+                    s = s[:-5]
+
+                s = s.replace(".net.", ".").replace(".net", "")
+
                 search_variants.append(s)
                 if ".norm.norm" in s:
                     search_variants.append(s.replace(".norm.norm", ".norm"))
 
-            for s in search_variants:
+            for s in list(set(search_variants)):
                 for p in ["", "tts.ttl.", "tts.dp.", "tts.ae.decoder."]:
                     s_strip = s
                     if s_strip.startswith(p):
@@ -113,27 +123,38 @@ def main():
     onnx_dir = Path("assets/onnx")
     model = SpeechGenerator.from_config(onnx_dir / "tts.json")
 
-    fname = "vector_estimator.onnx"
-    prefix = "tts.ttl."
-    filter_prefix = "vector_field."
+    files = [
+        (
+            "text_encoder.onnx",
+            model.lat_encoder,
+            "tts.ttl.",
+            ["text_encoder.", "speech_prompted_text_encoder."],
+        ),
+        ("vector_estimator.onnx", model.lat_encoder, "tts.ttl.", ["vector_field."]),
+        ("duration_predictor.onnx", model.dur_predictor, "tts.dp.", [None]),
+    ]
 
-    onnx_path = onnx_dir / fname
-    onnx_model = onnx.load(str(onnx_path))
-    onnx_inits = set(
-        [i.name for i in onnx_model.graph.initializer if not i.name.startswith("/")]
-    )
+    for fname, m, prefix, filters in files:
+        onnx_path = onnx_dir / fname
+        onnx_model = onnx.load(str(onnx_path))
+        onnx_inits = set(
+            [i.name for i in onnx_model.graph.initializer if not i.name.startswith("/")]
+        )
 
-    matched = get_matched_names(
-        onnx_path, model.lat_encoder, prefix=prefix, filter_prefix=filter_prefix
-    )
-    unmatched = onnx_inits - matched
+        all_matched = set()
+        for f_prefix in filters:
+            all_matched.update(
+                get_matched_names(onnx_path, m, prefix=prefix, filter_prefix=f_prefix)
+            )
 
-    print(f"--- {fname} ---")
-    print(f"Total initializers: {len(onnx_inits)}")
-    print(f"Matched: {len(matched)}")
-    print(f"Unmatched: {len(unmatched)}")
-    for u in sorted(list(unmatched)):
-        print(f"  {u}")
+        unmatched = onnx_inits - all_matched
+        print(f"--- {fname} ---")
+        print(f"Total initializers: {len(onnx_inits)}")
+        print(f"Matched: {len(all_matched)}")
+        print(f"Unmatched: {len(unmatched)}")
+        for u in sorted(list(unmatched))[:20]:
+            print(f"  {u}")
+        print()
 
 
 if __name__ == "__main__":
