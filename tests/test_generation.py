@@ -2,6 +2,7 @@
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 from supertonic_tts.models.speech_generator import SpeechGenerator
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
+import torchaudio
 
 generator = SpeechGenerator.from_config("../assets/onnx/tts.json")
 generator.load_from_onnx("../assets/onnx/")
@@ -22,5 +23,5 @@ audio, duration = generator.predict(
     speech_decoder=decoder,
 )
 
-with open("output.wav", "wb") as f:
-    f.write(audio.cpu().numpy())
+# Save to file
+torchaudio.save("test.wav", audio, sample_rate=44100)
