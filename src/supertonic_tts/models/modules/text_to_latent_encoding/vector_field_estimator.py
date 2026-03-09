@@ -195,8 +195,7 @@ class VectorFieldEstimator(nn.Module):
         dt = t_f - t_i
         # Midpoint ODE solver
         return x_t + dt * self(
-            x_t + self(x_t, t_i, mask=mask, **cond_vars) * dt / 2,
-            t_i + dt / 2,
+            x_t + self(x_t, mask=mask, **cond_vars) * dt / 2,
             mask=mask,
             **cond_vars,
         )

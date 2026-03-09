@@ -672,9 +672,9 @@ class CrossAttentionBlock(nn.Module):
 
         # 1. Projections & Multi-head split
         # Reshape to (B, n_heads, T, head_dim)
-        q_proj = rearrange(self.W_query(q), "B T (H C) -> B H T C", h=self.n_heads)
-        k_proj = rearrange(self.W_key(k), "B T (H C) -> B H T C", h=self.n_heads)
-        v_proj = rearrange(self.W_value(v), "B T (H C) -> B H T C", h=self.n_heads)
+        q_proj = rearrange(self.W_query(q), "B T (H C) -> B H T C", H=self.n_heads)
+        k_proj = rearrange(self.W_key(k), "B T (H C) -> B H T C", H=self.n_heads)
+        v_proj = rearrange(self.W_value(v), "B T (H C) -> B H T C", H=self.n_heads)
 
         # 2. Apply RoPE
         if self.use_pos_embed:
@@ -682,8 +682,9 @@ class CrossAttentionBlock(nn.Module):
             k_proj = self._apply_rope(k_proj, T_kv, attn_mask=attn_mask)
 
         # Reshape mask
+        attn_mask_bool: torch.Tensor | None = None
         if attn_mask is not None:
-            attn_mask_bool = attn_mask[:, None, None, :] != 0  # (B, 1, 1, T_q)
+            attn_mask_bool = attn_mask[:, None, :, None] != 0  # (B, 1, T_q, 1)
 
         # 3. Scaled Dot Product Attention
         # Note: SDPA expects (B, H, T, C)

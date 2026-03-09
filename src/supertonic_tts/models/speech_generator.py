@@ -232,5 +232,7 @@ class SpeechGenerator(nn.Module):
         )
         if speech_decoder is None:
             return x_lat_hat, duration
+        # FIXME: (1, 73, 144) => (1, 512, 24)?
+        x_lat_hat, _ = self.lat_compressor.decompress(x_lat_hat)  # (B, T, C), (B, T)
         audio = speech_decoder.decode(x_lat_hat)
         return audio, duration

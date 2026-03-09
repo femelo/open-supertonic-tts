@@ -42,6 +42,7 @@ class ReferenceEncoder(nn.Module):
                     dim=hidden_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
+                    use_residual=False,
                     use_pos_embed=False,
                 ),
                 "attention2": CrossAttentionBlock(
@@ -49,6 +50,7 @@ class ReferenceEncoder(nn.Module):
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     output_dim=hidden_dim,
+                    use_residual=False,
                     use_pos_embed=False,
                 ),
             }
@@ -126,10 +128,14 @@ class SpeechPromptedTextEncoder(nn.Module):
     ) -> None:
         super().__init__()
         self.attention1 = CrossAttentionBlock(
-            dim=hidden_dim, use_pos_embed=False
+            dim=hidden_dim,
+            use_residual=False,
+            use_pos_embed=False,
         )
         self.attention2 = CrossAttentionBlock(
-            dim=hidden_dim, use_pos_embed=False
+            dim=hidden_dim,
+            use_residual=False,
+            use_pos_embed=False,
         )
         self.norm = LayerNormWrapper(hidden_dim)
 
@@ -137,8 +143,9 @@ class SpeechPromptedTextEncoder(nn.Module):
         self: SpeechPromptedTextEncoder,
         x: torch.Tensor,
         ref_embed: torch.Tensor,
+        x_msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        y = self.attention1(k=ref_embed, v=ref_embed, q=x)
-        y = self.attention2(k=ref_embed, v=ref_embed, q=y + x)
+        y = self.attention1(k=ref_embed, v=ref_embed, q=x, attn_mask=x_msk)
+        y = self.attention2(k=ref_embed, v=ref_embed, q=y + x, attn_mask=x_msk)
         y = self.norm(y + x)
         return y

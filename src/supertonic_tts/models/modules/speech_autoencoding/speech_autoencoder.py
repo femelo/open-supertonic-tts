@@ -75,8 +75,10 @@ class SpeechEncoder(nn.Module):
     def forward(self: SpeechEncoder, x: torch.Tensor) -> torch.Tensor:
         x = self.conv(x)
         x = self.norm(x)
+        x = x.transpose(1, 2)  # (B, C, T) for ConvNeXt
         for conv_block in self.cn_layers:
             x = conv_block(x)
+        x = x.transpose(1, 2)  # (B, T, C) for linear layer
         x = self.linear_layer(x)
         x = self.final_layer_norm(x)
         return x
@@ -178,8 +180,7 @@ class SpeechDecoder(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     def forward(self: SpeechDecoder, x: torch.Tensor) -> torch.Tensor:
-        # x: (B, C, T)
-        x = x.transpose(1, 2)  # (B, T, C) for NetLayerWrapper
+        # x: (B, T, C)
         x = self.embed(x)
         x = x.transpose(1, 2)  # (B, C, T) for ConvNeXt
 

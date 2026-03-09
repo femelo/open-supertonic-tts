@@ -78,7 +78,11 @@ class LatentEncoder(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lref_embed = self.style_encoder(x_lat)
         text_embed = self.text_encoder(x_txt, x_msk=txt_msk)
-        text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
+        text_embed = self.speech_prompted_text_encoder(
+            text_embed,
+            lref_embed,
+            x_msk=txt_msk,
+        )
 
         with torch.no_grad():
             B, T = size
@@ -130,7 +134,11 @@ class LatentEncoder(nn.Module):
         size: tuple[int, int],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         text_embed = self.text_encoder(x_txt, x_msk=txt_msk)
-        text_embed = self.speech_prompted_text_encoder(text_embed, lref_embed)
+        text_embed = self.speech_prompted_text_encoder(
+            text_embed,
+            lref_embed,
+            x_msk=txt_msk,
+        )
 
         B, T = size
         time_steps = torch.arange(0, T).to(x_txt.device)
