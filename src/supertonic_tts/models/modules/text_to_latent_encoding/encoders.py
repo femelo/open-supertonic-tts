@@ -121,7 +121,9 @@ class TextEncoder(nn.Module):
 
 
 class SpeechPromptedTextEncoder(nn.Module):
-    def __init__(self, hidden_dim: int = 256):
+    def __init__(
+        self: SpeechPromptedTextEncoder, hidden_dim: int = 256
+    ) -> None:
         super().__init__()
         self.attention1 = CrossAttentionBlock(
             dim=hidden_dim, use_pos_embed=False
@@ -131,7 +133,11 @@ class SpeechPromptedTextEncoder(nn.Module):
         )
         self.norm = LayerNormWrapper(hidden_dim)
 
-    def forward(self, x: torch.Tensor, ref_embed: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self: SpeechPromptedTextEncoder,
+        x: torch.Tensor,
+        ref_embed: torch.Tensor,
+    ) -> torch.Tensor:
         y = self.attention1(k=ref_embed, v=ref_embed, q=x)
         y = self.attention2(k=ref_embed, v=ref_embed, q=y + x)
         y = self.norm(y + x)

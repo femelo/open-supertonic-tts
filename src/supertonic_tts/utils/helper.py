@@ -1,3 +1,4 @@
+from __future__ import annotations
 import json
 import os
 import time
@@ -13,11 +14,11 @@ AVAILABLE_LANGS = ["en", "ko", "es", "pt", "fr"]
 
 
 class UnicodeProcessor:
-    def __init__(self, unicode_indexer_path: str):
+    def __init__(self: UnicodeProcessor, unicode_indexer_path: str) -> None:
         with open(unicode_indexer_path, "r") as f:
             self.indexer = json.load(f)
-
-    def _preprocess_text(self, text: str, lang: str) -> str:
+    
+    def _preprocess_text(self: UnicodeProcessor, text: str, lang: str) -> str:
         # TODO: Need advanced normalizer for better performance
         text = normalize("NFKD", text)
 
@@ -103,18 +104,22 @@ class UnicodeProcessor:
         text = f"<{lang}>" + text + f"</{lang}>"
         return text
 
-    def _get_text_mask(self, text_ids_lengths: np.ndarray) -> np.ndarray:
+    def _get_text_mask(
+        self: UnicodeProcessor, text_ids_lengths: np.ndarray
+    ) -> np.ndarray:
         text_mask = length_to_mask(text_ids_lengths)
         return text_mask
 
-    def _text_to_unicode_values(self, text: str) -> np.ndarray:
+    def _text_to_unicode_values(
+        self: UnicodeProcessor, text: str
+    ) -> np.ndarray:
         unicode_values = np.array(
             [ord(char) for char in text], dtype=np.uint16
         )  # 2 bytes
         return unicode_values
 
     def __call__(
-        self, text_list: list[str], lang_list: list[str]
+        self: UnicodeProcessor, text_list: list[str], lang_list: list[str]
     ) -> tuple[np.ndarray, np.ndarray]:
         text_list = [
             self._preprocess_text(t, lang) for t, lang in zip(text_list, lang_list)
@@ -131,14 +136,18 @@ class UnicodeProcessor:
 
 
 class Style:
-    def __init__(self, style_ttl_onnx: np.ndarray, style_dp_onnx: np.ndarray):
+    def __init__(
+        self: Style,
+        style_ttl_onnx: np.ndarray,
+        style_dp_onnx: np.ndarray,
+    ) -> None:
         self.ttl = style_ttl_onnx
         self.dp = style_dp_onnx
 
 
 class TextToSpeech:
     def __init__(
-        self,
+        self: TextToSpeech,
         cfgs: dict,
         text_processor: UnicodeProcessor,
         dp_ort: ort.InferenceSession,
@@ -158,7 +167,7 @@ class TextToSpeech:
         self.ldim = cfgs["ttl"]["latent_dim"]
 
     def sample_noisy_latent(
-        self, duration: np.ndarray
+        self: TextToSpeech, duration: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray]:
         bsz = len(duration)
         wav_len_max = duration.max() * self.sample_rate
@@ -174,7 +183,7 @@ class TextToSpeech:
         return noisy_latent, latent_mask
 
     def _infer(
-        self,
+        self: TextToSpeech,
         text_list: list[str],
         lang_list: list[str],
         style: Style,
@@ -214,7 +223,7 @@ class TextToSpeech:
         return wav, dur_onnx  # type: ignore
 
     def __call__(
-        self,
+        self: TextToSpeech,
         text: str,
         lang: str,
         style: Style,
@@ -243,7 +252,7 @@ class TextToSpeech:
         return wav_cat, dur_cat  # type: ignore
 
     def batch(
-        self,
+        self: TextToSpeech,
         text_list: list[str],
         lang_list: list[str],
         style: Style,

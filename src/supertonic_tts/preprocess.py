@@ -11,7 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from multiprocessing import JoinableQueue, Process, Queue
 from pathlib import Path
-from typing import Callable, Iterable, Generator
+from typing import Any, Callable, Iterable, Generator
 
 
 from supertonic_tts.audio.vad import SileroVoiceActivityDetector
@@ -34,7 +34,7 @@ class DatasetItem:
 
 
 class PathEncoder(json.JSONEncoder):
-    def default(self, o):
+    def default(self: PathEncoder, o: Any) -> Any:
         if isinstance(o, Path):
             return str(o)
         return super().default(o)

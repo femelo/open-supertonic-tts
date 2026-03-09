@@ -27,45 +27,45 @@ class LayerNorm(nn.Module):
 
 
 class LayerNormWrapper(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+    def __init__(self: LayerNormWrapper, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.norm = nn.Module()
         self.norm.norm = nn.LayerNorm(dim, eps=eps)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self: LayerNormWrapper, x: torch.Tensor) -> torch.Tensor:
         return self.norm.norm(x)  # type: ignore
 
 
 class LinearLayerWrapper(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int, bias: bool = True) -> None:
+    def __init__(self: LinearLayerWrapper, in_dim: int, out_dim: int, bias: bool = True) -> None:
         super().__init__()
         self.linear = nn.Linear(in_dim, out_dim, bias=bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self: LinearLayerWrapper, x: torch.Tensor) -> torch.Tensor:
         return self.linear(x)
 
 
 class NetLayerWrapper(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int, bias: bool = True) -> None:
+    def __init__(self: NetLayerWrapper, in_dim: int, out_dim: int, bias: bool = True) -> None:
         super().__init__()
         self.net = nn.Linear(in_dim, out_dim, bias=bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self: NetLayerWrapper, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
 class ConvNextLayerList(nn.Module):
-    def __init__(self, layers: list[nn.Module]) -> None:
+    def __init__(self: ConvNextLayerList, layers: list[nn.Module]) -> None:
         super().__init__()
         self.convnext = nn.ModuleList(layers)
 
-    def __getitem__(self, idx: int) -> nn.Module:
+    def __getitem__(self: ConvNextLayerList, idx: int) -> nn.Module:
         return self.convnext[idx]
 
-    def __len__(self) -> int:
+    def __len__(self: ConvNextLayerList) -> int:
         return len(self.convnext)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self: ConvNextLayerList, x: torch.Tensor) -> torch.Tensor:
         for layer in self.convnext:
             x = layer(x)
         return x
@@ -441,7 +441,7 @@ class DilatedConvNeXtBlock(nn.Module):
 
 class RelativeMultiHeadAttention(nn.Module):
     def __init__(
-        self,
+        self: RelativeMultiHeadAttention,
         dim: int,
         out_dim: int | None = None,
         n_heads: int = 2,
@@ -467,7 +467,7 @@ class RelativeMultiHeadAttention(nn.Module):
         self.dropout = nn.Dropout(dropout_p if self.training else 0.0)
 
     def forward(
-        self,
+        self: RelativeMultiHeadAttention,
         x: torch.Tensor,
         key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -530,11 +530,13 @@ class RelativeMultiHeadAttention(nn.Module):
 
 
 class SinusoidalPositionalEmbedding(nn.Module):
-    def __init__(self, dim: int):
+    def __init__(self: SinusoidalPositionalEmbedding, dim: int) -> None:
         super().__init__()
         self.dim = dim
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self: SinusoidalPositionalEmbedding, x: torch.Tensor
+    ) -> torch.Tensor:
         # x is (B, T, 1) or (B, 1, 1)
         device = x.device
         half_dim = self.dim // 2
@@ -557,13 +559,13 @@ class TimeEncoder(nn.Module):
             LinearLayerWrapper(hidden_dim, embed_dim),
         )
 
-    def forward(self, t: torch.Tensor) -> torch.Tensor:
+    def forward(self: TimeEncoder, t: torch.Tensor) -> torch.Tensor:
         return self.mlp(self.sinusoidal(t))
 
 
 class CrossAttentionBlock(nn.Module):
     def __init__(
-        self,
+        self: CrossAttentionBlock,
         dim: int,
         output_dim: int | None = None,
         k_dim: int | None = None,
@@ -609,7 +611,7 @@ class CrossAttentionBlock(nn.Module):
         self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
 
     def _apply_rope(
-        self,
+        self: CrossAttentionBlock,
         x: torch.Tensor,
         seq_len: int,
         attn_mask: torch.Tensor | None = None,
@@ -657,7 +659,7 @@ class CrossAttentionBlock(nn.Module):
         return (x * cos) + (x_half * sin)
 
     def forward(
-        self,
+        self: CrossAttentionBlock,
         k: torch.Tensor,
         v: torch.Tensor,
         q: torch.Tensor,
@@ -714,12 +716,12 @@ class CrossAttentionBlock(nn.Module):
 
 
 class FFNBlock(nn.Module):
-    def __init__(self, dim: int, intermediate_dim: int):
+    def __init__(self: FFNBlock, dim: int, intermediate_dim: int) -> None:
         super().__init__()
         self.conv_1 = nn.Conv1d(dim, intermediate_dim, 1)
         self.conv_2 = nn.Conv1d(intermediate_dim, dim, 1)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self: FFNBlock, x: torch.Tensor) -> torch.Tensor:
         # x is (B, C, T)
         x = self.conv_1(x)
         x = torch.nn.functional.gelu(x)
@@ -763,7 +765,9 @@ class TransformerAttnEncoder(nn.Module):
         )
 
     def forward(
-        self, x: torch.Tensor, key_padding_mask: torch.Tensor | None = None
+        self: TransformerAttnEncoder,
+        x: torch.Tensor,
+        key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         for i in range(len(self.attn_layers)):
             res = x

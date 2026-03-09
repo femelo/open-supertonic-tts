@@ -16,7 +16,7 @@ from supertonic_tts.models.modules.components import (
 
 class AttentionConditioningBlock(nn.Module):
     def __init__(
-        self,
+        self: AttentionConditioningBlock,
         in_dim: int,
         attn_dim: int,
         k_dim: int,
@@ -39,12 +39,12 @@ class AttentionConditioningBlock(nn.Module):
         self.norm = LayerNormWrapper(in_dim)
 
     @property
-    def attention(self) -> CrossAttentionBlock:
+    def attention(self: AttentionConditioningBlock) -> CrossAttentionBlock:
         """Alias for ONNX naming compatibility where some blocks use 'attention'."""
         return self.attn
 
     def forward(
-        self,
+        self: AttentionConditioningBlock,
         x: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
@@ -58,12 +58,12 @@ class AttentionConditioningBlock(nn.Module):
 
 
 class TimeConditioningBlock(nn.Module):
-    def __init__(self, in_dim: int, out_dim: int) -> None:
+    def __init__(self: TimeConditioningBlock, in_dim: int, out_dim: int) -> None:
         super().__init__()
         # Match ONNX: main_blocks.1.linear.linear.weight
         self.linear = LinearLayerWrapper(in_dim, out_dim)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self: TimeConditioningBlock, x: torch.Tensor) -> torch.Tensor:
         return self.linear(x)
 
 
@@ -84,7 +84,9 @@ class VectorFieldEstimator(nn.Module):
         self.input_dim = input_dim
         # ONNX: tts.ttl.vector_field.proj_in.net.weight
         self.proj_in = NetLayerWrapper(input_dim, hidden_dim, bias=True)
-        self.time_encoder = TimeEncoder(embed_dim=time_embed_dim, hidden_dim=time_hidden_dim)
+        self.time_encoder = TimeEncoder(
+            embed_dim=time_embed_dim, hidden_dim=time_hidden_dim
+        )
 
         # main_blocks is a flat list of components indexed 0 to 23
         self.main_blocks = nn.ModuleList()
@@ -96,7 +98,7 @@ class VectorFieldEstimator(nn.Module):
                         DilatedConvNeXtBlock(
                             dim=hidden_dim,
                             intermediate_dim=intermediate_dim,
-                            dilation=2 ** j,
+                            dilation=2**j,
                             kernel_size=5,
                         )
                         for j in range(n_cn_layers)
@@ -104,9 +106,7 @@ class VectorFieldEstimator(nn.Module):
                 )
             )
             # 1. Time conditioning (Linear)
-            self.main_blocks.append(
-                TimeConditioningBlock(time_embed_dim, hidden_dim)
-            )
+            self.main_blocks.append(TimeConditioningBlock(time_embed_dim, hidden_dim))
             # 2. ConvNext (single block)
             self.main_blocks.append(
                 ConvNextLayerList(
@@ -195,5 +195,8 @@ class VectorFieldEstimator(nn.Module):
         dt = t_f - t_i
         # Midpoint ODE solver
         return x_t + dt * self(
-            x_t + self(x_t, t_i, mask, **cond_vars) * dt / 2, t_i + dt / 2, mask, **cond_vars
+            x_t + self(x_t, t_i, mask=mask, **cond_vars) * dt / 2,
+            t_i + dt / 2,
+            mask=mask,
+            **cond_vars,
         )

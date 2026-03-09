@@ -140,7 +140,11 @@ class UtteranceDataset(IterableDataset):
 
 
 class UtteranceCollate:
-    def __init__(self, segment_size: int, encoder_path: Path | str | None = None):
+    def __init__(
+        self: UtteranceCollate,
+        segment_size: int,
+        encoder_path: Path | str | None = None,
+    ) -> None:
         self.segment_size: int = segment_size
         self.encoder: SpeechEncoder | None = (
             SpeechEncoder.load(encoder_path) if encoder_path else None

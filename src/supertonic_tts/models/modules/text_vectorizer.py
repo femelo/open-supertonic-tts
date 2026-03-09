@@ -12,7 +12,7 @@ from supertonic_tts.models.modules.helpers import length_to_mask
 class TextVectorizer:
     AVAILABLE_LANGS = ["en", "ko", "es", "pt", "fr"]
 
-    def __init__(self, indexer_path: str | Path | None = None):
+    def __init__(self: TextVectorizer, indexer_path: str | Path | None = None):
         if indexer_path is None:
             # Try to locate the default asset
             # src/supertonic_tts/models/modules/text_vectorizer.py -> ... -> assets/onnx/unicode_indexer.json
@@ -30,7 +30,7 @@ class TextVectorizer:
             print(f"Warning: Indexer not found at {self.indexer_path}")
             self.indexer = list(range(10000))  # Dummy fallback
 
-    def _preprocess_text(self, text: str, lang: str) -> str:
+    def _preprocess_text(self: TextVectorizer, text: str, lang: str) -> str:
         # TODO: Need advanced normalizer for better performance
         text = unicodedata.normalize("NFKD", text)
 
@@ -122,7 +122,10 @@ class TextVectorizer:
         return text
 
     def tokenize_str(
-        self, text: str, lang: str = "en", return_tensor: bool = True
+        self: TextVectorizer,
+        text: str,
+        lang: str = "en",
+        return_tensor: bool = True,
     ) -> list[int] | torch.Tensor:
         text = self._preprocess_text(text, lang)
 
@@ -134,7 +137,7 @@ class TextVectorizer:
         return token_lst
 
     def tokenize(
-        self,
+        self: TextVectorizer,
         text_seq: list[str],
         lang_seq: list[str] | str = "en",
         truncate: bool = True,
@@ -168,7 +171,7 @@ class TextVectorizer:
         return token_seq, mask
 
     def process(
-        self,
+        self: TextVectorizer,
         text_seq: list[str],
         lang_seq: list[str] | str = "en",
         truncate: bool = True,
