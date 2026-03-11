@@ -44,6 +44,7 @@ class DPReferenceEncoder(nn.Module):
                     dim=attn_dim,
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
+                    use_residual=False,
                     use_pos_embed=False,
                 ),
                 "attention2": CrossAttentionBlock(
@@ -51,6 +52,7 @@ class DPReferenceEncoder(nn.Module):
                     k_dim=hidden_dim,
                     v_dim=hidden_dim,
                     output_dim=attn_dim,
+                    use_residual=False,
                     use_pos_embed=False,
                 ),
             }
@@ -67,7 +69,7 @@ class DPReferenceEncoder(nn.Module):
     ) -> torch.Tensor:
         x = self.proj_in(x)
         x = self.convnext(x)
-        q = self.style_query
+        q = self.style_query.expand(x.size(0), -1, -1)
         y = self.style_token_layer["attention1"](k=x, v=x, q=q)
         y = self.style_token_layer["attention2"](
             k=x, v=x, q=y + q
@@ -99,7 +101,17 @@ class DPTextEncoder(nn.Module):
                 for _ in range(n_cn_layers)
             ]
         )
-        self.sentence_token = nn.Parameter(torch.randn(hidden_dim))
+        self.sentence_token = nn.Parameter(torch.randn(1, 1, hidden_dim))
+        # self.attn_encoder = nn.TransformerEncoder(
+        #     nn.TransformerEncoderLayer(
+        #         d_model=hidden_dim,
+        #         nhead=2,
+        #         dim_feedforward=intermediate_dim,
+        #         batch_first=True,
+        #         dropout=0.0,
+        #     ),
+        #     num_layers=2,
+        # )
         self.attn_encoder = TransformerAttnEncoder(
             dim=hidden_dim,
             intermediate_dim=intermediate_dim,
@@ -123,7 +135,7 @@ class DPTextEncoder(nn.Module):
 
         # Append sentence token
         batch_size = x.size(0)
-        utt_token_expanded = self.sentence_token.reshape(1, 1, -1).expand(
+        utt_token_expanded = self.sentence_token.expand(
             batch_size, -1, -1
         )
         x = torch.cat((utt_token_expanded, x), dim=1)  # (B, T + 1, D)
@@ -131,11 +143,11 @@ class DPTextEncoder(nn.Module):
         if x_msk is not None:
             full_mask = torch.ones((batch_size, x.size(1)), device=x.device)
             full_mask[:, 1:] = x_msk.squeeze(1)
-            key_padding_mask = full_mask == 0
+            src_mask = full_mask == 0
         else:
-            key_padding_mask = None
+            src_mask = None
 
-        x = self.attn_encoder(x, key_padding_mask=key_padding_mask)
+        x = self.attn_encoder(x, src_key_padding_mask=src_mask)
         y = self.proj_out(x[:, 0, :])  # (B, D=64)
 
         return y

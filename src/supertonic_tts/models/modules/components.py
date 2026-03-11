@@ -340,6 +340,7 @@ class ConvNeXtBlock(nn.Module):
             padding=(kernel_size - 1) * dilation // 2,
             dilation=dilation,
             groups=dim,
+            padding_mode="replicate",
         )  # depthwise conv
         self.norm = LayerNormWrapper(dim, eps=1e-6)
         self.pwconv1 = nn.Linear(
@@ -363,7 +364,7 @@ class ConvNeXtBlock(nn.Module):
         x = self.pwconv1(x)
         x = self.act(x)
         x = self.pwconv2(x)
-        x = self.gamma * x
+        x = self.gamma.view(1, 1, -1) * x
         x = residual + x  # (B, T, C)
         return x
 
@@ -397,6 +398,7 @@ class DilatedConvNeXtBlock(nn.Module):
                 padding=(kernel_size - 1) * dilation // 2,
                 dilation=dilation,
                 groups=dim,
+                padding_mode="replicate",
             )
         else:
             conv = nn.Conv1d(
@@ -406,6 +408,7 @@ class DilatedConvNeXtBlock(nn.Module):
                 padding=(kernel_size - 1) * dilation // 2,
                 dilation=dilation,
                 groups=dim,
+                padding_mode="replicate",
             )
 
         # Match ONNX nesting: dwconv.net.weight
@@ -434,7 +437,7 @@ class DilatedConvNeXtBlock(nn.Module):
         x = self.pwconv1(x)
         x = self.act(x)
         x = self.pwconv2(x)
-        x = self.gamma * x
+        x = self.gamma.view(1, 1, -1) * x
         x = residual + x  # (B, T, C)
         return x
 
@@ -751,6 +754,13 @@ class TransformerAttnEncoder(nn.Module):
                     dropout_p=p_dropout if self.training else 0.0,
                     rel_dim=rel_dim,
                 )
+                # nn.TransformerEncoderLayer(
+                #     d_model=dim,
+                #     nhead=2,
+                #     dim_feedforward=intermediate_dim,
+                #     batch_first=True,
+                #     dropout=p_dropout if self.training else 0.0,
+                # )
                 for _ in range(n_layers)
             ]
         )

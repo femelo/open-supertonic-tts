@@ -4,6 +4,7 @@ import torch.nn as nn
 import onnx
 from onnx import numpy_helper
 from pathlib import Path
+from itertools import permutations
 
 
 def load_onnx_weights(
@@ -175,7 +176,13 @@ def load_onnx_weights(
             param.copy_(torch.from_numpy(weight))
             loaded_keys.append(name)
         else:
-            if weight.ndim == 2 and weight.T.shape == param.shape:
+            if len(weight.shape) == len(param.shape):
+                for p in permutations(range(len(weight.shape))):
+                    if p == weight.shape:
+                        param.copy_(torch.from_numpy(weight.transpose(*p)))
+                        break
+                loaded_keys.append(name)
+            elif weight.ndim >= 2 and weight.T.shape == param.shape:
                 param.copy_(torch.from_numpy(weight.T))
                 loaded_keys.append(name)
             else:
