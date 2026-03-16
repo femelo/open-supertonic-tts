@@ -5,7 +5,6 @@ import math
 import torch
 from torch import nn
 from torch.nn.utils import remove_weight_norm, weight_norm
-from einops import rearrange
 from supertonic_tts.models.modules.helpers import fused_add_tanh_sigmoid_multiply
 
 
@@ -24,51 +23,6 @@ class LayerNorm(nn.Module):
             x, (self.channels,), self.weight, self.bias, self.eps
         )
         return x.transpose(1, -1)
-
-
-class LayerNormWrapper(nn.Module):
-    def __init__(self: LayerNormWrapper, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.norm = nn.Module()
-        self.norm.norm = nn.LayerNorm(dim, eps=eps)
-
-    def forward(self: LayerNormWrapper, x: torch.Tensor) -> torch.Tensor:
-        return self.norm.norm(x)  # type: ignore
-
-
-class LinearLayerWrapper(nn.Module):
-    def __init__(self: LinearLayerWrapper, in_dim: int, out_dim: int, bias: bool = True) -> None:
-        super().__init__()
-        self.linear = nn.Linear(in_dim, out_dim, bias=bias)
-
-    def forward(self: LinearLayerWrapper, x: torch.Tensor) -> torch.Tensor:
-        return self.linear(x)
-
-
-class NetLayerWrapper(nn.Module):
-    def __init__(self: NetLayerWrapper, in_dim: int, out_dim: int, bias: bool = True) -> None:
-        super().__init__()
-        self.net = nn.Linear(in_dim, out_dim, bias=bias)
-
-    def forward(self: NetLayerWrapper, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
-
-
-class ConvNextLayerList(nn.Module):
-    def __init__(self: ConvNextLayerList, layers: list[nn.Module]) -> None:
-        super().__init__()
-        self.convnext = nn.ModuleList(layers)
-
-    def __getitem__(self: ConvNextLayerList, idx: int) -> nn.Module:
-        return self.convnext[idx]
-
-    def __len__(self: ConvNextLayerList) -> int:
-        return len(self.convnext)
-
-    def forward(self: ConvNextLayerList, x: torch.Tensor) -> torch.Tensor:
-        for layer in self.convnext:
-            x = layer(x)
-        return x
 
 
 class CausalConv1d(nn.Module):
@@ -313,7 +267,12 @@ class WN(nn.Module):
             remove_weight_norm(layer)
 
 
-class ConvNeXtBlock(nn.Module):
+# ---------------------------------------------------------------------------
+# ConvNext block
+# ---------------------------------------------------------------------------
+
+
+class ConvNextBlock(nn.Module):
     """ConvNeXt Block adapted from https://github.com/facebookresearch/ConvNeXt
     to 1D audio signal.
 
@@ -325,469 +284,517 @@ class ConvNeXtBlock(nn.Module):
     """
 
     def __init__(
-        self: ConvNeXtBlock,
+        self: ConvNextBlock,
         dim: int,
-        intermediate_dim: int,
+        interm_dim: int,
         kernel_size: int = 5,
+        padding: int = 0,
         dilation: int = 1,
-        scale_init_value: float = 1e-6,
+        scale: float = 1.0,
+        causal: bool = False,
     ) -> None:
         super().__init__()
         self.dwconv = nn.Conv1d(
             dim,
             dim,
             kernel_size=kernel_size,
-            padding=(kernel_size - 1) * dilation // 2,
+            padding=padding,
             dilation=dilation,
             groups=dim,
-            padding_mode="replicate",
         )  # depthwise conv
-        self.norm = LayerNormWrapper(dim, eps=1e-6)
-        self.pwconv1 = nn.Linear(
-            dim, intermediate_dim
-        )  # pointwise/1x1 convs, implemented with linear layers
+        self.norm = nn.LayerNorm(dim, eps=1e-6)
+        # Pointwise/1x1 convs
+        self.pwconv1 = nn.Conv1d(dim, interm_dim, kernel_size=1)
         self.act = nn.GELU()
-        self.pwconv2 = nn.Linear(intermediate_dim, dim)
-        self.gamma = nn.Parameter(
-            scale_init_value * torch.ones(dim), requires_grad=True
-        )
+        self.pwconv2 = nn.Conv1d(interm_dim, dim, kernel_size=1)
+        self.gamma = nn.Parameter(scale * torch.ones(1, dim, 1))
+        if causal:
+            self.pad = (
+                (kernel_size - 1) * dilation,
+                0,
+            )
+        else:
+            self.pad = (
+                (kernel_size - 1) * dilation // 2,
+                (kernel_size - 1) * dilation // 2,
+            )
 
     def forward(
-        self: ConvNeXtBlock,
+        self: ConvNextBlock,
         x: torch.Tensor,
+        msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        residual = x  # (B, T, C)
-        x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
+        # x: (B, C, T)
+        if msk is not None:
+            x = x * msk
+        residual = x
+        # Edge (replicate) padding before depthwise conv
+        x = nn.functional.pad(
+            x,
+            self.pad,
+            mode="replicate",
+        )
         x = self.dwconv(x)
-        x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
+        if msk is not None:
+            x = x * msk
+        # LayerNorm on last dim (channel-last)
+        x = x.transpose(1, 2)  # (B, T, C)
         x = self.norm(x)
+        x = x.transpose(1, 2)  # (B, C, T)
         x = self.pwconv1(x)
+        # GELU: x * 0.5 * (1 + erf(x / sqrt(2)))
         x = self.act(x)
         x = self.pwconv2(x)
-        x = self.gamma.view(1, 1, -1) * x
-        x = residual + x  # (B, T, C)
+        x = self.gamma * x
+        x = residual + x
+        if msk is not None:
+            x = x * msk
         return x
 
 
-class DilatedConvNeXtBlock(nn.Module):
-    """DilatedConvNeXt Block.
+# ---------------------------------------------------------------------------
+# Relative-position multi-head self-attention  (VITS-style)
+# ---------------------------------------------------------------------------
 
-    Args:
-        dim (int): Number of input channels.
-        intermediate_dim (int): Dimensionality of the intermediate layer.
-        dilation (int): Dilation rate for the depthwise convolution.
-        scale_init_value (float, optional): Initial value for the layer scale.
-            None means no scaling. Defaults to None.
+
+class MultiHeadRelativeAttention(nn.Module):
+    """
+    Multi-head self-attention with relative position embeddings.
+    window_size = 4 → 2 * window_size + 1 = 9 relative position buckets.
     """
 
     def __init__(
-        self: DilatedConvNeXtBlock,
-        dim: int,
-        intermediate_dim: int,
-        kernel_size: int = 7,
-        dilation: int = 1,
-        scale_init_value: float = 1e-6,
-        causal: bool = False,
-    ) -> None:
-        super().__init__()
-        if causal:
-            conv = CausalConv1d(
-                dim,
-                dim,
-                kernel_size=kernel_size,
-                padding=(kernel_size - 1) * dilation // 2,
-                dilation=dilation,
-                groups=dim,
-                padding_mode="replicate",
-            )
-        else:
-            conv = nn.Conv1d(
-                dim,
-                dim,
-                kernel_size=kernel_size,
-                padding=(kernel_size - 1) * dilation // 2,
-                dilation=dilation,
-                groups=dim,
-                padding_mode="replicate",
-            )
-
-        # Match ONNX nesting: dwconv.net.weight
-        self.dwconv = nn.Module()
-        self.dwconv.net = conv
-
-        self.norm = LayerNormWrapper(dim, eps=1e-6)
-        self.pwconv1 = nn.Linear(
-            dim, intermediate_dim
-        )  # pointwise/1x1 convs, implemented with linear layers
-        self.act = nn.GELU()
-        self.pwconv2 = nn.Linear(intermediate_dim, dim)
-        self.gamma = nn.Parameter(
-            scale_init_value * torch.ones(dim), requires_grad=True
-        )
-
-    def forward(
-        self: DilatedConvNeXtBlock,
-        x: torch.Tensor,
-    ) -> torch.Tensor:
-        residual = x  # (B, T, C)
-        x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
-        x = self.dwconv.net(x)  # type: ignore
-        x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
-        x = self.norm(x)
-        x = self.pwconv1(x)
-        x = self.act(x)
-        x = self.pwconv2(x)
-        x = self.gamma.view(1, 1, -1) * x
-        x = residual + x  # (B, T, C)
-        return x
-
-
-class RelativeMultiHeadAttention(nn.Module):
-    def __init__(
-        self: RelativeMultiHeadAttention,
-        dim: int,
-        out_dim: int | None = None,
+        self: MultiHeadRelativeAttention,
+        channels: int = 64,
         n_heads: int = 2,
-        dropout_p: float = 0.0,
         window_size: int = 4,
-        rel_dim: int | None = None,
     ) -> None:
         super().__init__()
-        self.num_heads = n_heads
-        self.internal_dim = out_dim or dim
-        self.head_dim = self.internal_dim // n_heads
-        self.window_size = window_size
-        rel_dim = rel_dim or self.head_dim
-
-        self.conv_q = nn.Conv1d(dim, self.internal_dim, 1)
-        self.conv_k = nn.Conv1d(dim, self.internal_dim, 1)
-        self.conv_v = nn.Conv1d(dim, self.internal_dim, 1)
-        self.conv_o = nn.Conv1d(self.internal_dim, dim, 1)
-
-        self.emb_rel_k = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
-        self.emb_rel_v = nn.Parameter(torch.randn(1, 2 * window_size + 1, rel_dim))
-
-        self.dropout = nn.Dropout(dropout_p if self.training else 0.0)
-
-    def forward(
-        self: RelativeMultiHeadAttention,
-        x: torch.Tensor,
-        key_padding_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        # x: (B, T, C)
-        B, T, C = x.shape
-        x_conv = x.transpose(1, 2)  # (B, C, T)
-
-        q = self.conv_q(x_conv).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
-        k = self.conv_k(x_conv).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
-        v = self.conv_v(x_conv).view(B, self.num_heads, self.head_dim, T).transpose(2, 3)
-
-        # q, k, v: (B, num_heads, T, head_dim)
-
-        # Calculate relative position indices clipped to window_size
-        range_vec = torch.arange(T, device=x.device)
-        rel_indices = range_vec[None, :] - range_vec[:, None]
-        rel_indices = torch.clamp(rel_indices, -self.window_size, self.window_size)
-        rel_indices = rel_indices + self.window_size  # map to [0, 2*window_size]
-
-        # Relative key bias
-        rel_k = self.emb_rel_k[:, rel_indices]  # (1, T, T, rel_dim)
-        attn_rel = torch.einsum("bnth,tkh->bntk", q, rel_k.squeeze(0))
-        attn_bias = attn_rel / math.sqrt(self.head_dim)
-
-        if key_padding_mask is not None:
-            # key_padding_mask: (B, T) float mask, 1.0 is valid, 0.0 is padding.
-            # Convert to additive bias for SDPA (0.0 for valid, -inf for padding).
-            padding_bias = torch.zeros_like(key_padding_mask[:, None, None, :]).masked_fill(
-                key_padding_mask[:, None, None, :] == 0, float("-inf")
-            )
-            attn_bias = attn_bias + padding_bias
-
-        # 1. Main attention using SDPA
-        out = nn.functional.scaled_dot_product_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_bias,
-            dropout_p=self.dropout.p if self.training else 0.0,
-            is_causal=False,
-        )
-
-        # 2. Add relative positional encoding for values
-        # Compute weights manually for rel_v part. Redundant but necessary for SDPA interface.
-        attn_scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
-        attn_weights = torch.softmax(attn_scores + attn_bias, dim=-1)
-        attn_weights = self.dropout(attn_weights)
-
-        rel_v = self.emb_rel_v[:, rel_indices]
-        out_rel = torch.einsum("bntt,tth->bnth", attn_weights, rel_v.squeeze(0))
-        out = out + out_rel
-
-        out = out.transpose(2, 3).contiguous().view(B, self.internal_dim, T)
-        out = self.conv_o(out)
-        out = out.transpose(1, 2)  # (B, T, C)
-        if key_padding_mask is not None:
-            out = out * key_padding_mask.unsqueeze(2)  # (B, T, C)
-
-        return out
-
-
-class SinusoidalPositionalEmbedding(nn.Module):
-    def __init__(self: SinusoidalPositionalEmbedding, dim: int) -> None:
-        super().__init__()
-        self.dim = dim
-
-    def forward(
-        self: SinusoidalPositionalEmbedding, x: torch.Tensor
-    ) -> torch.Tensor:
-        # x is (B, T, 1) or (B, 1, 1)
-        device = x.device
-        half_dim = self.dim // 2
-        emb = math.log(10000) / (half_dim - 1)
-        emb = torch.exp(torch.arange(half_dim, device=device) * -emb)
-        emb = x * emb[None, None, :]
-        emb = torch.cat((emb.sin(), emb.cos()), dim=-1)
-        return emb
-
-
-class TimeEncoder(nn.Module):
-    def __init__(self: TimeEncoder, embed_dim: int = 64, hidden_dim: int = 256) -> None:
-        super().__init__()
-        # In VectorFieldEstimator, ONNX shows mlp.2.linear.weight as (64, 256)
-        # regardless of the hidden_dim (512) used elsewhere.
-        self.sinusoidal = SinusoidalPositionalEmbedding(embed_dim)
-        self.mlp = nn.Sequential(
-            LinearLayerWrapper(embed_dim, hidden_dim),
-            nn.Mish(),
-            LinearLayerWrapper(hidden_dim, embed_dim),
-        )
-
-    def forward(self: TimeEncoder, t: torch.Tensor) -> torch.Tensor:
-        return self.mlp(self.sinusoidal(t))
-
-
-class CrossAttentionBlock(nn.Module):
-    def __init__(
-        self: CrossAttentionBlock,
-        dim: int,
-        output_dim: int | None = None,
-        k_dim: int | None = None,
-        v_dim: int | None = None,
-        q_dim: int | None = None,
-        dropout_p: float = 0.0,
-        layer_norm: bool = False,
-        n_heads: int = 1,
-        use_residual: bool = True,
-        use_pos_embed: bool = False,
-        rotary_base: int = 10000,
-        rotary_scale: float = 1.0,  # Usually a float for scaling
-    ) -> None:
-        super().__init__()
-        self.dim = dim
+        assert channels % n_heads == 0
+        self.channels = channels
         self.n_heads = n_heads
-        self.use_residual = use_residual
-        self.use_pos_embed = use_pos_embed
-        self.head_dim = dim // n_heads
+        self.k_channels = channels // n_heads  # 32
+        self.window_size = window_size
 
-        # Projections
-        self.W_query = LinearLayerWrapper(q_dim or dim, dim, bias=True)
-        self.W_key = LinearLayerWrapper(k_dim or dim, dim, bias=True)
-        self.W_value = LinearLayerWrapper(v_dim or dim, dim, bias=True)
-        self.out_fc = LinearLayerWrapper(dim, output_dim or dim, bias=True)
+        n_buckets = 2 * window_size + 1  # 9
+        self.conv_q = nn.Conv1d(channels, channels, 1)
+        self.conv_k = nn.Conv1d(channels, channels, 1)
+        self.conv_v = nn.Conv1d(channels, channels, 1)
+        self.conv_o = nn.Conv1d(channels, channels, 1)
+        self.emb_rel_k = nn.Parameter(torch.randn(1, n_buckets, self.k_channels))
+        self.emb_rel_v = nn.Parameter(torch.randn(1, n_buckets, self.k_channels))
 
-        # RoPE parameters
-        self.rotary_base = rotary_base
-        self.rotary_scale = rotary_scale
-        # Precompute inverse frequencies or register theta/increments
-        if self.use_pos_embed:
-            self.theta = nn.Parameter(torch.randn(1, 1, self.head_dim // 2))
-            self.increments = nn.Parameter(torch.randn(1, 1000, 1))
-            inv_freq = 1.0 / (
-                rotary_base
-                ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim)
-            )
-            self.register_buffer("inv_freq", inv_freq)
-        else:
-            self.inv_freq = torch.empty(0)
+    # -- helpers -------------------------------------------------------------
 
-        self.dropout_p = dropout_p
-        self.norm = nn.LayerNorm(output_dim or dim) if layer_norm else None
+    def _get_relative_embeddings(
+        self: MultiHeadRelativeAttention, emb: torch.Tensor, length: int
+    ) -> torch.Tensor:
+        """
+        emb: (1, 2*W+1, D)
+        returns: (1, 2*length-1, D)  -- slice / pad to match current length
+        """
+        ws = self.window_size
+        pad_len = max(length - (ws + 1), 0)
+        start_pos = max((ws + 1) - length, 0)
+        end_pos = start_pos + 2 * length - 1
+        if pad_len > 0:
+            emb = nn.functional.pad(emb, [0, 0, pad_len, pad_len])
+        return emb[:, start_pos:end_pos]
 
-    def _apply_rope(
-        self: CrossAttentionBlock,
-        x: torch.Tensor,
-        seq_len: int,
-        attn_mask: torch.Tensor | None = None,
-    ):
-        # x shape: (batch, n_heads, seq_len, head_dim)
-        if hasattr(self, "theta") and hasattr(self, "increments"):
-            t = self.increments[:, :seq_len, :].clone()  # (1, seq_len, 1)
+    @staticmethod
+    def _rel_to_abs(x: torch.Tensor) -> torch.Tensor:
+        """(B, H, T, 2T-1) → (B, H, T, T)"""
+        B, H, T, _ = x.shape
+        x = nn.functional.pad(x, [0, 1])
+        x = x.reshape(B, H, -1)
+        x = nn.functional.pad(x, [0, T - 1])
+        x = x.reshape(B, H, T + 1, 2 * T - 1)
+        return x[:, :, :T, T - 1 :]
 
-            if attn_mask is not None:
-                # attn_mask shape: (batch, seq_len) or (batch, 1, 1, seq_len)
-                # We need to calculate the sequence length for each item in the batch.
-                # If attn_mask is boolean (True for padding/mask), sum(~mask)
-                # If attn_mask is float (0 for padding, 1 for valid), sum(mask)
-
-                # Handling standard attention masks (B, T) or (B, 1, 1, T)
-                if attn_mask.dtype == torch.bool:
-                    # In PyTorch SDPA, True usually means mask out. We want valid length.
-                    lengths = (~attn_mask).float().sum(dim=-1).view(-1, 1, 1)
-                else:
-                    # Assuming float mask where 1 is valid, 0 is masked
-                    lengths = attn_mask.float().sum(dim=-1).view(-1, 1, 1)
-
-                # Avoid division by zero
-                lengths = torch.clamp(lengths, min=1.0)
-                t = t / lengths  # (B, seq_len, 1)
-
-            freqs = torch.matmul(t, self.theta)  # (B, seq_len, head_dim / 2)
-        else:
-            t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
-            t = t * self.rotary_scale
-            freqs = torch.einsum("i,j->ij", t, self.inv_freq)  # (seq_len, head_dim / 2)
-            freqs = freqs[None, :, :]  # (1, seq_len, head_dim / 2)
-
-        emb = torch.cat((freqs, freqs), dim=-1)  # (B, seq_len, head_dim)
-
-        # Broadcast to (B, 1, seq_len, head_dim)
-        cos = emb.cos()[:, None, :, :]
-        sin = emb.sin()[:, None, :, :]
-
-        # Standard RoPE rotation: x * cos + rotate_half(x) * sin
-        x1 = x[..., : self.head_dim // 2]
-        x2 = x[..., self.head_dim // 2 :]
-        x_half = torch.cat((-x2, x1), dim=-1)
-
-        return (x * cos) + (x_half * sin)
+    @staticmethod
+    def _abs_to_rel(x: torch.Tensor) -> torch.Tensor:
+        """(B, H, T, T) → (B, H, T, 2T-1)"""
+        B, H, T, _ = x.shape
+        x = nn.functional.pad(x, [0, T - 1])  # (B, H, T, 2T-1)
+        x = x.reshape(B, H, T * (2 * T - 1))  # flatten last two dims
+        x = nn.functional.pad(x, [T, 0])  # (B, H, T*(2T-1)+T)
+        x = x.reshape(B, H, T, 2 * T)  # (B, H, T, 2T)
+        return x[:, :, :, 1:]  # (B, H, T, 2T-1)
 
     def forward(
-        self: CrossAttentionBlock,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        q: torch.Tensor,
+        self: MultiHeadRelativeAttention,
+        x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
-        **kwargs,
     ) -> torch.Tensor:
-        B, T_q, _ = q.shape
-        T_kv = k.shape[1]
-        residual = q
+        """
+        x: (B, C, T)
+        attn_mask: (B, 1, T, T) float, 0 for masked positions
+        returns: (B, C, T)
+        """
+        B, C, T = x.shape
+        H, D = self.n_heads, self.k_channels
+        scale = math.sqrt(D)
 
-        # 1. Projections & Multi-head split
-        # Reshape to (B, n_heads, T, head_dim)
-        q_proj = rearrange(self.W_query(q), "B T (H C) -> B H T C", H=self.n_heads)
-        k_proj = rearrange(self.W_key(k), "B T (H C) -> B H T C", H=self.n_heads)
-        v_proj = rearrange(self.W_value(v), "B T (H C) -> B H T C", H=self.n_heads)
+        q = self.conv_q(x).reshape(B, H, D, T)  # (B, H, D, T)
+        k = self.conv_k(x).reshape(B, H, D, T)
+        v = self.conv_v(x).reshape(B, H, D, T)
 
-        # 2. Apply RoPE
-        if self.use_pos_embed:
-            q_proj = self._apply_rope(q_proj, T_q, attn_mask=attn_mask)
-            k_proj = self._apply_rope(k_proj, T_kv, attn_mask=attn_mask)
+        # Transpose to (B, H, T, D)
+        q_t = q.transpose(2, 3) / scale  # scale before matmul
+        v_t = v.transpose(2, 3)
 
-        # Reshape mask
-        attn_mask_bool: torch.Tensor | None = None
+        # Content scores: (B, H, T, T)
+        scores = torch.matmul(q_t, k)  # (B, H, T, D) @ (B, H, D, T) → (B, H, T, T)
+
+        # Relative-key scores
+        rel_emb_k = self._get_relative_embeddings(self.emb_rel_k, T)  # (1, 2T-1, D)
+        # q_t @ rel_emb_k.T → (B, H, T, 2T-1)
+        rel_logits = torch.matmul(q_t, rel_emb_k.transpose(-2, -1))
+        scores = scores + self._rel_to_abs(rel_logits)
+
+        # Attention mask
         if attn_mask is not None:
-            attn_mask_bool = attn_mask[:, None, :, None] != 0  # (B, 1, T_q, 1)
+            scores = scores + (1.0 - attn_mask) * -1e4
 
-        # 3. Scaled Dot Product Attention
-        # Note: SDPA expects (B, H, T, C)
-        attn_out = nn.functional.scaled_dot_product_attention(
-            q_proj,
-            k_proj,
-            v_proj,
-            attn_mask=attn_mask_bool,
-            dropout_p=self.dropout_p if self.training else 0.0,
-            is_causal=False,
-            **kwargs,
+        p_attn = nn.functional.softmax(scores, dim=-1)  # (B, H, T, T)
+
+        # Content-value output
+        output = torch.matmul(p_attn, v_t)  # (B, H, T, D)
+
+        # Relative-value output
+        rel_emb_v = self._get_relative_embeddings(self.emb_rel_v, T)  # (1, 2T-1, D)
+        rel_weights = self._abs_to_rel(p_attn)  # (B, H, T, 2T-1)
+        output = output + torch.matmul(rel_weights, rel_emb_v)  # (B, H, T, D)
+
+        # Back to (B, C, T)
+        output = output.transpose(2, 3).reshape(B, C, T)
+        return self.conv_o(output)
+
+
+# ---------------------------------------------------------------------------
+# Style Cross-Attention block
+# ---------------------------------------------------------------------------
+
+
+class StyleCrossAttention(nn.Module):
+    """
+    Text queries attend over style keys/values (2-head split-concat mechanism).
+    Keys are derived via tanh from a learnable parameter (learnable_query).
+    Values come from style.
+    """
+
+    def __init__(
+        self: StyleCrossAttention,
+        dim: int = 256,
+        stl_dim: int = 256,
+        n_style: int = 50,
+        n_heads: int = 2,
+        use_learnable_query: bool = False,
+    ) -> None:
+        super().__init__()
+        self.Dh = dim // n_heads  # 128 per head
+        self.scale = torch.sqrt(torch.tensor(dim, dtype=torch.float32))
+
+        # Learnable projections (loaded from unnamed ONNX weights)
+        self.W_key = nn.Linear(dim, stl_dim)
+        self.W_value = nn.Linear(dim, stl_dim)
+        self.W_query = nn.Linear(stl_dim, stl_dim)
+        self.out_fc = nn.Linear(dim, dim)
+
+        # Learnable query (pre-tanh), shape (1, n_style, stl_dim).
+        # The effective keys are tanh(query).
+        self.use_learnable_key = use_learnable_query
+        self.query: nn.Parameter | None = None
+        if use_learnable_query:
+            self.query = nn.Parameter(torch.zeros(1, n_style, stl_dim))
+
+    def compute_delta(
+        self: StyleCrossAttention,
+        kv: torch.Tensor,
+        q: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Compute attention output delta (without residual add).
+        x:       (B, T, dim)
+        returns: (B, 50, dim)  — attention projection
+        """
+        Dh = self.Dh
+
+        # Keys from latent: (B, T, 256) → split → stack → (2, B, T, 128)
+        k = self.W_key(kv)
+        k0, k1 = k.split(Dh, dim=-1)
+        k_stack = torch.cat([k0.unsqueeze(0), k1.unsqueeze(0)], dim=0).transpose(
+            2, 3
+        )  # (2, B, 128, T)
+
+        # Values from latent: (B, T, 256) → split → stack → (2, B, T, 128)
+        v = self.W_value(kv)
+        v0, v1 = v.split(Dh, dim=-1)
+        v_stack = torch.cat([v0.unsqueeze(0), v1.unsqueeze(0)], dim=0)  # (2, B, T, 128)
+
+        # Query
+        if q is None:
+            if self.query is None:
+                raise ValueError("Either input query or learnable query must be set.")
+            q = self.query  # (1, 50, 256)
+
+        q0, q1 = self.W_query(q).split(Dh, dim=-1)
+        q_stack = torch.cat(
+            [q0.unsqueeze(0), q1.unsqueeze(0)], dim=0
+        )  # (2, 1, 50, 128)
+        q_stack = torch.tanh(q_stack)
+
+        # Attention scores: (2, 1, 50, 128) @ (2, B, 128, T) → (2, B, 50, T)
+        scores = torch.matmul(q_stack, k_stack) / self.scale
+
+        # Softmax over style frames
+        attn_w = nn.functional.softmax(scores, dim=-1)  # (2, B, 50, T)
+
+        # Weighted sum over style: (2, B, 50, T) @ (2, B, T, 128) → (2, B, 50, 128)
+        out = torch.matmul(attn_w, v_stack)
+
+        # Merge 2 heads: (2, B, 50, 128) → split dim 0 → concat dim 3 → (1, B, 50, 256) → squeeze
+        o0, o1 = out.split(1, dim=0)  # each (1, B, 50, 128)
+        out = torch.cat([o0, o1], dim=-1).squeeze(0)  # (B, 50, 256)
+
+        # Output projection + gate by text mask
+        out = self.out_fc(out)
+        return out, q  # (B, 50, 256), (1, 50, 256)
+
+    def forward(
+        self: StyleCrossAttention,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        x, q = self.compute_delta(x)
+        return x + q
+
+
+# ---------------------------------------------------------------------------
+# Style Encoder Cross-Attention (2 cross-attention blocks + LayerNorm)
+# ---------------------------------------------------------------------------
+
+
+class StyleEncoderCrossAttention(nn.Module):
+    def __init__(
+        self: StyleEncoderCrossAttention,
+        dim: int = 64,
+        stl_dim: int = 16,
+        n_style: int = 8,
+        n_heads: int = 2,
+    ) -> None:
+        super().__init__()
+        self.attention1 = StyleCrossAttention(
+            dim=dim,
+            stl_dim=stl_dim,
+            n_heads=n_heads,
+            n_style=n_style,
+            use_learnable_query=True,
         )
+        self.attention2 = StyleCrossAttention(
+            dim=dim,
+            stl_dim=stl_dim,
+            n_heads=n_heads,
+            n_style=n_style,
+        )
+        self.norm = nn.LayerNorm(stl_dim, eps=1e-6)
 
-        # 4. Recombine heads and output
-        attn_out = rearrange(attn_out, "B H T C -> B T (H C)")
-        attn_out = self.out_fc(attn_out)
+    def forward(self: StyleEncoderCrossAttention, x: torch.Tensor) -> torch.Tensor:
+        """
+        x:         (B, 64, T)   — latent encoder hidden layer (channel-first)
+        returns:   (B, 16, 8)
 
-        if attn_mask is not None:
-            # Mask the output if needed
-            attn_out *= attn_mask.unsqueeze(2)  # (B, T, C)
+        ONNX structure: both attention blocks add to the ORIGINAL text encoder output.
+        - Add_output_0  = text_enc_orig + attention1.delta(text_enc_orig)
+        - Add_1_output_0 = text_enc_orig + attention2.delta(Add_output_0)
+        attention2 queries from attn1's output but residual is always the original.
+        """
+        x_0 = x.transpose(1, 2)  # (B, T, 64) — original
 
-        # 5. Residual and Norm
-        if self.use_residual:
-            attn_out = attn_out + residual
+        # attention1: key/value from x_0
+        x = self.attention1(x_0)
 
-        if self.norm is not None:
-            attn_out = self.norm(attn_out)
+        # attention2: key/value from x_1
+        x_t, _ = self.attention2.compute_delta(x_0, q=x)
 
-        return attn_out
+        x_t = self.norm(x_t)
+
+        # Transpose back and apply mask
+        return x_t.transpose(1, 2)  # (B, 16, 8)
 
 
-class FFNBlock(nn.Module):
-    def __init__(self: FFNBlock, dim: int, intermediate_dim: int) -> None:
+# ---------------------------------------------------------------------------
+# Speech-Prompted Cross-Attention block
+# ---------------------------------------------------------------------------
+
+
+class SpeechPromptedCrossAttention(nn.Module):
+    """
+    Text queries attend over style keys/values (2-head split-concat mechanism).
+    Keys are derived via tanh from a learnable parameter (learnable_query).
+    Values come from style.
+    """
+
+    def __init__(
+        self: SpeechPromptedCrossAttention,
+        txt_dim=256,
+        stl_dim=256,
+        n_style: int = 50,
+        n_heads=2,
+    ) -> None:
+        super().__init__()
+        self.Dh = stl_dim // n_heads  # 128 per head
+        self.scale = torch.sqrt(torch.tensor(stl_dim, dtype=torch.float32))
+
+        # Learnable projections (loaded from unnamed ONNX weights)
+        self.W_query = nn.Linear(txt_dim, stl_dim)
+        self.W_value = nn.Linear(txt_dim, stl_dim)
+        self.out_fc = nn.Linear(stl_dim, stl_dim)
+
+        # Learnable key prototypes (pre-tanh), shape (2, 1, 128, n_style).
+        # The effective keys are tanh(key).
+        # Loaded from ONNX via atanh of the constant-folded post-tanh values.
+        self.key = nn.Parameter(torch.zeros(n_heads, 1, self.Dh, n_style))
+
+    def compute_delta(
+        self: SpeechPromptedCrossAttention,
+        x: torch.Tensor,
+        stl_emb: torch.Tensor,
+        txt_msk: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Compute attention output delta (without residual add).
+        x:         (B, T, dim)
+        style:     (B, n_style, dim)
+        text_mask: (B, 1, T)
+        returns:   (B, T, dim)  — masked attention projection
+        """
+        Dh = self.Dh
+
+        # Values from style: (B, 50, 256) → split → stack → (2, B, 50, 128)
+        v = self.W_value(stl_emb)
+        v0, v1 = v.split(Dh, dim=-1)
+        v_stack = torch.cat(
+            [v0.unsqueeze(0), v1.unsqueeze(0)], dim=0
+        )  # (2, B, 50, 128)
+
+        # Queries from x: (B, T, 256) → split → stack → (2, B, T, 128)
+        q = self.W_query(x)
+        q0, q1 = q.split(Dh, dim=-1)
+        q_stack = torch.cat([q0.unsqueeze(0), q1.unsqueeze(0)], dim=0)  # (2, B, T, 128)
+
+        # Key
+        key = torch.tanh(self.key)  # (2, 1, 128, 50)
+
+        # Attention scores: (2, B, T, 128) @ (2, 1, 128, 50) → (2, B, T, 50)
+        scores = torch.matmul(q_stack, key) / self.scale
+
+        # Softmax over style frames
+        attn_w = nn.functional.softmax(scores, dim=-1)  # (2, B, T, 50)
+
+        # Zero out padded text positions
+        mask_cond = txt_msk.permute(0, 2, 1).unsqueeze(0) == 0.0
+        attn_w = torch.where(mask_cond, torch.zeros_like(attn_w), attn_w)
+
+        # Weighted sum over style: (2, B, T, 50) @ (2, B, 50, 128) → (2, B, T, 128)
+        out = torch.matmul(attn_w, v_stack)
+
+        # Merge 2 heads: (2, B, T, 128) → split dim 0 → concat dim 3 → (1, B, T, 256) → squeeze
+        o0, o1 = out.split(1, dim=0)  # each (1, B, T, 128)
+        out = torch.cat([o0, o1], dim=-1).squeeze(0)  # (B, T, 256)
+
+        # Output projection + gate by text mask
+        out = self.out_fc(out)
+        return out * txt_msk.permute(0, 2, 1)  # (B, T, 1) broadcast
+
+    def forward(
+        self: SpeechPromptedCrossAttention,
+        x: torch.Tensor,
+        stl_emb: torch.Tensor,
+        txt_msk: torch.Tensor,
+    ) -> torch.Tensor:
+        return x + self.compute_delta(x, stl_emb, txt_msk)
+
+
+# ---------------------------------------------------------------------------
+# Speech-Prompted Text Encoder (2 cross-attention blocks + LayerNorm)
+# ---------------------------------------------------------------------------
+
+
+class SpeechPromptedTextEncoder(nn.Module):
+    def __init__(
+        self: SpeechPromptedTextEncoder,
+        txt_dim: int = 256,
+        stl_dim: int = 256,
+        n_style: int = 50,
+        n_heads: int = 2,
+    ) -> None:
+        super().__init__()
+        self.attention1 = SpeechPromptedCrossAttention(
+            txt_dim=txt_dim,
+            stl_dim=stl_dim,
+            n_style=n_style,
+            n_heads=n_heads,
+        )
+        self.attention2 = SpeechPromptedCrossAttention(
+            txt_dim=txt_dim,
+            stl_dim=stl_dim,
+            n_style=n_style,
+            n_heads=n_heads,
+        )
+        self.norm = nn.LayerNorm(txt_dim, eps=1e-6)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        stl_emb: torch.Tensor,
+        txt_msk: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        x:         (B, 256, T)  — text encoder output (channel-first)
+        stl_emb:   (B, 50, 256) — speech style
+        txt_msk:   (B, 1, T)
+        returns:   (B, 256, T)
+
+        ONNX structure: both attention blocks add to the ORIGINAL text encoder output.
+        - Add_output_0  = text_enc_orig + attention1.delta(text_enc_orig)
+        - Add_1_output_0 = text_enc_orig + attention2.delta(Add_output_0)
+        attention2 queries from attn1's output but residual is always the original.
+        """
+        x_0 = x.transpose(1, 2)  # (B, T, 256) — original
+
+        # attention1: query + residual both from x_0
+        delta_1 = self.attention1.compute_delta(x_0, stl_emb, txt_msk)
+        x_1 = x_0 + delta_1  # Add_output_0
+
+        # attention2: query from x_1, residual from x_0
+        delta_2 = self.attention2.compute_delta(x_1, stl_emb, txt_msk)
+        x_t = x_0 + delta_2  # Add_1_output_0
+
+        x_t = self.norm(x_t)
+
+        # Transpose back and apply mask
+        return x_t.transpose(1, 2) * txt_msk  # (B, 256, T)
+
+
+# ---------------------------------------------------------------------------
+# Feed-forward block (used inside the attention encoder)
+# ---------------------------------------------------------------------------
+
+
+class FeedForwardBlock(nn.Module):
+    def __init__(
+        self: FeedForwardBlock, dim: int = 64, intermediate_dim: int = 256
+    ) -> None:
         super().__init__()
         self.conv_1 = nn.Conv1d(dim, intermediate_dim, 1)
         self.conv_2 = nn.Conv1d(intermediate_dim, dim, 1)
 
-    def forward(self: FFNBlock, x: torch.Tensor) -> torch.Tensor:
-        # x is (B, C, T)
-        x = self.conv_1(x)
-        x = torch.nn.functional.gelu(x)
-        x = self.conv_2(x)
-        return x
-
-
-class TransformerAttnEncoder(nn.Module):
-    def __init__(
-        self: TransformerAttnEncoder,
-        dim: int,
-        intermediate_dim: int,
-        n_layers: int,
-        n_heads: int,
-        rel_dim: int | None = None,
-        internal_dim: int | None = None,
-        p_dropout: float = 0.0,
-    ) -> None:
-        super().__init__()
-        self.attn_layers = nn.ModuleList(
-            [
-                RelativeMultiHeadAttention(
-                    dim,
-                    out_dim=internal_dim,
-                    n_heads=n_heads,
-                    dropout_p=p_dropout if self.training else 0.0,
-                    rel_dim=rel_dim,
-                )
-                # nn.TransformerEncoderLayer(
-                #     d_model=dim,
-                #     nhead=2,
-                #     dim_feedforward=intermediate_dim,
-                #     batch_first=True,
-                #     dropout=p_dropout if self.training else 0.0,
-                # )
-                for _ in range(n_layers)
-            ]
-        )
-
-        self.norm_layers_1 = nn.ModuleList(
-            [LayerNormWrapper(dim) for _ in range(n_layers)]
-        )
-        self.ffn_layers = nn.ModuleList(
-            [FFNBlock(dim, intermediate_dim) for _ in range(n_layers)]
-        )
-        self.norm_layers_2 = nn.ModuleList(
-            [LayerNormWrapper(dim) for _ in range(n_layers)]
-        )
-
     def forward(
-        self: TransformerAttnEncoder,
+        self: FeedForwardBlock,
         x: torch.Tensor,
-        key_padding_mask: torch.Tensor | None = None,
+        mask: torch.Tensor,
     ) -> torch.Tensor:
-        for i in range(len(self.attn_layers)):
-            res = x
-            x = self.attn_layers[i](x, key_padding_mask=key_padding_mask)
-            x = self.norm_layers_1[i](x + res)
-
-            res = x
-            x = x.transpose(1, 2)  # (B, T, C) -> (B, C, T)
-            x = self.ffn_layers[i](x)
-            x = x.transpose(1, 2)  # (B, C, T) -> (B, T, C)
-            x = self.norm_layers_2[i](x + res)
-        return x
+        x = self.conv_1(x * mask)
+        x = torch.nn.functional.relu(x)
+        x = self.conv_2(x * mask)
+        return x * mask

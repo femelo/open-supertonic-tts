@@ -170,7 +170,7 @@ class TextVectorizer:
         mask = length_to_mask(
             torch.tensor(len_seq, dtype=torch.int32),
             max_len=out_len,
-        )  # (B, T)  # type: ignore
+        )  # (B, 1, T)  # type: ignore
 
         return token_seq, mask
 

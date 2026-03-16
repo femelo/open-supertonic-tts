@@ -6,7 +6,6 @@ from lightning.fabric.utilities.data import AttributeDict
 from lightning.pytorch.loggers import WandbLogger
 import wandb
 import logging
-from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -38,38 +37,43 @@ class SupertonicModel(lightning.LightningModule):
         self: SupertonicModel,
         *,
         # model
+        vocab_size: int = 163,
         latent_dim: int = 144,
         compressed_dim: int = 24,
-        # reference encoder
-        ref_enc_hidden_dim: int = 128,
-        ref_enc_interm_dim: int = 512,
-        ref_enc_cn_layers: int = 6,
-        # text-to-latent encoder
-        txt_enc_hidden_dim: int = 128,
-        txt_enc_interm_dim: int = 512,
-        txt_enc_cn_layers: int = 6,
-        # vector field estimator
-        vf_est_hidden_dim: int = 256,
-        vf_est_interm_dim: int = 1024,
-        vf_est_blocks: int = 4,
-        vf_est_cn_layers: int = 4,
-        # duration predictor
+        # text-to-latent module
+        ttl_stl_enc_hidden_dim: int = 256,
+        ttl_stl_enc_interm_dim: int = 1024,
+        ttl_stl_n_style: int = 50,
+        ttl_stl_enc_dim: int = 256,
+        ttl_stl_enc_cn_layers: int = 6,
+        ttl_txt_enc_hidden_dim: int = 128,
+        ttl_txt_enc_interm_dim: int = 512,
+        ttl_txt_enc_cn_layers: int = 6,
+        ttl_txt_enc_attn_layers: int = 4,
+        ttl_txt_enc_attn_heads: int = 4,
+        ttl_txt_enc_window_size: int = 4,
+        ttl_vf_est_hidden_dim: int = 512,
+        ttl_vf_est_interm_dim: int = 1024,
+        ttl_vf_est_blocks: int = 4,
+        ttl_vf_est_cn_layers: int = 4,
+        ttl_vf_est_time_emb_dim: int = 64,
+        # duration prediction module
         dur_prd_hidden_dim: int = 64,
-        dur_ref_interm_dim: int = 256,
-        dur_ref_attn_dim: int = 16,
-        dur_ref_cn_layers: int = 4,
-        # duration prediction utterance encoder
-        utt_enc_interm_dim: int = 256,
-        utt_enc_attn_dim: int = 256,
-        utt_enc_cn_layers: int = 6,
-        # conditional variables embeddings
-        lref_embed_dim: int = 128,
-        text_embed_dim: int = 128,
-        # audio decoder
+        dur_prd_interm_dim: int = 256,
+        dur_prd_stl_n_style: int = 8,
+        dur_prd_stl_enc_dim: int = 16,
+        dur_prd_stl_cn_layers: int = 4,
+        dur_prd_attn_layers: int = 2,
+        dur_prd_attn_heads: int = 2,
+        dur_prd_window_size: int = 4,
+        dur_prd_cn_layers: int = 6,
+        dur_prd_stl_emb_dim: int = 128,
+        dur_prd_utt_enc_hidden_dim: int = 64,
+        dur_prd_out_hidden_dim: int = 128,
+        # speech decoder
         dec_sample_rate: int = 44100,
         dec_base_chunk_size: int = 512,
-        dec_compression_factor: int = 1,
-        # latent variables modifiers
+        # latent-related params
         lat_crop_len: int = 50,
         lat_batch_exp_factor: int = 4,
         lat_prob_both_uncond: float = 0.05,
@@ -93,30 +97,39 @@ class SupertonicModel(lightning.LightningModule):
         self.automatic_optimization = False
 
         self.generator: SpeechGenerator = SpeechGenerator(
+            vocab_size=vocab_size,
             latent_dim=latent_dim,
             compressed_dim=compressed_dim,
-            ref_enc_hidden_dim=ref_enc_hidden_dim,
-            ref_enc_interm_dim=ref_enc_interm_dim,
-            ref_enc_cn_layers=ref_enc_cn_layers,
-            txt_enc_hidden_dim=txt_enc_hidden_dim,
-            txt_enc_interm_dim=txt_enc_interm_dim,
-            txt_enc_cn_layers=txt_enc_cn_layers,
-            vf_est_hidden_dim=vf_est_hidden_dim,
-            vf_est_interm_dim=vf_est_interm_dim,
-            vf_est_blocks=vf_est_blocks,
-            vf_est_cn_layers=vf_est_cn_layers,
+            ttl_stl_enc_hidden_dim=ttl_stl_enc_hidden_dim,
+            ttl_stl_enc_interm_dim=ttl_stl_enc_interm_dim,
+            ttl_stl_n_style=ttl_stl_n_style,
+            ttl_stl_enc_dim=ttl_stl_enc_dim,
+            ttl_stl_enc_cn_layers=ttl_stl_enc_cn_layers,
+            ttl_txt_enc_hidden_dim=ttl_txt_enc_hidden_dim,
+            ttl_txt_enc_interm_dim=ttl_txt_enc_interm_dim,
+            ttl_txt_enc_cn_layers=ttl_txt_enc_cn_layers,
+            ttl_txt_enc_attn_layers=ttl_txt_enc_attn_layers,
+            ttl_txt_enc_attn_heads=ttl_txt_enc_attn_heads,
+            ttl_txt_enc_window_size=ttl_txt_enc_window_size,
+            ttl_vf_est_hidden_dim=ttl_vf_est_hidden_dim,
+            ttl_vf_est_interm_dim=ttl_vf_est_interm_dim,
+            ttl_vf_est_blocks=ttl_vf_est_blocks,
+            ttl_vf_est_cn_layers=ttl_vf_est_cn_layers,
+            ttl_vf_est_time_emb_dim=ttl_vf_est_time_emb_dim,
             dur_prd_hidden_dim=dur_prd_hidden_dim,
-            dur_ref_interm_dim=dur_ref_interm_dim,
-            dur_ref_attn_dim=dur_ref_attn_dim,
-            dur_ref_cn_layers=dur_ref_cn_layers,
-            utt_enc_interm_dim=utt_enc_interm_dim,
-            utt_enc_attn_dim=utt_enc_attn_dim,
-            utt_enc_cn_layers=utt_enc_cn_layers,
-            lref_embed_dim=lref_embed_dim,
-            text_embed_dim=text_embed_dim,
+            dur_prd_interm_dim=dur_prd_interm_dim,
+            dur_prd_stl_n_style=dur_prd_stl_n_style,
+            dur_prd_stl_enc_dim=dur_prd_stl_enc_dim,
+            dur_prd_stl_cn_layers=dur_prd_stl_cn_layers,
+            dur_prd_attn_layers=dur_prd_attn_layers,
+            dur_prd_attn_heads=dur_prd_attn_heads,
+            dur_prd_window_size=dur_prd_window_size,
+            dur_prd_cn_layers=dur_prd_cn_layers,
+            dur_prd_stl_emb_dim=dur_prd_stl_emb_dim,
+            dur_prd_utt_enc_hidden_dim=dur_prd_utt_enc_hidden_dim,
+            dur_prd_out_hidden_dim=dur_prd_out_hidden_dim,
             dec_sample_rate=dec_sample_rate,
             dec_base_chunk_size=dec_base_chunk_size,
-            dec_compression_factor=dec_compression_factor,
             lat_crop_len=lat_crop_len,
             lat_batch_exp_factor=lat_batch_exp_factor,
             lat_prob_both_uncond=lat_prob_both_uncond,
@@ -134,35 +147,35 @@ class SupertonicModel(lightning.LightningModule):
         return self._hparams  # type: ignore
 
     def load_speech_autoencoder(
-        self: SupertonicModel, decoder_path: Path, encoder_path: Path | None = None
+        self: SupertonicModel, decoder_path: str, encoder_path: str | None = None
     ) -> None:
         self.speech_decoder = SpeechDecoder.load(decoder_path)
         self.speech_encoder = SpeechEncoder.load(encoder_path) if encoder_path else None
 
     def predict(
         self: SupertonicModel,
-        x_txt: torch.Tensor,
+        txt_ids: torch.Tensor,
         txt_mask: torch.Tensor | None = None,
         n_steps: int = 10,
     ) -> torch.Tensor:
         return self.predict_step(
-            x_txt,
+            txt_ids,
             n_steps=n_steps,
-            txt_mask=txt_mask,
+            txt_msk=txt_mask,
         )
 
     def predict_step(
         self: SupertonicModel,
-        x_txt: torch.Tensor,
-        txt_mask: torch.Tensor | None = None,
+        txt_ids: torch.Tensor,
+        txt_msk: torch.Tensor | None = None,
         n_steps: int = 10,
     ) -> torch.Tensor:
         if self.speech_decoder is None:
             raise AttributeError("Speech decoder not loaded.")
         with torch.no_grad():
             audio, _ = self.generator.predict(
-                x_txt,
-                txt_mask=txt_mask,
+                txt_ids,
+                txt_msk=txt_msk,
                 n_steps=n_steps,
                 speech_decoder=self.speech_decoder,
             )
@@ -171,11 +184,11 @@ class SupertonicModel(lightning.LightningModule):
     def forward(
         self: SupertonicModel, batch: Batch
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        x_txt = batch.token_sequence
-        x_mask = batch.token_seq_mask
+        txt_ids = batch.token_sequence
+        txt_msk = batch.token_seq_mask
         y_lat = batch.latent_sequence
         y_dur = batch.latent_seq_length / self.hparams.dec_sample_rate
-        v_hat, dz_t, x_dur_hat = self.generator(x_txt, y_lat, txt_mask=x_mask)
+        v_hat, dz_t, x_dur_hat = self.generator(txt_ids, y_lat, txt_msk=txt_msk)
 
         with torch.autocast(self.device.type, enabled=False):
             loss_duration = self.duration_loss(y_dur, x_dur_hat)
@@ -301,7 +314,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             cn_n_layers=enc_cn_n_layers,
         ).to(self.device)
         self.decoder: SpeechDecoder = SpeechDecoder(
-            input_channels=dec_input_channels,
+            lat_channels=dec_input_channels,
             hidden_dim=dec_hidden_dim,
             output_dim=dec_output_dim,
             interm_dim=dec_interm_dim,
@@ -350,7 +363,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         return self._hparams  # type: ignore
 
     def save(
-        self: SpeechAutoencoderModel, encoder_path: Path | str, decoder_path: Path | str
+        self: SpeechAutoencoderModel, encoder_path: str, decoder_path: str
     ) -> None:
         self.encoder.save(encoder_path)
         self.decoder.save(decoder_path)
