@@ -152,11 +152,11 @@ class VFTextCrossAttention(nn.Module):
         txt_len = txt_msk.sum(dim=[1, 2]).reshape(B, 1, 1)  # (B, 1, 1)
 
         pos_q = (
-            self.increments[:, :L] / lat_len * self.theta
-        )  # (B, L, 32)  # type: ignore
+            self.increments[:, :L] / lat_len * self.theta  # type: ignore
+        )  # (B, L, 32)
         pos_k = (
-            self.increments[:, :T] / txt_len * self.theta
-        )  # (B, T, 32)  # type: ignore
+            self.increments[:, :T] / txt_len * self.theta  # type: ignore
+        )  # (B, T, 32)
 
         q_rot = self._rope(q_h, pos_q)  # (H, B, L, 64)
         k_rot = self._rope(k_h, pos_k)  # (H, B, T, 64)
