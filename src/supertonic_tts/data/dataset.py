@@ -143,7 +143,7 @@ class UtteranceCollate:
     def __init__(
         self: UtteranceCollate,
         segment_size: int,
-        encoder_path: Path | str | None = None,
+        encoder_path: str | None = None,
     ) -> None:
         self.segment_size: int = segment_size
         self.encoder: SpeechEncoder | None = (
@@ -244,7 +244,7 @@ class UtteranceDataModule(lightning.LightningDataModule):
         max_seq_length: int,
         batch_size: int = 8,
         num_workers: int = 2,
-        encoder_path: Path | str | None = None,
+        encoder_path: str | None = None,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths
