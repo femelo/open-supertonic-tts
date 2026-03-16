@@ -326,7 +326,7 @@ class VectorFieldEstimator(nn.Module):
 
         # 4 groups × 6 blocks = 24 main blocks
         # Each group: 4×ConvNext, TimeLinear, ConvNext, TextAttn, ConvNext, StyleAttn
-
+        self.n_groups = n_groups
         self.big_convnext = nn.ModuleList()  # blocks 0, 6, 12, 18: 4×ConvNext each
         self.time_linears = nn.ModuleList()  # blocks 1, 7, 13, 19: Linear(64→512)
         self.small_convnext1 = nn.ModuleList()  # blocks 2, 8, 14, 20: 1×ConvNext
@@ -393,7 +393,7 @@ class VectorFieldEstimator(nn.Module):
         x = self.proj_in(z_t) * lat_msk  # (B, 512, L)
 
         # Main blocks (4 groups)
-        for g in range(4):
+        for g in range(self.n_groups):
             # 4× ConvNext
             for block in self.big_convnext[g]:  # type: ignore
                 x = block(x, lat_msk)
@@ -432,11 +432,8 @@ class VectorFieldEstimator(nn.Module):
         lat_msk: torch.Tensor,
         txt_msk: torch.Tensor | None,
         t: torch.Tensor,
-        t_f: torch.Tensor,
+        dt: torch.Tensor,
     ) -> torch.Tensor:
-
-        t = t / t_f.clamp(min=1.0)  # in [0, 1)
-        dt = 1.0 / t_f
 
         # Calculate midpoint velocity
         v_t = self.compute_velocity(
@@ -473,7 +470,7 @@ class VectorFieldEstimator(nn.Module):
         lat_msk: torch.Tensor,
         txt_msk: torch.Tensor,
         t: torch.Tensor,
-        t_f: torch.Tensor,
+        dt: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self.training:
             return self.compute_velocity(
@@ -482,9 +479,9 @@ class VectorFieldEstimator(nn.Module):
                 stl_emb,
                 lat_msk,
                 txt_msk,
-                t / t_f.clamp(min=1.0),  # (B,) in [0, 1)
+                t,  # (B,) in [0, 1)
             )
-        else:
+        elif dt is not None:
             return self.solve(
                 z_t,
                 txt_emb,
@@ -492,8 +489,10 @@ class VectorFieldEstimator(nn.Module):
                 lat_msk,
                 txt_msk,
                 t,
-                t_f,
+                dt,
             )
+        else:
+            raise ValueError("The time step 'dt' cannot be None during inference.")
 
     @staticmethod
     def load_from_onnx(onnx_path: str, training: bool = False) -> VectorFieldEstimator:

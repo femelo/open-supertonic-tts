@@ -146,8 +146,9 @@ class TextToLatentWrapper(nn.Module):
             txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)
             z = torch.randn(B, self.latent_dim, T).to(txt_ids.device)
             time_steps = (
-                torch.linspace(0, 1, n_steps + 1).view(-1, 1).to(txt_ids.device)
+                (torch.arange(0, n_steps) / n_steps).view(-1, 1).to(txt_ids.device)
             )
+            dt = torch.tensor([1.0 / n_steps]).to(txt_ids.device)
 
             for t in time_steps:
                 z = self.vector_field.solve(
@@ -157,7 +158,7 @@ class TextToLatentWrapper(nn.Module):
                     lat_msk,
                     txt_msk,
                     t,
-                    t_f=torch.ones_like(t, device=t.device),
+                    dt,
                 )
             z *= lat_msk
         return z

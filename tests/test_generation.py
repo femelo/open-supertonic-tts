@@ -27,7 +27,7 @@ audio, duration = generator.predict(
     txt_ids,
     txt_msk=txt_msk,
     n_steps=5,
-    speed=1.05,
+    speed=1.0,
     speech_decoder=decoder,
 )
 
