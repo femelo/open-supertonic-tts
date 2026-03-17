@@ -7,10 +7,73 @@ import torch
 from torch import nn
 import numpy as np
 from onnx import numpy_helper
+from librosa.filters import mel as librosa_mel_fn
 
 from supertonic_tts.models.modules.components import (
     ConvNextBlock,
 )
+
+
+class SpeechPreprocessor(nn.Module):
+    """
+    Computes log-mel spectrograms from raw waveforms.
+
+    Input:  (B, T) waveform, values in [-1, 1]
+    Output: (B, n_mels, T') normalized log-mel spectrogram
+    """
+
+    def __init__(
+        self: SpeechPreprocessor,
+        n_fft: int = 2048,
+        win_length: int = 2048,
+        hop_length: int = 512,
+        n_mels: int = 228,
+        sample_rate: int = 44100,
+        eps: float = 1e-5,
+        norm_mean: float = 0.0,
+        norm_std: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.n_fft = n_fft
+        self.win_length = win_length
+        self.hop_length = hop_length
+        self.eps = eps
+        self.norm_mean = norm_mean
+        self.norm_std = norm_std
+
+        mel = librosa_mel_fn(
+            sr=sample_rate, n_fft=n_fft, n_mels=n_mels, fmin=0.0, fmax=None
+        )
+        self.register_buffer("mel_basis", torch.from_numpy(mel).float())
+        self.register_buffer("window", torch.hann_window(win_length))
+
+    def forward(self: SpeechPreprocessor, waveform: torch.Tensor) -> torch.Tensor:
+        """(B, T) → (B, n_mels, T')"""
+        # STFT expects (B, T); pad so the output length equals ceil(T / hop_length)
+        pad = (self.n_fft - self.hop_length) // 2
+        x = nn.functional.pad(waveform.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
+
+        stft = torch.stft(
+            x,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.win_length,
+            window=self.window,  # type: ignore[arg-type]
+            center=False,
+            pad_mode="reflect",
+            normalized=False,
+            onesided=True,
+            return_complex=True,
+        )
+        magnitude = stft.abs()  # (B, n_fft/2+1, T')
+
+        mel = torch.matmul(self.mel_basis, magnitude)  # type: ignore[arg-type]  # (B, n_mels, T')
+        log_mel = torch.log(torch.clamp(mel, min=self.eps))
+
+        if self.norm_std != 1.0 or self.norm_mean != 0.0:
+            log_mel = (log_mel - self.norm_mean) / self.norm_std
+
+        return log_mel
 
 
 class SpeechEncoder(nn.Module):
