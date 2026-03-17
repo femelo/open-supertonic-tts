@@ -4,12 +4,12 @@ import logging
 import lightning
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast, Iterable, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 
 import torch
 from torch import Tensor
-from torch.utils.data import DataLoader, IterableDataset, random_split
+from torch.utils.data import DataLoader, Dataset, random_split
 
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
     SpeechEncoder,
@@ -19,7 +19,14 @@ from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
-_VECTORIZER = TextVectorizer()
+_VECTORIZER: TextVectorizer | None = None
+
+
+def _get_vectorizer() -> TextVectorizer:
+    global _VECTORIZER
+    if _VECTORIZER is None:
+        _VECTORIZER = TextVectorizer()
+    return _VECTORIZER
 
 
 @dataclass
@@ -57,7 +64,7 @@ class Batch:
     latent_seq_length: Tensor | None
 
 
-class UtteranceDataset(IterableDataset):
+class UtteranceDataset(Dataset):
     def __init__(
         self: UtteranceDataset,
         dataset_paths: list[str | Path],
@@ -81,23 +88,23 @@ class UtteranceDataset(IterableDataset):
         utt: Utterance = self.utterances[idx]
         return TensorfiedUtterance(
             token_sequence=Tensor(utt.token_sequence).to(torch.int64),
-            audio_norm=torch.load(utt.audio_path),
-            spectrogram=torch.load(utt.spect_path),
+            audio_norm=torch.load(utt.audio_path, weights_only=True),
+            spectrogram=torch.load(utt.spect_path, weights_only=True),
             text=utt.text,
             speaker_id=Tensor([utt.speaker_id]).to(torch.int64)
-            if utt.speaker_id
+            if utt.speaker_id is not None
             else None,
         )
 
-    def __iter__(self: UtteranceDataset) -> Iterator[Utterance]:
-        for utt in self.utterances:
-            yield utt
+    def __iter__(self: UtteranceDataset) -> Iterator[TensorfiedUtterance]:
+        for i in range(len(self)):
+            yield self[i]
 
     @staticmethod
     def load_dataset(
         dataset_path: Path,
         max_seq_length: int | None = None,
-    ) -> Iterable[Utterance]:
+    ) -> Iterator[Utterance]:
         num_skipped = 0
 
         with open(dataset_path, "r", encoding="utf-8") as dataset_file:
@@ -129,7 +136,7 @@ class UtteranceDataset(IterableDataset):
     def load_utterance(line: str) -> Utterance:
         utt_dict: dict[str, Any] = json.loads(line)
         return Utterance(
-            token_sequence=_VECTORIZER.tokenize_str(
+            token_sequence=_get_vectorizer().tokenize_str(
                 utt_dict["text"], lang=utt_dict["lang"], return_tensor=False
             ),  # type: ignore
             audio_path=Path(utt_dict["audio_path"]),
@@ -164,7 +171,7 @@ class UtteranceCollate:
         num_mels = 0
 
         # Determine lengths
-        for utt_idx, utt in enumerate(utterances):
+        for utt in utterances:
             if utt.spectrogram is None:
                 raise ValueError(f"Utterance spectrogram must not be None: {utt}")
             if utt.audio_norm is None:
@@ -255,7 +262,7 @@ class UtteranceDataModule(lightning.LightningDataModule):
         self.num_workers = num_workers
 
         # Dataset splits
-        self._datasets: dict[str, IterableDataset] = {}
+        self._datasets: dict[str, Dataset] = {}
 
         # Collate class
         self.collate_fn = UtteranceCollate(segment_size=8192, encoder_path=encoder_path)
@@ -277,9 +284,9 @@ class UtteranceDataModule(lightning.LightningDataModule):
         train_ds, test_ds, valid_ds = random_split(
             full_dataset, [train_set_size, self.num_test_examples, valid_set_size]
         )
-        self._datasets["training"] = cast(IterableDataset, train_ds.dataset)
-        self._datasets["testing"] = cast(IterableDataset, test_ds.dataset)
-        self._datasets["validation"] = cast(IterableDataset, valid_ds.dataset)
+        self._datasets["training"] = train_ds
+        self._datasets["testing"] = test_ds
+        self._datasets["validation"] = valid_ds
 
     def train_dataloader(self: UtteranceDataModule) -> DataLoader:
         return DataLoader(

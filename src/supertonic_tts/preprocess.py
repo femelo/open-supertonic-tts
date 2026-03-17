@@ -79,6 +79,7 @@ def process_batch(args: argparse.Namespace, queue_in: JoinableQueue, queue_out: 
                     queue_out.put(item)
                 except TimeoutError:
                     _LOGGER.error("Skipping dataset item due to timeout: %s", item)
+                    queue_out.put(None)
                 except Exception:
                     _LOGGER.exception("Failed to process dataset item: %s", item)
                     queue_out.put(None)
@@ -268,16 +269,15 @@ def main() -> None:
     else:
         make_dataset = ljspeech_dataset
 
-    # Count speakers
+    # Collect dataset items (single pass — reused below for processing)
     _LOGGER.debug("Counting number of speakers/items in the dataset")
-    speaker_counts: Counter[str] = Counter()
-    num_items = 0
-    for item in make_dataset(args):
-        speaker = item.speaker or ""
-        speaker_counts[speaker] += 1
-        num_items += 1
-
+    all_items = list(make_dataset(args))
+    num_items = len(all_items)
     assert num_items > 0, "No items found"
+
+    speaker_counts: Counter[str] = Counter()
+    for item in all_items:
+        speaker_counts[item.speaker or ""] += 1
 
     is_multispeaker = len(speaker_counts) > 1
     speaker_ids: dict[str, int] = {}
@@ -324,7 +324,7 @@ def main() -> None:
 
     assert args.max_workers is not None
 
-    batch_size = int(num_items / (args.max_workers * 2))
+    batch_size = max(1, num_items // (args.max_workers * 2))
     queue_in: Queue[Iterable[DatasetItem] | None] = JoinableQueue()
     queue_out: Queue[DatasetItem | None] = Queue()
 
@@ -339,10 +339,7 @@ def main() -> None:
         "Processing %s dataset items(s) with %s worker(s)", num_items, args.max_workers
     )
     with open(args.output_dir / "dataset.jsonl", "w", encoding="utf-8") as dataset_file:
-        for item_batch in batched(
-            make_dataset(args),
-            batch_size,
-        ):
+        for item_batch in batched(all_items, batch_size):
             queue_in.put(item_batch)
 
         _LOGGER.debug("Waiting for jobs to finish")
@@ -369,7 +366,7 @@ def main() -> None:
 
     # Wait for workers to stop
     for proc in processes:
-        proc.join(timeout=1)
+        proc.join()
 
 
 if __name__ == "__main__":
