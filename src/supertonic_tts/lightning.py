@@ -1,5 +1,5 @@
 from __future__ import annotations
-from typing import Any, Sequence
+from typing import Sequence
 import lightning
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.fabric.utilities.data import AttributeDict
@@ -83,12 +83,9 @@ class SupertonicModel(lightning.LightningModule):
         learning_rate: float = 2e-4,
         betas: tuple[float, float] = (0.8, 0.99),
         eps: float = 1e-9,
-        batch_size: int = 1,
         lr_decay: float = 0.999875,
         init_lr_ratio: float = 1.0,
         warmup_epochs: int = 0,
-        grad_clip: float | None = None,
-        seed: int = 42,
         # audio testing
         sample_rate: int = 44100,
     ) -> None:
@@ -135,9 +132,9 @@ class SupertonicModel(lightning.LightningModule):
             lat_prob_both_uncond=lat_prob_both_uncond,
             lat_prob_text_uncond=lat_prob_text_uncond,
             lat_sigma_min=lat_sigma_min,
-        ).to(self.device)
-        self.duration_loss: Any = nn.L1Loss()
-        self.flow_matching_loss: Any = nn.L1Loss()
+        )
+        self.duration_loss: nn.L1Loss = nn.L1Loss()
+        self.flow_matching_loss: nn.L1Loss = nn.L1Loss()
 
         self.speech_encoder: SpeechEncoder | None = None
         self.speech_decoder: SpeechDecoder | None = None
@@ -149,22 +146,14 @@ class SupertonicModel(lightning.LightningModule):
     def load_speech_autoencoder(
         self: SupertonicModel, decoder_path: str, encoder_path: str | None = None
     ) -> None:
-        self.speech_decoder = SpeechDecoder.load(decoder_path)
-        self.speech_encoder = SpeechEncoder.load(encoder_path) if encoder_path else None
-
-    def predict(
-        self: SupertonicModel,
-        txt_ids: torch.Tensor,
-        txt_mask: torch.Tensor | None = None,
-        n_steps: int = 10,
-    ) -> torch.Tensor:
-        return self.predict_step(
-            txt_ids,
-            n_steps=n_steps,
-            txt_msk=txt_mask,
+        # Load and move to the current device — these are assigned after the Trainer
+        # has placed the model, so self.device reflects the actual target device.
+        self.speech_decoder = SpeechDecoder.load(decoder_path).to(self.device)
+        self.speech_encoder = (
+            SpeechEncoder.load(encoder_path).to(self.device) if encoder_path else None
         )
 
-    def predict_step(
+    def predict(
         self: SupertonicModel,
         txt_ids: torch.Tensor,
         txt_msk: torch.Tensor | None = None,
@@ -180,6 +169,14 @@ class SupertonicModel(lightning.LightningModule):
                 speech_decoder=self.speech_decoder,
             )
         return audio
+
+    def predict_step(
+        self: SupertonicModel,
+        batch: torch.Tensor,
+        batch_idx: int = 0,
+        dataloader_idx: int = 0,
+    ) -> torch.Tensor:
+        return self.predict(batch)
 
     def forward(
         self: SupertonicModel, batch: Batch
@@ -208,11 +205,11 @@ class SupertonicModel(lightning.LightningModule):
     ) -> None:
         if self.logger is not None and isinstance(self.logger, WandbLogger):
             # Generate audio examples
-            x_txt = batch.token_sequence
-            x_mask = batch.token_seq_mask
+            txt_ids = batch.token_sequence
+            txt_msk = batch.token_seq_mask
             batch_test_audio = self.predict(
-                x_txt,
-                txt_mask=x_mask,
+                txt_ids,
+                txt_msk=txt_msk,
             ).detach()
 
             # Log audio to WandB
@@ -237,6 +234,9 @@ class SupertonicModel(lightning.LightningModule):
         self.manual_backward(loss_matching)
         optimizer.step()
         optimizer.zero_grad()
+
+    def on_train_epoch_end(self: SupertonicModel) -> None:
+        self.lr_schedulers().step()  # type: ignore[union-attr]
 
     def validation_step(
         self: SupertonicModel, batch: Batch, batch_idx: int
@@ -285,6 +285,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # encoder
         enc_input_channels: int = 228,
         enc_hidden_dim: int = 512,
+        # enc_output_dim is intentionally 24 (compressed latent channels),
+        # distinct from SpeechEncoder's standalone default of 144.
         enc_output_dim: int = 24,
         enc_interm_dim: int = 2048,
         enc_cn_n_layers: int = 10,
@@ -294,6 +296,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         dec_output_dim: int = 512,
         dec_interm_dim: int = 2048,
         dec_cn_dilations: tuple[int, ...] = (1, 2, 4, 1, 2, 4, 1, 1, 1, 1),
+        # discriminators
+        use_spectral_norm: bool = False,
+        # WavLM / SLM
+        slm_model: str = "microsoft/wavlm-base-plus",
+        slm_sr: int = 16000,
+        sample_rate: int = 44100,
         # training
         c_mel: float = 45.0,
         c_gen: float = 1.0,
@@ -306,52 +314,48 @@ class SpeechAutoencoderModel(lightning.LightningModule):
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
+        self.automatic_optimization = False
+
         self.encoder: SpeechEncoder = SpeechEncoder(
             input_channels=enc_input_channels,
             hidden_dim=enc_hidden_dim,
             output_dim=enc_output_dim,
             interm_dim=enc_interm_dim,
             cn_n_layers=enc_cn_n_layers,
-        ).to(self.device)
+        )
         self.decoder: SpeechDecoder = SpeechDecoder(
             lat_channels=dec_input_channels,
             hidden_dim=dec_hidden_dim,
             output_dim=dec_output_dim,
             interm_dim=dec_interm_dim,
             cn_dilations=dec_cn_dilations,
-        ).to(self.device)
+        )
         # Discriminators
-        self.mpd = MultiPeriodDiscriminator(
-            use_spectral_norm=self.hparams.use_spectral_norm
-        ).to(self.device)
-        self.msd = MultiResolutionDiscriminator().to(self.device)
-        self.wd = WavLMDiscriminator(
-            use_spectral_norm=self.hparams.use_spectral_norm
-        ).to(self.device)
+        self.mpd = MultiPeriodDiscriminator(use_spectral_norm=use_spectral_norm)
+        self.msd = MultiResolutionDiscriminator()
+        self.wd = WavLMDiscriminator(use_spectral_norm=use_spectral_norm)
         # Losses wrappers
-        self.stft_loss = MultiResolutionSTFTLoss().to(self.device)
+        self.stft_loss = MultiResolutionSTFTLoss()
         self.discriminator_loss = DiscriminatorLoss(
             mpd=self.mpd,
             msd=self.msd,
-        ).to(self.device)
+        )
         self.generator_loss = GeneratorLoss(
             mpd=self.mpd,
             msd=self.msd,
-        ).to(self.device)
+        )
         self.wavlm_loss = WavLMLoss(
-            model=self.hparams.slm.model,
+            model=slm_model,
             wd=self.wd,
-            model_sr=self.hparams.sample_rate,
-            slm_sr=self.hparams.slm.sr,
-        ).to(self.device)
+            model_sr=sample_rate,
+            slm_sr=slm_sr,
+        )
         # Generation group
         self.gen_group = nn.ModuleList(
             [self.encoder, self.decoder, self.mpd, self.msd, self.wd]
         )
         # Discrimination group
         self.dsc_group = nn.ModuleList([self.mpd, self.msd, self.wd])
-        self.generation_loss: Any = nn.MSELoss()
-        self.discrimation_loss: Any = nn.BCEWithLogitsLoss()
 
         self._x_speech_hat: torch.Tensor | None = None
         self._x_latent_hat: torch.Tensor | None = None
@@ -434,6 +438,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         x_speech_hat = self._x_speech_hat.detach()
         x_speech_embed = [e.detach() for e in self._x_speech_embed]
         x_speech_hat_embed = [e.detach() for e in self._x_speech_hat_embed]
+
+        # Clear cross-step state to prevent stale tensors being reused
+        self._x_speech_hat = None
+        self._x_latent_hat = None
+        self._x_speech_embed = None
+        self._x_speech_hat_embed = None
 
         with torch.autocast(self.device.type, enabled=False):
             # Discrimination adversarial loss
