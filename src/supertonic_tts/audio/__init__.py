@@ -4,7 +4,7 @@ from pathlib import Path
 import librosa
 import torch
 
-from supertonic_tts.utils.mel_processing import spectrogram_torch
+from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechPreprocessor
 
 from supertonic_tts.audio.trim import trim_silence
 from supertonic_tts.audio.vad import SileroVoiceActivityDetector
@@ -14,14 +14,14 @@ def cache_norm_audio(
     audio_path: str | Path,
     cache_dir: str | Path,
     detector: SileroVoiceActivityDetector,
-    sample_rate: int,
+    sample_rate: int = 44100,
     silence_threshold: float = 0.2,
     silence_samples_per_chunk: int = 480,
     silence_keep_chunks_before: int = 2,
     silence_keep_chunks_after: int = 2,
-    filter_length: int = 1024,
-    window_length: int = 1024,
-    hop_length: int = 256,
+    n_fft: int = 2048,
+    win_length: int = 2048,
+    hop_length: int = 512,
     ignore_cache: bool = False,
 ) -> tuple[Path, Path]:
     audio_path = Path(audio_path).absolute()
@@ -71,14 +71,13 @@ def cache_norm_audio(
             # Load pre-cached normalized audio
             audio_norm_tensor = torch.load(audio_norm_path)
 
-        audio_spec_tensor = spectrogram_torch(
-            y=audio_norm_tensor,
-            n_fft=filter_length,
-            sampling_rate=sample_rate,
-            hop_size=hop_length,
-            win_size=window_length,
-            center=False,
-        ).squeeze(0)
+        preprocessor = SpeechPreprocessor(
+            n_fft=n_fft,
+            win_length=win_length,
+            hop_length=hop_length,
+            sample_rate=sample_rate,
+        )
+        audio_spec_tensor = preprocessor(audio_norm_tensor).squeeze(0)
         torch.save(audio_spec_tensor, audio_spec_path)
 
     return audio_norm_path, audio_spec_path
