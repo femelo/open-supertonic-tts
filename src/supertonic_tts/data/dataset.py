@@ -31,18 +31,18 @@ def _get_vectorizer() -> TextVectorizer:
 
 @dataclass
 class Utterance:
-    token_sequence: list[int]
     audio_path: Path
     spect_path: Path
+    token_sequence: list[int] | None = None
     text: str | None = None
     speaker_id: int | None = None
 
 
 @dataclass
 class TensorfiedUtterance:
-    token_sequence: Tensor
     spectrogram: Tensor
     audio_norm: Tensor
+    token_sequence: Tensor | None = None
     text: str | None = None
     speaker_id: Tensor | None = None
 
@@ -53,15 +53,15 @@ class TensorfiedUtterance:
 
 @dataclass
 class Batch:
-    token_sequence: Tensor
-    token_seq_length: Tensor
-    token_seq_mask: Tensor
     spect_sequence: Tensor
     spect_seq_length: Tensor
     audio_sequence: Tensor
     audio_seq_length: Tensor
-    latent_sequence: Tensor | None
-    latent_seq_length: Tensor | None
+    token_sequence: Tensor | None = None
+    token_seq_length: Tensor | None = None
+    token_seq_mask: Tensor | None = None
+    latent_sequence: Tensor | None = None
+    latent_seq_length: Tensor | None = None
 
 
 class UtteranceDataset(Dataset):
@@ -87,9 +87,11 @@ class UtteranceDataset(Dataset):
     def __getitem__(self: UtteranceDataset, idx: int) -> TensorfiedUtterance:
         utt: Utterance = self.utterances[idx]
         return TensorfiedUtterance(
-            token_sequence=Tensor(utt.token_sequence).to(torch.int64),
-            audio_norm=torch.load(utt.audio_path, weights_only=True),
             spectrogram=torch.load(utt.spect_path, weights_only=True),
+            audio_norm=torch.load(utt.audio_path, weights_only=True),
+            token_sequence=Tensor(utt.token_sequence).to(torch.int64)
+            if utt.token_sequence is not None
+            else None,
             text=utt.text,
             speaker_id=Tensor([utt.speaker_id]).to(torch.int64)
             if utt.speaker_id is not None
@@ -116,7 +118,8 @@ class UtteranceDataset(Dataset):
                 try:
                     utt = UtteranceDataset.load_utterance(line)
                     if (max_seq_length is None) or (
-                        len(utt.token_sequence) <= max_seq_length
+                        utt.token_sequence is None
+                        or len(utt.token_sequence) <= max_seq_length
                     ):
                         yield utt
                     else:
@@ -135,14 +138,19 @@ class UtteranceDataset(Dataset):
     @staticmethod
     def load_utterance(line: str) -> Utterance:
         utt_dict: dict[str, Any] = json.loads(line)
+        text: str | None = utt_dict.get("text")
+        lang: str = utt_dict.get("lang", "en")
+        token_sequence: list[int] | None = (
+            _get_vectorizer().tokenize_str(text, lang=lang, return_tensor=False)  # type: ignore
+            if text is not None
+            else None
+        )
         return Utterance(
-            token_sequence=_get_vectorizer().tokenize_str(
-                utt_dict["text"], lang=utt_dict["lang"], return_tensor=False
-            ),  # type: ignore
             audio_path=Path(utt_dict["audio_path"]),
             spect_path=Path(utt_dict["spect_path"]),
-            text=utt_dict.get("text", None),
-            speaker_id=utt_dict.get("speaker_id", None),
+            token_sequence=token_sequence,
+            text=text,
+            speaker_id=utt_dict.get("speaker_id"),
         )
 
 
@@ -164,11 +172,11 @@ class UtteranceCollate:
         if n_utterances <= 0:
             raise ValueError("The sequence 'utterances' must not be empty.")
 
-        max_token_length = 0
         max_spect_length = 0
         max_audio_length = 0
-
         num_mels = 0
+        has_text = all(utt.token_sequence is not None for utt in utterances)
+        max_token_length = 0
 
         # Determine lengths
         for utt in utterances:
@@ -177,29 +185,32 @@ class UtteranceCollate:
             if utt.audio_norm is None:
                 raise ValueError(f"Utterance audio must not be None: {utt}")
 
-            token_length = utt.token_sequence.size(0)
             spect_length = utt.spectrogram.size(1)
             audio_length = utt.audio_norm.size(1)
 
-            max_token_length = max(max_token_length, token_length)
+            if has_text and utt.token_sequence is not None:
+                max_token_length = max(max_token_length, utt.token_sequence.size(0))
             max_spect_length = max(max_spect_length, spect_length)
             max_audio_length = max(max_audio_length, audio_length)
-
             num_mels = utt.spectrogram.size(0)
 
         # Audio cannot be smaller than segment size (8192)
         max_audio_length = max(max_audio_length, self.segment_size)
 
         # Create padded tensors
-        token_seq_padded = torch.zeros(
-            n_utterances, max_token_length, dtype=torch.int64
-        )
         spect_seq_padded = torch.zeros(n_utterances, num_mels, max_spect_length)
         audio_padded = torch.zeros(n_utterances, 1, max_audio_length)
-
-        token_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
         spect_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
         audio_length = torch.zeros(n_utterances, dtype=torch.int32)
+
+        token_seq_padded: Tensor | None = None
+        token_seq_length: Tensor | None = None
+        token_seq_mask: Tensor | None = None
+        if has_text:
+            token_seq_padded = torch.zeros(
+                n_utterances, max_token_length, dtype=torch.int64
+            )
+            token_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
 
         # Sort by decreasing spectrogram length
         sorted_utterances = sorted(
@@ -207,12 +218,13 @@ class UtteranceCollate:
         )
 
         for utt_idx, utt in enumerate(sorted_utterances):
-            token_seq_len = utt.token_sequence.size(0)
             spect_len = utt.spectrogram.size(1)
             audio_len = utt.audio_norm.size(1)
 
-            token_seq_padded[utt_idx, :token_seq_len] = utt.token_sequence
-            token_seq_length[utt_idx] = token_seq_len
+            if has_text and token_seq_padded is not None and token_seq_length is not None and utt.token_sequence is not None:
+                token_seq_len = utt.token_sequence.size(0)
+                token_seq_padded[utt_idx, :token_seq_len] = utt.token_sequence
+                token_seq_length[utt_idx] = token_seq_len
 
             spect_seq_padded[utt_idx, :, :spect_len] = utt.spectrogram
             spect_seq_length[utt_idx] = spect_len
@@ -220,8 +232,9 @@ class UtteranceCollate:
             audio_padded[utt_idx, :, :audio_len] = utt.audio_norm
             audio_length[utt_idx] = audio_len
 
-        # Generate token sequence mask (B, T)
-        token_seq_mask = length_to_mask(token_seq_length, max_len=max_token_length)
+        # Generate token sequence mask (B, T) — only when text is present
+        if has_text and token_seq_length is not None:
+            token_seq_mask = length_to_mask(token_seq_length, max_len=max_token_length)
 
         latent_sequence: Tensor | None = None
         latent_seq_length: Tensor | None = None
@@ -230,13 +243,13 @@ class UtteranceCollate:
             latent_seq_length = spect_seq_length
 
         return Batch(
-            token_sequence=token_seq_padded,
-            token_seq_length=token_seq_length,
-            token_seq_mask=token_seq_mask,
             spect_sequence=spect_seq_padded,
             spect_seq_length=spect_seq_length,
             audio_sequence=audio_padded,
             audio_seq_length=audio_length,
+            token_sequence=token_seq_padded,
+            token_seq_length=token_seq_length,
+            token_seq_mask=token_seq_mask,
             latent_sequence=latent_sequence,
             latent_seq_length=latent_seq_length,
         )
@@ -269,7 +282,7 @@ class UtteranceDataModule(lightning.LightningDataModule):
 
     def setup(
         self: UtteranceDataModule,
-        stage: str | None = None,
+        _stage: str | None = None,
     ) -> None:
         if not self.dataset_paths:
             _LOGGER.debug("No dataset to load")

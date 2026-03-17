@@ -24,9 +24,9 @@ _LOGGER = logging.getLogger("supertonic_tts.preprocess")
 
 @dataclass
 class DatasetItem:
-    text: str
     input_wave_path: Path
     lang: str = "en"
+    text: str | None = None
     speaker: str | None = None
     speaker_id: int | None = None
     audio_path: Path | None = None
@@ -68,7 +68,8 @@ def process_batch(args: argparse.Namespace, queue_in: JoinableQueue, queue_out: 
 
             for item in item_batch:
                 try:
-                    item.text = casing(item.text)
+                    if item.text is not None:
+                        item.text = casing(item.text)
                     if not args.skip_audio:
                         item.audio_path, item.spect_path = cache_norm_audio(
                             item.input_wave_path,
@@ -176,6 +177,50 @@ def mycroft_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
         speaker_id += 1
 
 
+_AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".ogg"}
+
+
+def audio_only_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
+    """Dataset helper for audio-only collections with no aligned text.
+
+    Directory layout:
+    - Single-speaker (``--single-speaker``): audio files anywhere under
+      ``--input-dir``.
+    - Multi-speaker: each immediate sub-directory of ``--input-dir`` is
+      treated as one speaker; audio files are discovered recursively within it.
+    """
+    dataset_dir = args.input_dir
+    is_single_speaker = args.single_speaker
+    skip_audio = args.skip_audio
+
+    def _is_valid(p: Path) -> bool:
+        return p.suffix.lower() in _AUDIO_EXTENSIONS and (
+            skip_audio or (p.exists() and p.stat().st_size > 0)
+        )
+
+    if is_single_speaker:
+        for audio_path in sorted(dataset_dir.rglob("*")):
+            if _is_valid(audio_path):
+                yield DatasetItem(input_wave_path=audio_path)
+    else:
+        speaker_dirs = sorted(p for p in dataset_dir.iterdir() if p.is_dir())
+        if not speaker_dirs:
+            # Flat directory with no sub-dirs — fall back to single-speaker
+            for audio_path in sorted(dataset_dir.rglob("*")):
+                if _is_valid(audio_path):
+                    yield DatasetItem(input_wave_path=audio_path)
+        else:
+            for speaker_id, speaker_dir in enumerate(speaker_dirs):
+                speaker = speaker_dir.name
+                for audio_path in sorted(speaker_dir.rglob("*")):
+                    if _is_valid(audio_path):
+                        yield DatasetItem(
+                            input_wave_path=audio_path,
+                            speaker=speaker,
+                            speaker_id=speaker_id,
+                        )
+
+
 # Helper to slice an iterable
 def batched(iterable: Iterable, n: int) -> Generator[list]:
     "Batch data into lists of length n. The last batch may be shorter."
@@ -208,7 +253,7 @@ def main() -> None:
         help="Target sample rate for voice (hertz)",
     )
     parser.add_argument(
-        "--dataset-format", choices=("ljspeech", "mycroft"), required=True
+        "--dataset-format", choices=("ljspeech", "mycroft", "audio"), required=True
     )
     parser.add_argument("--cache-dir", help="Directory to cache processed audio files")
     parser.add_argument("--max-workers", type=int)
@@ -266,6 +311,8 @@ def main() -> None:
 
     if args.dataset_format == "mycroft":
         make_dataset = mycroft_dataset
+    elif args.dataset_format == "audio":
+        make_dataset = audio_only_dataset
     else:
         make_dataset = ljspeech_dataset
 
@@ -286,7 +333,7 @@ def main() -> None:
         _LOGGER.info("%s speakers detected", len(speaker_counts))
 
         # Assign speaker ids by most number of items first
-        for speaker_id, (speaker, _speaker_count) in enumerate(
+        for speaker_id, (speaker, _) in enumerate(
             speaker_counts.most_common()
         ):
             speaker_ids[speaker] = speaker_id
