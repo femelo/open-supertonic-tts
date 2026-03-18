@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 supertonic-preprocess = "supertonic_tts.preprocess:main"
+supertonic-train-autoencoder = "supertonic_tts.train_autoencoder:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -208,3 +208,6 @@ __marimo__/
 
 # Assets
 assets/
+
+# PyTorch Lightning
+lightning_logs/

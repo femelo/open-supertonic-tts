@@ -85,7 +85,7 @@ class SpeechEncoder(nn.Module):
         self: SpeechEncoder,
         input_channels: int = 228,
         hidden_dim: int = 512,
-        output_dim: int = 144,
+        output_dim: int = 24,
         interm_dim: int = 2048,
         cn_n_layers: int = 10,
         scale: float | None = None,
@@ -122,14 +122,16 @@ class SpeechEncoder(nn.Module):
                 nn.init.constant_(m.bias, 0)
 
     def forward(self: SpeechEncoder, x: torch.Tensor) -> torch.Tensor:
-        """mel spectrogram: (B, 228, T) → latent: (B, 144, T)"""
+        """mel spectrogram: (B, 228, T) → latent: (B, output_dim, T)"""
         x = nn.functional.pad(x, self.pad, mode="replicate")
-        x = self.conv(x)
+        x = self.conv(x)                  # (B, hidden_dim, T)
         x = self.norm(x)
         for conv_block in self.cn_layers:
-            x = conv_block(x)
-        x = self.linear_layer(x)
-        x = self.final_layer_norm(x)
+            x = conv_block(x)             # (B, hidden_dim, T)
+        x = x.transpose(1, 2)            # (B, T, hidden_dim)
+        x = self.linear_layer(x)         # (B, T, output_dim)
+        x = self.final_layer_norm(x)     # (B, T, output_dim)
+        x = x.transpose(1, 2)            # (B, output_dim, T)
         return x
 
     def encode(self: SpeechEncoder, x: torch.Tensor) -> torch.Tensor:

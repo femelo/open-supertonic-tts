@@ -2,7 +2,6 @@ from __future__ import annotations
 from typing import Sequence
 import lightning
 from lightning.pytorch.core.optimizer import LightningOptimizer
-from lightning.fabric.utilities.data import AttributeDict
 from lightning.pytorch.loggers import WandbLogger
 import wandb
 import logging
@@ -14,6 +13,9 @@ from supertonic_tts.models.speech_generator import SpeechGenerator
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
     SpeechEncoder,
     SpeechDecoder,
+)
+from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
+    TemporalLatentCompressor,
 )
 from supertonic_tts.models.modules.discriminators import (
     MultiPeriodDiscriminator,
@@ -139,10 +141,6 @@ class SupertonicModel(lightning.LightningModule):
         self.speech_encoder: SpeechEncoder | None = None
         self.speech_decoder: SpeechDecoder | None = None
 
-    @property
-    def hparams(self: SupertonicModel) -> AttributeDict:
-        return self._hparams  # type: ignore
-
     def load_speech_autoencoder(
         self: SupertonicModel, decoder_path: str, encoder_path: str | None = None
     ) -> None:
@@ -208,7 +206,7 @@ class SupertonicModel(lightning.LightningModule):
             txt_ids = batch.token_sequence
             txt_msk = batch.token_seq_mask
             batch_test_audio = self.predict(
-                txt_ids,
+                txt_ids,  # type: ignore
                 txt_msk=txt_msk,
             ).detach()
 
@@ -285,13 +283,11 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # encoder
         enc_input_channels: int = 228,
         enc_hidden_dim: int = 512,
-        # enc_output_dim is intentionally 24 (compressed latent channels),
-        # distinct from SpeechEncoder's standalone default of 144.
-        enc_output_dim: int = 24,
         enc_interm_dim: int = 2048,
         enc_cn_n_layers: int = 10,
         # decoder
         dec_input_channels: int = 24,
+        dec_n_codebooks: int = 6,
         dec_hidden_dim: int = 512,
         dec_output_dim: int = 512,
         dec_interm_dim: int = 2048,
@@ -311,11 +307,23 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         betas: tuple[float, float] = (0.8, 0.99),
         eps: float = 1e-9,
         lr_decay: float = 0.999875,
+        grad_clip: float = 1.0,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
         self.automatic_optimization = False
 
+        # The encoder outputs dec_input_channels (24) channels at mel frame rate.
+        # TemporalLatentCompressor.compress then folds dec_n_codebooks (6) consecutive
+        # frames into a single token, producing (B, 144, T_latent) where
+        # T_latent = T_spect // n_codebooks.  The decoder's internal reshape
+        # decompresses back to (B, 24, 6 * T_latent) for its embed layer, and
+        # outputs T_latent * 6 * 512 ≈ T_spect * 512 = T_audio samples.
+        enc_output_dim = dec_input_channels
+        self.temporal_compressor = TemporalLatentCompressor(
+            input_dim=dec_input_channels,
+            output_dim=dec_input_channels * dec_n_codebooks,
+        )
         self.encoder: SpeechEncoder = SpeechEncoder(
             input_channels=enc_input_channels,
             hidden_dim=enc_hidden_dim,
@@ -325,6 +333,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         )
         self.decoder: SpeechDecoder = SpeechDecoder(
             lat_channels=dec_input_channels,
+            n_codebooks=dec_n_codebooks,
             hidden_dim=dec_hidden_dim,
             output_dim=dec_output_dim,
             interm_dim=dec_interm_dim,
@@ -361,10 +370,18 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_latent_hat: torch.Tensor | None = None
         self._x_speech_embed: list[torch.Tensor] | None = None
         self._x_speech_hat_embed: list[torch.Tensor] | None = None
+        self._x_speech_trimmed: torch.Tensor | None = None
 
-    @property
-    def hparams(self: SpeechAutoencoderModel) -> AttributeDict:
-        return self._hparams  # type: ignore
+    def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
+        """Replace the decoder with weights loaded from an ONNX file.
+
+        Rebuilds ``gen_group`` so that ``configure_optimizers`` sees the
+        correct parameter set.  Call this before ``trainer.fit()``.
+        """
+        self.decoder = SpeechDecoder.load_from_onnx(onnx_path)
+        self.gen_group = nn.ModuleList(
+            [self.encoder, self.decoder, self.mpd, self.msd, self.wd]
+        )
 
     def save(
         self: SpeechAutoencoderModel, encoder_path: str, decoder_path: str
@@ -378,9 +395,21 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         return x_latent_hat
 
     def training_step_g(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
-        x_speech = batch.audio_sequence
-        x_latent_hat = self.encoder(x_speech)
-        x_speech_hat = self.decoder(x_latent_hat)
+        x_speech = batch.audio_sequence          # (B, 1, T_audio)
+        x_spect = batch.spect_sequence           # (B, n_mels, T_spect)
+
+        x_latent_hat = self.encoder(x_spect)     # (B, 24, T_spect)
+        # Compress: fold n_codebooks consecutive mel frames into one token
+        # (B, T_spect, 24) → compress → (B, T_spect//n_cb, 144) → (B, 144, T_latent)
+        x_latent_hat, _ = self.temporal_compressor.compress(x_latent_hat)  # (B, 144, T_latent)
+
+        x_speech_hat = self.decoder(x_latent_hat)  # (B, T_hat)  — flat waveform
+        x_speech_hat = x_speech_hat.unsqueeze(1)   # (B, 1, T_hat)
+
+        # Align lengths: integer pooling may cause ±n_cb sample mismatch vs real audio
+        T_align = min(x_speech_hat.size(-1), x_speech.size(-1))
+        x_speech = x_speech[..., :T_align]
+        x_speech_hat = x_speech_hat[..., :T_align]
 
         with torch.no_grad():
             x_speech_embed = self.wavlm_loss.encode(x_speech.detach())
@@ -391,11 +420,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_latent_hat = x_latent_hat
         self._x_speech_embed = x_speech_embed
         self._x_speech_hat_embed = x_speech_hat_embed
+        self._x_speech_trimmed = x_speech      # trimmed real audio for discriminator step
 
         with torch.autocast(self.device.type, enabled=False):
             # Likelihood loss (Mel spectrogram multi-resolution STFT loss)
             loss_mel = self.stft_loss(
-                x_speech.detach().squeeze(), x_speech_hat.squeeze()
+                x_speech.detach().squeeze(1), x_speech_hat.squeeze(1)
             ).mean()
             # SLM loss
             loss_slm = self.wavlm_loss.loss_from_embeddings(
@@ -403,7 +433,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             ).mean()
             # Generator loss
             loss_gen = self.generator_loss(
-                x_speech.detach(), x_speech_hat.squeeze()
+                x_speech.detach(), x_speech_hat
             ).mean()
             # Total generation loss
             loss_gen_all = (
@@ -424,17 +454,17 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             return loss_gen_all
 
     def training_step_d(self: SpeechAutoencoderModel, batch: Batch) -> torch.Tensor:
-        # Discrimination training step
-        x_speech = batch.audio_sequence
         # From training_step_g
         if (
             self._x_speech_hat is None
             or self._x_speech_embed is None
             or self._x_speech_hat_embed is None
+            or self._x_speech_trimmed is None
         ):
             raise ValueError(
                 "Generation training step must be called before discrimination step."
             )
+        x_speech = self._x_speech_trimmed.detach()   # aligned real audio from gen step
         x_speech_hat = self._x_speech_hat.detach()
         x_speech_embed = [e.detach() for e in self._x_speech_embed]
         x_speech_hat_embed = [e.detach() for e in self._x_speech_hat_embed]
@@ -444,6 +474,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_latent_hat = None
         self._x_speech_embed = None
         self._x_speech_hat_embed = None
+        self._x_speech_trimmed = None
 
         with torch.autocast(self.device.type, enabled=False):
             # Discrimination adversarial loss
@@ -474,16 +505,16 @@ class SpeechAutoencoderModel(lightning.LightningModule):
 
         self.toggle_optimizer(optimizer_g)
         loss_gen = self.training_step_g(batch)
-        self.log("loss_gen_all", loss_gen, prog_bar=True)
         self.manual_backward(loss_gen)
+        self.clip_gradients(optimizer_g, gradient_clip_val=self.hparams.grad_clip)  # type: ignore[arg-type]
         optimizer_g.step()
         optimizer_g.zero_grad()
         self.untoggle_optimizer(optimizer_g)
 
         self.toggle_optimizer(optimizer_d)
         loss_dsc = self.training_step_d(batch)
-        self.log("loss_dsc_all", loss_dsc, prog_bar=True)
         self.manual_backward(loss_dsc)
+        self.clip_gradients(optimizer_d, gradient_clip_val=self.hparams.grad_clip)  # type: ignore[arg-type]
         optimizer_d.step()
         optimizer_d.zero_grad()
         self.untoggle_optimizer(optimizer_d)
@@ -495,7 +526,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
     ]:
         optimizers = [
             torch.optim.AdamW(
-                group.parameters(),
+                [p for p in group.parameters() if p.requires_grad],
                 lr=self.hparams.learning_rate,
                 betas=self.hparams.betas,
                 eps=self.hparams.eps,

@@ -159,8 +159,10 @@ class UtteranceCollate:
         self: UtteranceCollate,
         segment_size: int,
         encoder_path: str | None = None,
+        max_spect_length: int | None = None,
     ) -> None:
         self.segment_size: int = segment_size
+        self.max_spect_length: int | None = max_spect_length
         self.encoder: SpeechEncoder | None = (
             SpeechEncoder.load(encoder_path) if encoder_path else None
         )
@@ -171,6 +173,27 @@ class UtteranceCollate:
         n_utterances = len(utterances)
         if n_utterances <= 0:
             raise ValueError("The sequence 'utterances' must not be empty.")
+
+        # Random crop spectrogram + audio to max_spect_length frames
+        if self.max_spect_length is not None:
+            cropped: list[TensorfiedUtterance] = []
+            for utt in utterances:
+                spect_len = utt.spectrogram.size(1)
+                if spect_len > self.max_spect_length:
+                    start = torch.randint(0, spect_len - self.max_spect_length + 1, (1,)).item()
+                    hop = utt.audio_norm.size(1) // spect_len
+                    audio_start = start * hop
+                    audio_end = audio_start + self.max_spect_length * hop
+                    cropped.append(TensorfiedUtterance(
+                        spectrogram=utt.spectrogram[:, start : start + self.max_spect_length],
+                        audio_norm=utt.audio_norm[:, audio_start:audio_end],
+                        token_sequence=utt.token_sequence,
+                        text=utt.text,
+                        speaker_id=utt.speaker_id,
+                    ))
+                else:
+                    cropped.append(utt)
+            utterances = cropped
 
         max_spect_length = 0
         max_audio_length = 0
@@ -265,6 +288,7 @@ class UtteranceDataModule(lightning.LightningDataModule):
         batch_size: int = 8,
         num_workers: int = 2,
         encoder_path: str | None = None,
+        max_spect_length: int | None = None,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths
@@ -278,11 +302,15 @@ class UtteranceDataModule(lightning.LightningDataModule):
         self._datasets: dict[str, Dataset] = {}
 
         # Collate class
-        self.collate_fn = UtteranceCollate(segment_size=8192, encoder_path=encoder_path)
+        self.collate_fn = UtteranceCollate(
+            segment_size=8192,
+            encoder_path=encoder_path,
+            max_spect_length=max_spect_length,
+        )
 
     def setup(
         self: UtteranceDataModule,
-        _stage: str | None = None,
+        stage: str | None = None,  # noqa: ARG002
     ) -> None:
         if not self.dataset_paths:
             _LOGGER.debug("No dataset to load")
