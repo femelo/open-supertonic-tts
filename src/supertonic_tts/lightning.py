@@ -1,5 +1,6 @@
 from __future__ import annotations
-from typing import Sequence
+from dataclasses import dataclass
+from typing import Sequence, cast
 import lightning
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.loggers import WandbLogger
@@ -32,6 +33,29 @@ from supertonic_tts.data.dataset import Batch
 
 
 _LOGGER = logging.getLogger("supertonic_tts.lightning")
+
+
+@dataclass
+class _SupertonicHparams:
+    dec_sample_rate: int
+    sample_rate: int
+    learning_rate: float
+    betas: tuple[float, float]
+    eps: float
+    lr_decay: float
+
+
+@dataclass
+class _AutoencoderHparams:
+    c_gen: float
+    c_slm: float
+    c_mel: float
+    c_dsc: float
+    grad_clip: float
+    learning_rate: float
+    betas: tuple[float, float]
+    eps: float
+    lr_decay: float
 
 
 class SupertonicModel(lightning.LightningModule):
@@ -141,6 +165,10 @@ class SupertonicModel(lightning.LightningModule):
         self.speech_encoder: SpeechEncoder | None = None
         self.speech_decoder: SpeechDecoder | None = None
 
+    @property
+    def _hp(self) -> _SupertonicHparams:
+        return cast(_SupertonicHparams, self.hparams)
+
     def load_speech_autoencoder(
         self: SupertonicModel, decoder_path: str, encoder_path: str | None = None
     ) -> None:
@@ -182,7 +210,7 @@ class SupertonicModel(lightning.LightningModule):
         txt_ids = batch.token_sequence
         txt_msk = batch.token_seq_mask
         y_lat = batch.latent_sequence
-        y_dur = batch.latent_seq_length / self.hparams.dec_sample_rate
+        y_dur = batch.latent_seq_length / self._hp.dec_sample_rate  # type: ignore
         v_hat, dz_t, x_dur_hat = self.generator(txt_ids, y_lat, txt_msk=txt_msk)
 
         with torch.autocast(self.device.type, enabled=False):
@@ -218,7 +246,7 @@ class SupertonicModel(lightning.LightningModule):
                 items.append(
                     wandb.Audio(
                         audio.cpu().numpy().squeeze(),
-                        sample_rate=self.hparams.sample_rate,
+                        sample_rate=self._hp.sample_rate,
                         caption=f"{stage}-{idx:06d}",
                     )
                 )
@@ -267,12 +295,12 @@ class SupertonicModel(lightning.LightningModule):
     ) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
         optimizer = torch.optim.AdamW(
             self.generator.parameters(),
-            lr=self.hparams.learning_rate,
-            betas=self.hparams.betas,
-            eps=self.hparams.eps,
+            lr=self._hp.learning_rate,
+            betas=self._hp.betas,
+            eps=self._hp.eps,
         )
         scheduler = torch.optim.lr_scheduler.ExponentialLR(
-            optimizer, gamma=self.hparams.lr_decay
+            optimizer, gamma=self._hp.lr_decay
         )
         return optimizer, scheduler
 
@@ -372,6 +400,10 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_speech_hat_embed: list[torch.Tensor] | None = None
         self._x_speech_trimmed: torch.Tensor | None = None
 
+    @property
+    def _hp(self) -> _AutoencoderHparams:
+        return cast(_AutoencoderHparams, self.hparams)
+
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
         """Replace the decoder with weights loaded from an ONNX file.
 
@@ -437,9 +469,9 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             ).mean()
             # Total generation loss
             loss_gen_all = (
-                self.hparams.c_gen * loss_gen
-                + self.hparams.c_slm * loss_slm
-                + self.hparams.c_mel * loss_mel
+                self._hp.c_gen * loss_gen
+                + self._hp.c_slm * loss_slm
+                + self._hp.c_mel * loss_mel
             )
 
             self.log_dict(
@@ -485,7 +517,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             ).mean()
             # Total discrimination loss
             loss_dsc_all = (
-                self.hparams.c_dsc * loss_dsc + self.hparams.c_slm * loss_dsc_slm
+                self._hp.c_dsc * loss_dsc + self._hp.c_slm * loss_dsc_slm
             )
 
             self.log_dict(
@@ -506,7 +538,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self.toggle_optimizer(optimizer_g)
         loss_gen = self.training_step_g(batch)
         self.manual_backward(loss_gen)
-        self.clip_gradients(optimizer_g, gradient_clip_val=self.hparams.grad_clip)  # type: ignore[arg-type]
+        self.clip_gradients(optimizer_g, gradient_clip_val=self._hp.grad_clip)  # type: ignore[arg-type]
         optimizer_g.step()
         optimizer_g.zero_grad()
         self.untoggle_optimizer(optimizer_g)
@@ -514,7 +546,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self.toggle_optimizer(optimizer_d)
         loss_dsc = self.training_step_d(batch)
         self.manual_backward(loss_dsc)
-        self.clip_gradients(optimizer_d, gradient_clip_val=self.hparams.grad_clip)  # type: ignore[arg-type]
+        self.clip_gradients(optimizer_d, gradient_clip_val=self._hp.grad_clip)  # type: ignore[arg-type]
         optimizer_d.step()
         optimizer_d.zero_grad()
         self.untoggle_optimizer(optimizer_d)
@@ -527,15 +559,15 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         optimizers = [
             torch.optim.AdamW(
                 [p for p in group.parameters() if p.requires_grad],
-                lr=self.hparams.learning_rate,
-                betas=self.hparams.betas,
-                eps=self.hparams.eps,
+                lr=self._hp.learning_rate,
+                betas=self._hp.betas,
+                eps=self._hp.eps,
             )
             for group in (self.gen_group, self.dsc_group)
         ]
         schedulers = [
             torch.optim.lr_scheduler.ExponentialLR(
-                optimizer, gamma=self.hparams.lr_decay
+                optimizer, gamma=self._hp.lr_decay
             )
             for optimizer in optimizers
         ]

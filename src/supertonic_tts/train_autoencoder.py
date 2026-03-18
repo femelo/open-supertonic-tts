@@ -214,6 +214,13 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ data
+    # Round max_spect_length down to the nearest multiple of dec_n_codebooks so
+    # that TemporalLatentCompressor.compress never needs to zero-pad, avoiding
+    # a decoder output that is slightly longer than the real audio.
+    if args.max_spect_length is not None:
+        n_cb = args.dec_n_codebooks
+        args.max_spect_length = (args.max_spect_length // n_cb) * n_cb
+
     data_module = UtteranceDataModule(
         dataset_paths=args.dataset_paths,
         validation_split=args.validation_split,
