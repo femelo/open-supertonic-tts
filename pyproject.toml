@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "supertonic-tts"
+version = "1.0.0rc0"
+requires-python = ">=3.11"
+dependencies = [
+    "torch",
+    "torchaudio",
+    "lightning>=2.4",
+    "librosa",
+    "numpy",
+    "scipy",
+    "transformers",
+    "huggingface_hub",
+    "wandb",
+    "onnx",
+]
+
+[project.scripts]
+supertonic-preprocess = "supertonic_tts.preprocess:main"
+supertonic-train-autoencoder = "supertonic_tts.train_autoencoder:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

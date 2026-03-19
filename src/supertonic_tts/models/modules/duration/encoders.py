@@ -1,103 +1,175 @@
 from __future__ import annotations
 import torch
 from torch import nn
-from supertonic_tts.models.modules.components import ConvNeXtBlock, CrossAttentionBlock
-from supertonic_tts.models.modules.text_embedder import TextEmbedder
+from supertonic_tts.models.modules.components import (
+    ConvNextBlock,
+    MultiHeadRelativeAttention,
+    FeedForwardBlock,
+    StyleEncoderCrossAttention,
+)
 
 
-class DPReferenceEncoder(nn.Module):
+# ---------------------------------------------------------------------------
+# Duration Predictor Style Encoder
+# ---------------------------------------------------------------------------
+
+
+class DPStyleEncoder(nn.Module):
     def __init__(
-        self: DPReferenceEncoder,
+        self: DPStyleEncoder,
         input_dim: int = 144,
-        hidden_dim: int = 64,
-        intermediate_dim: int = 256,
-        attn_dim: int = 16,
+        embed_dim: int = 64,
+        ffnet_dim: int = 256,
+        n_style: int = 8,
+        stl_dim: int = 16,
         n_cn_layers: int = 4,
-        cn_scale_init_value: float | None = None,
+        cn_scale: float | None = None,
     ) -> None:
         super().__init__()
-        self.linear = nn.Linear(input_dim, hidden_dim)
-        cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
-        self.cn_layers = nn.ModuleList(
+        self.proj_in = nn.Linear(input_dim, embed_dim)
+
+        # ConvNext stack
+        self.convnext = nn.ModuleList(
             [
-                ConvNeXtBlock(
-                    dim=hidden_dim,
-                    intermediate_dim=intermediate_dim,
-                    scale_init_value=cn_scale_init_value,
-                    kernel_size=5,
+                ConvNextBlock(
+                    dim=embed_dim,
+                    interm_dim=ffnet_dim,
+                    scale=cn_scale or 1.0,
                 )
                 for _ in range(n_cn_layers)
             ]
         )
-        self.cross_attn1 = CrossAttentionBlock(
-            dim=attn_dim, k_dim=hidden_dim, v_dim=hidden_dim, learnable_query_size=8
+
+        self.style_token_layer = StyleEncoderCrossAttention(
+            dim=embed_dim,
+            stl_dim=stl_dim,
+            n_style=n_style,
+            n_heads=2,
         )
-        self.cross_attn2 = CrossAttentionBlock(
-            dim=attn_dim, k_dim=hidden_dim, v_dim=hidden_dim, output_dim=attn_dim
-        )
 
-    def forward(self: DPReferenceEncoder, x: torch.Tensor) -> torch.Tensor:
-        x = self.linear(x)
-
-        for conv_block in self.cn_layers:
-            x = conv_block(x)
-
-        y, q = self.cross_attn1(k=x, v=x, q=None)  # learnable query
-        y, _ = self.cross_attn2(k=x, v=x, q=y + q)  # (B, T_y=8, C_y=16)
-
-        # Stack over channel dimension
-        y = torch.cat(torch.split(y, split_size_or_sections=1, dim=1), dim=2).squeeze(
-            1
-        )  # (B, C=128)
-
-        return y
+    def forward(
+        self: DPStyleEncoder,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        # x: (B, C, T) channels-first
+        x = self.proj_in(x.transpose(1, 2)).transpose(1, 2)  # (B, embed_dim, T)
+        for block in self.convnext:
+            x = block(x)
+        return self.style_token_layer(x)  # (B, C_y=16, T_y=8)
 
 
 class DPTextEncoder(nn.Module):
     def __init__(
         self: DPTextEncoder,
-        vocab_size: int = 256,
-        hidden_dim: int = 64,
-        intermediate_dim: int = 256,
-        attn_dim: int = 256,
+        vocab_size=163,
+        embed_dim: int = 64,
+        ffnet_dim: int = 256,
         n_cn_layers: int = 6,
-        cn_scale_init_value: float | None = None,
+        n_attn_layers: int = 2,
+        n_heads: int = 2,
+        window_size: int = 4,
+        cn_scale: float | None = None,
     ) -> None:
         super().__init__()
-        self.embedder = TextEmbedder(vocab_size=vocab_size, embed_dim=hidden_dim)
-        cn_scale_init_value = cn_scale_init_value or 1 / n_cn_layers
-        self.cn_layers = nn.ModuleList(
+        self.char_embedder = nn.Embedding(vocab_size, embed_dim)
+        self.sentence_token = nn.Parameter(torch.randn(1, embed_dim, 1))
+
+        # ConvNext stack
+        self.convnext = nn.ModuleList(
             [
-                ConvNeXtBlock(
-                    dim=hidden_dim,
-                    intermediate_dim=intermediate_dim,
-                    scale_init_value=cn_scale_init_value,
-                    kernel_size=5,
+                ConvNextBlock(
+                    dim=embed_dim,
+                    interm_dim=ffnet_dim,
+                    scale=cn_scale or 1.0,
                 )
                 for _ in range(n_cn_layers)
             ]
         )
-        self.utt_token = nn.Parameter(torch.randn(hidden_dim))
-        self.self_attn = nn.MultiheadAttention(
-            attn_dim, num_heads=2, kdim=hidden_dim, vdim=hidden_dim, batch_first=True
+
+        # Transformer attention encoder
+        self.attn_layers = nn.ModuleList(
+            [
+                MultiHeadRelativeAttention(
+                    channels=embed_dim,
+                    n_heads=n_heads,
+                    window_size=window_size,
+                )
+                for _ in range(n_attn_layers)
+            ]
         )
-        self.linear = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.norm_layers_1 = nn.ModuleList(
+            [nn.LayerNorm(embed_dim, eps=1e-6) for _ in range(n_attn_layers)]
+        )
+        self.ffn_layers = nn.ModuleList(
+            [FeedForwardBlock(embed_dim, ffnet_dim) for _ in range(n_attn_layers)]
+        )
+        self.norm_layers_2 = nn.ModuleList(
+            [nn.LayerNorm(embed_dim, eps=1e-6) for _ in range(n_attn_layers)]
+        )
+
+        # Final projection (no bias)
+        self.proj_out = nn.Conv1d(embed_dim, embed_dim, 1, bias=False)
+
+    def _apply_layer_norm(
+        self: DPTextEncoder,
+        norm: nn.Module,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply LayerNorm to a (B, C, T) tensor."""
+        return norm(x.transpose(1, 2)).transpose(1, 2)
 
     def forward(
         self: DPTextEncoder,
-        txt_seq: torch.Tensor,  # vectorized text (B, T, C)
+        txt_ids: torch.Tensor,
+        txt_msk: torch.Tensor,
     ) -> torch.Tensor:
-        x = self.embedder(txt_seq)
+        """
+        txt_ids: (B, T)          int64
+        txt_msk: (B, 1, T)       float32
 
-        for conv_block in self.cn_layers:
-            x = conv_block(x)
+        returns utt_emb: (B, 64) float32
+        """
+        B = txt_ids.shape[0]
 
-        # Append utterance token
-        batch_size = x.size(0)
-        utt_token_expanded = self.utt_token.reshape(1, 1, -1).expand(batch_size, -1, -1)
-        x = torch.cat((utt_token_expanded, x), dim=1)  # (B, T + 1, D)
+        # Character embeddings: (B, T, 64) → (B, 64, T)
+        x = self.char_embedder(txt_ids).transpose(1, 2)
+        x = x * txt_msk  # zero out padding
 
-        x, _ = self.self_attn(q=x, k=x, v=x)
-        y = self.linear(x[:, 0, :])  # (B, D=64)
+        # Prepend sentence token: (B, 64, T+1)
+        utt_token = self.sentence_token.expand(B, -1, -1)
+        x = torch.cat([utt_token, x], dim=2)
 
-        return y
+        # Full mask including sentence token position (always 1)
+        full_mask = torch.cat(
+            [
+                torch.ones(B, 1, 1, device=x.device, dtype=x.dtype),
+                txt_msk,
+            ],
+            dim=2,
+        )  # (B, 1, T+1)
+
+        # ConvNext blocks
+        for block in self.convnext:
+            x = block(x) * full_mask
+
+        convnext_out = x  # save for big skip-connection
+
+        # Attention mask: (B, 1, T+1, T+1)  — 1 where both positions are real
+        attn_mask = full_mask.unsqueeze(2) * full_mask.unsqueeze(-1)
+
+        # Attention encoder (post-norm, 2 layers)
+        x = x * full_mask  # initial masking before attention
+
+        for attn, norm1, ffn, norm2 in zip(
+            self.attn_layers, self.norm_layers_1, self.ffn_layers, self.norm_layers_2
+        ):
+            x = self._apply_layer_norm(norm1, x + attn(x, attn_mask))
+            x = self._apply_layer_norm(norm2, x + ffn(x, full_mask))
+
+        # Big residual: add back convnext output
+        x = x * full_mask + convnext_out
+
+        # Extract sentence-token position and project
+        utt_emb = x[:, :, 0:1]  # (B, 64, 1)
+        utt_emb = self.proj_out(utt_emb)  # (B, 64, 1)  — no bias
+        return utt_emb.reshape(B, -1)  # (B, 64)

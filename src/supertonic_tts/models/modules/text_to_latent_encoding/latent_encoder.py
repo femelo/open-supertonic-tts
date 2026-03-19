@@ -1,152 +1,171 @@
 from __future__ import annotations
+import os
 import torch
 from torch import nn
-import math
 
+from supertonic_tts.models.modules.text_to_latent_encoding.batch_expander import (
+    BatchExpander,
+)
 from supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
     VectorFieldEstimator,
 )
 from supertonic_tts.models.modules.text_to_latent_encoding.encoders import (
-    ReferenceEncoder,
-    TextEncoder,
+    TTLStyleEncoder,
+    TTLTextEncoder,
 )
-from supertonic_tts.models.modules.text_to_latent_encoding.batch_expander import BatchExpander
 
 
-class SinPositionalEmbedder(nn.Module):
+class TextToLatentWrapper(nn.Module):
+    TE_ONNX_FILE: str = "text_encoder.onnx"
+    VE_ONNX_FILE: str = "vector_estimator.onnx"
+
     def __init__(
-        self: SinPositionalEmbedder, embed_dim: int, max_len: int = 1000
-    ) -> None:
-        super().__init__()
-        self.embed_dim = embed_dim
-
-        # Create a matrix of [T_max_len, C]
-        pe = torch.zeros(max_len, embed_dim)
-        position = torch.arange(0, max_len, dtype=torch.float)[:, None]
-
-        # Calculate the division term: 10000^(2i/channels)
-        # We use the log-space trick for numerical stability
-        div_term = torch.exp(
-            torch.arange(0, embed_dim, 2).float() * (-math.log(10000.0) / embed_dim)
-        )
-
-        # Fill Sine for even indices and Cosine for odd indices
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-
-        # Register as buffer (stays on GPU but not updated by optimizer)
-        self.register_buffer("pe", pe)
-
-    def forward(
-        self: SinPositionalEmbedder, seq_len: int, batch_sz: int | None = 0
-    ) -> torch.Tensor:
-        # Add the positional encoding up to the current sequence length
-        # self.pe[:seq_len, :] ensures we only take what we need
-        pe = self.pe[:seq_len, :][None, :, :]  # type: ignore
-        return pe if batch_sz is None else pe.expand(batch_sz, -1, -1)
-
-
-class LatentEncoder(nn.Module):
-    def __init__(
-        self: LatentEncoder,
-        input_dim: int = 144,
-        ref_enc_hidden_dim: int = 128,
-        ref_enc_interm_dim: int = 512,
-        ref_enc_cn_layers: int = 6,
-        txt_enc_vocab_size: int = 256,
+        self: TextToLatentWrapper,
+        latent_dim: int = 144,
+        stl_enc_hidden_dim: int = 256,
+        stl_enc_interm_dim: int = 1024,
+        stl_enc_n_style: int = 50,
+        stl_enc_stl_dim: int = 256,
+        stl_enc_cn_layers: int = 6,
+        txt_enc_vocab_size: int = 163,
         txt_enc_hidden_dim: int = 128,
         txt_enc_interm_dim: int = 512,
         txt_enc_cn_layers: int = 6,
-        vf_est_hidden_dim: int = 256,
+        txt_enc_attn_layers: int = 4,
+        txt_enc_attn_heads: int = 4,
+        txt_enc_window_size: int = 4,
+        vf_est_hidden_dim: int = 512,
         vf_est_interm_dim: int = 1024,
         vf_est_blocks: int = 4,
         vf_est_cn_layers: int = 4,
-        time_embed_dim: int = 64,
-        lref_embed_dim: int = 128,
-        text_embed_dim: int = 128,
+        vf_time_emb_dim: int = 64,
         batch_exp_factor: int = 4,
-        p_uncond: float = 0.05,
+        prob_both_uncond: float = 0.05,
+        prob_text_uncond: float = 0.01,
+        sigma_min: float = 1e-8,
     ) -> None:
         super().__init__()
-        self.ref_encoder: ReferenceEncoder = ReferenceEncoder(
-            input_dim=input_dim,
-            hidden_dim=ref_enc_hidden_dim,
-            intermediate_dim=ref_enc_interm_dim,
-            n_cn_layers=ref_enc_cn_layers,
+        self.latent_dim = latent_dim
+        self.style_encoder = TTLStyleEncoder(
+            input_dim=latent_dim,
+            embed_dim=stl_enc_hidden_dim,
+            ffnet_dim=stl_enc_interm_dim,
+            n_style=stl_enc_n_style,
+            stl_dim=stl_enc_stl_dim,
+            n_cn_layers=stl_enc_cn_layers,
         )
-        self.txt_encoder: TextEncoder = TextEncoder(
+        self.text_encoder = TTLTextEncoder(
             vocab_size=txt_enc_vocab_size,
-            hidden_dim=txt_enc_hidden_dim,
-            intermediate_dim=txt_enc_interm_dim,
+            embed_dim=txt_enc_hidden_dim,
+            ffnet_dim=txt_enc_interm_dim,
             n_cn_layers=txt_enc_cn_layers,
+            n_attn_layers=txt_enc_attn_layers,
+            n_heads=txt_enc_attn_heads,
+            window_size=txt_enc_window_size,
+            txt_dim=txt_enc_hidden_dim,
+            stl_dim=stl_enc_stl_dim,
+            n_style=stl_enc_n_style,
         )
-        self.vf_estimator: VectorFieldEstimator = VectorFieldEstimator(
-            dim=input_dim,
+        self.vector_field = VectorFieldEstimator(
+            latent_dim=latent_dim,
             hidden_dim=vf_est_hidden_dim,
-            intermediate_dim=vf_est_interm_dim,
-            time_embed_dim=time_embed_dim,
-            lref_embed_dim=lref_embed_dim,
-            text_embed_dim=text_embed_dim,
-            n_vf_blocks=vf_est_blocks,
+            interm_dim=vf_est_interm_dim,
+            txt_dim=txt_enc_hidden_dim,
+            n_groups=vf_est_blocks,
             n_cn_layers=vf_est_cn_layers,
+            time_emb_dim=vf_time_emb_dim,
         )
         self.bat_expander: BatchExpander = BatchExpander(
             expansion_factor=batch_exp_factor,
-            p_uncond=p_uncond,
-            lref_embed_dim=lref_embed_dim,
-            text_embed_dim=text_embed_dim,
+            prob_both_uncond=prob_both_uncond,
+            prob_text_uncond=prob_text_uncond,
+            stl_emb_dim=stl_enc_stl_dim,
+            txt_emb_dim=txt_enc_hidden_dim,
         )
-        self.time_embed = SinPositionalEmbedder(embed_dim=time_embed_dim)
+        self.alpha = 1.0 - sigma_min
 
-    def encode_condition(
-        self: LatentEncoder,
-        x_ref: torch.Tensor,
-        x_txt: torch.Tensor,
-        x_len: int,
-        batch_sz: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        lref_embed = self.ref_encoder(x_ref)
-        text_embed = self.txt_encoder(x_txt, lref_embed)
-        time_embed = self.time_embed(x_len, batch_sz)
-        return lref_embed, text_embed, time_embed
+    def load_from_onnx(
+        self: TextToLatentWrapper,
+        onnx_dir: str,
+        training: bool = False,
+    ) -> None:
+        try:
+            self.text_encoder = TTLTextEncoder.load_from_onnx(
+                os.path.join(onnx_dir, self.TE_ONNX_FILE),
+                training=training,
+            )
+            self.vector_field = VectorFieldEstimator.load_from_onnx(
+                os.path.join(onnx_dir, self.VE_ONNX_FILE),
+                training=training,
+            )
+        except Exception as e:
+            raise IOError(f"Could not load text-to-latent module: {e}")
 
     def forward(
-        self: LatentEncoder, x_ref: torch.Tensor, x_txt: torch.Tensor, x_lat: torch.Tensor,
+        self: TextToLatentWrapper,
+        txt_ids: torch.Tensor,
+        latent: torch.Tensor,
+        seg_msk: torch.Tensor,
+        txt_msk: torch.Tensor,
+        lat_msk: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        B, T, _C = x_lat.size()
-        lref_embed, text_embed, time_embed = self.encode_condition(x_ref, x_txt, T, B)
-        x_sample, dx_sample, time_embed_sample, lref_embed_sample, text_embed_sample = (
-            self.bat_expander.sample(x_lat, time_embed, lref_embed, text_embed)
+        # latent: (B, C, T) channels-first
+        # Encode conditions
+        stl_emb = self.style_encoder(latent[:, :, seg_msk])  # (B, n_style, stl_dim) time-first
+        txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)  # (B, C, T) ch-first
+
+        # All tensors are channels-first (B, C, T); BatchExpander and VFE share this convention.
+        stl_emb_cf = stl_emb.transpose(1, 2)  # (B, stl_dim, n_style) channels-first
+
+        z_1, z_0, t, txt_emb_aug, stl_emb_aug, txt_msk_aug, lat_msk_aug = (
+            self.bat_expander.sample(latent, txt_emb, stl_emb_cf, txt_msk, lat_msk)
         )
-        v_hat = self.vf_estimator(
-            x_sample,
-            time_embed=time_embed_sample,
-            text_embed=text_embed_sample,
-            lref_embed=lref_embed_sample,
+        # stl_emb_aug is (B*e, stl_dim, n_style); VFE expects time-first (B*e, n_style, stl_dim)
+        stl_emb_aug = stl_emb_aug.transpose(1, 2)
+
+        t_bcst = t[:, None, None]  # (B*e, 1, 1) for broadcasting with (B*e, C, T)
+        z_t = (1.0 - self.alpha * t_bcst) * z_0 + t_bcst * z_1
+        v_hat = self.vector_field.compute_velocity(
+            z_t,
+            txt_emb_aug,
+            stl_emb_aug,
+            lat_msk_aug,
+            txt_msk_aug,
+            t,
         )
-        return v_hat, dx_sample
+        dz_t = z_t - self.alpha * z_0
+
+        # Invert mask; v_hat/dz_t are channels-first (B*e, C, T) — index time on dim 2
+        seg_msk = torch.logical_not(seg_msk)
+        return v_hat[:, :, seg_msk], dz_t[:, :, seg_msk]
 
     def predict(
-        self: LatentEncoder,
-        x_ref: torch.Tensor,
-        x_txt: torch.Tensor,
-        x_len: int,
+        self: TextToLatentWrapper,
+        txt_ids: torch.Tensor,
+        stl_emb: torch.Tensor,
+        txt_msk: torch.Tensor | None,
+        lat_msk: torch.Tensor,
         n_steps: int = 10,
     ) -> torch.Tensor:
         with torch.no_grad():
-            lref_embed, text_embed, time_embed = self.encode_condition(
-                x_ref, x_txt, x_len
+            B = txt_ids.size(0)
+            T = lat_msk.size(-1)
+            txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)
+            z = torch.randn(B, self.latent_dim, T).to(txt_ids.device)
+            time_steps = (
+                (torch.arange(0, n_steps) / n_steps).view(-1, 1).to(txt_ids.device)
             )
-            # Sample noisy state at t=0
-            x = torch.randn((1, x_len, x_ref.size(-1)), device=x_ref.device)
-            time_steps = torch.linspace(0, 1.0, n_steps + 1)
-            for i in range(n_steps):
-                x = self.vf_estimator.step(
-                    x,
-                    time_steps[i],
-                    time_steps[i + 1],
-                    time_embed=time_embed,
-                    text_embed=text_embed,
-                    lref_embed=lref_embed,
+            dt = torch.tensor([1.0 / n_steps]).to(txt_ids.device)
+
+            for t in time_steps:
+                z = self.vector_field.solve(
+                    z,
+                    txt_emb,
+                    stl_emb,
+                    lat_msk,
+                    txt_msk,
+                    t,
+                    dt,
                 )
-        return x.squeeze(0)
+            z *= lat_msk
+        return z

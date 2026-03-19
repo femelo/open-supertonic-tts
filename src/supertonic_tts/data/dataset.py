@@ -4,36 +4,45 @@ import logging
 import lightning
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast, Iterable, Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 
 import torch
 from torch import Tensor
-from torch.utils.data import DataLoader, IterableDataset, random_split
+from torch.utils.data import DataLoader, Dataset, random_split
 
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
     SpeechEncoder,
 )
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
+from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
+_VECTORIZER: TextVectorizer | None = None
+
+
+def _get_vectorizer() -> TextVectorizer:
+    global _VECTORIZER
+    if _VECTORIZER is None:
+        _VECTORIZER = TextVectorizer()
+    return _VECTORIZER
 
 
 @dataclass
 class Utterance:
-    token_sequence: list[int]
     audio_path: Path
     spect_path: Path
+    token_sequence: list[int] | None = None
     text: str | None = None
     speaker_id: int | None = None
 
 
 @dataclass
 class TensorfiedUtterance:
-    token_sequence: Tensor
     spectrogram: Tensor
     audio_norm: Tensor
+    token_sequence: Tensor | None = None
     text: str | None = None
     speaker_id: Tensor | None = None
 
@@ -44,17 +53,18 @@ class TensorfiedUtterance:
 
 @dataclass
 class Batch:
-    token_sequence: Tensor
-    token_seq_length: Tensor
     spect_sequence: Tensor
     spect_seq_length: Tensor
     audio_sequence: Tensor
     audio_seq_length: Tensor
-    latent_sequence: Tensor | None
-    latent_seq_length: Tensor | None
+    token_sequence: Tensor | None = None
+    token_seq_length: Tensor | None = None
+    token_seq_mask: Tensor | None = None
+    latent_sequence: Tensor | None = None
+    latent_seq_length: Tensor | None = None
 
 
-class UtteranceDataset(IterableDataset):
+class UtteranceDataset(Dataset):
     def __init__(
         self: UtteranceDataset,
         dataset_paths: list[str | Path],
@@ -77,24 +87,26 @@ class UtteranceDataset(IterableDataset):
     def __getitem__(self: UtteranceDataset, idx: int) -> TensorfiedUtterance:
         utt: Utterance = self.utterances[idx]
         return TensorfiedUtterance(
-            token_sequence=Tensor(utt.token_sequence).to(torch.int64),
-            audio_norm=torch.load(utt.audio_path),
-            spectrogram=torch.load(utt.spect_path),
+            spectrogram=torch.load(utt.spect_path, weights_only=True),
+            audio_norm=torch.load(utt.audio_path, weights_only=True),
+            token_sequence=Tensor(utt.token_sequence).to(torch.int64)
+            if utt.token_sequence is not None
+            else None,
             text=utt.text,
             speaker_id=Tensor([utt.speaker_id]).to(torch.int64)
-            if utt.speaker_id
+            if utt.speaker_id is not None
             else None,
         )
 
-    def __iter__(self: UtteranceDataset) -> Iterator[Utterance]:
-        for utt in self.utterances:
-            yield utt
+    def __iter__(self: UtteranceDataset) -> Iterator[TensorfiedUtterance]:
+        for i in range(len(self)):
+            yield self[i]
 
     @staticmethod
     def load_dataset(
         dataset_path: Path,
         max_seq_length: int | None = None,
-    ) -> Iterable[Utterance]:
+    ) -> Iterator[Utterance]:
         num_skipped = 0
 
         with open(dataset_path, "r", encoding="utf-8") as dataset_file:
@@ -106,7 +118,8 @@ class UtteranceDataset(IterableDataset):
                 try:
                     utt = UtteranceDataset.load_utterance(line)
                     if (max_seq_length is None) or (
-                        len(utt.token_sequence) <= max_seq_length
+                        utt.token_sequence is None
+                        or len(utt.token_sequence) <= max_seq_length
                     ):
                         yield utt
                     else:
@@ -125,20 +138,31 @@ class UtteranceDataset(IterableDataset):
     @staticmethod
     def load_utterance(line: str) -> Utterance:
         utt_dict: dict[str, Any] = json.loads(line)
+        text: str | None = utt_dict.get("text")
+        lang: str = utt_dict.get("lang", "en")
+        token_sequence: list[int] | None = (
+            _get_vectorizer().tokenize_str(text, lang=lang, return_tensor=False)  # type: ignore
+            if text is not None
+            else None
+        )
         return Utterance(
-            token_sequence=TextVectorizer.tokenize_str(
-                utt_dict["text"], return_tensor=False
-            ),  # type: ignore
             audio_path=Path(utt_dict["audio_path"]),
             spect_path=Path(utt_dict["spect_path"]),
-            text=utt_dict.get("text", None),
-            speaker_id=utt_dict.get("speaker_id", None),
+            token_sequence=token_sequence,
+            text=text,
+            speaker_id=utt_dict.get("speaker_id"),
         )
 
 
 class UtteranceCollate:
-    def __init__(self, segment_size: int, encoder_path: Path | str | None = None):
+    def __init__(
+        self: UtteranceCollate,
+        segment_size: int,
+        encoder_path: str | None = None,
+        max_spect_length: int | None = None,
+    ) -> None:
         self.segment_size: int = segment_size
+        self.max_spect_length: int | None = max_spect_length
         self.encoder: SpeechEncoder | None = (
             SpeechEncoder.load(encoder_path) if encoder_path else None
         )
@@ -150,42 +174,66 @@ class UtteranceCollate:
         if n_utterances <= 0:
             raise ValueError("The sequence 'utterances' must not be empty.")
 
-        max_token_length = 0
+        # Random crop spectrogram + audio to max_spect_length frames
+        if self.max_spect_length is not None:
+            cropped: list[TensorfiedUtterance] = []
+            for utt in utterances:
+                spect_len = utt.spectrogram.size(1)
+                if spect_len > self.max_spect_length:
+                    start = torch.randint(0, spect_len - self.max_spect_length + 1, (1,)).item()
+                    hop = utt.audio_norm.size(1) // spect_len
+                    audio_start = start * hop
+                    audio_end = audio_start + self.max_spect_length * hop
+                    cropped.append(TensorfiedUtterance(
+                        spectrogram=utt.spectrogram[:, start : start + self.max_spect_length],
+                        audio_norm=utt.audio_norm[:, audio_start:audio_end],
+                        token_sequence=utt.token_sequence,
+                        text=utt.text,
+                        speaker_id=utt.speaker_id,
+                    ))
+                else:
+                    cropped.append(utt)
+            utterances = cropped
+
         max_spect_length = 0
         max_audio_length = 0
-
         num_mels = 0
+        has_text = all(utt.token_sequence is not None for utt in utterances)
+        max_token_length = 0
 
         # Determine lengths
-        for utt_idx, utt in enumerate(utterances):
+        for utt in utterances:
             if utt.spectrogram is None:
                 raise ValueError(f"Utterance spectrogram must not be None: {utt}")
             if utt.audio_norm is None:
                 raise ValueError(f"Utterance audio must not be None: {utt}")
 
-            token_length = utt.token_sequence.size(0)
             spect_length = utt.spectrogram.size(1)
             audio_length = utt.audio_norm.size(1)
 
-            max_token_length = max(max_token_length, token_length)
+            if has_text and utt.token_sequence is not None:
+                max_token_length = max(max_token_length, utt.token_sequence.size(0))
             max_spect_length = max(max_spect_length, spect_length)
             max_audio_length = max(max_audio_length, audio_length)
-
             num_mels = utt.spectrogram.size(0)
 
         # Audio cannot be smaller than segment size (8192)
         max_audio_length = max(max_audio_length, self.segment_size)
 
         # Create padded tensors
-        token_seq_padded = torch.zeros(
-            n_utterances, max_token_length, dtype=torch.int64
-        )
         spect_seq_padded = torch.zeros(n_utterances, num_mels, max_spect_length)
         audio_padded = torch.zeros(n_utterances, 1, max_audio_length)
-
-        token_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
         spect_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
         audio_length = torch.zeros(n_utterances, dtype=torch.int32)
+
+        token_seq_padded: Tensor | None = None
+        token_seq_length: Tensor | None = None
+        token_seq_mask: Tensor | None = None
+        if has_text:
+            token_seq_padded = torch.zeros(
+                n_utterances, max_token_length, dtype=torch.int64
+            )
+            token_seq_length = torch.zeros(n_utterances, dtype=torch.int32)
 
         # Sort by decreasing spectrogram length
         sorted_utterances = sorted(
@@ -193,18 +241,23 @@ class UtteranceCollate:
         )
 
         for utt_idx, utt in enumerate(sorted_utterances):
-            token_seq_len = utt.token_sequence.size(0)
             spect_len = utt.spectrogram.size(1)
             audio_len = utt.audio_norm.size(1)
 
-            token_seq_padded[utt_idx, :token_seq_len] = utt.token_sequence
-            token_seq_length[utt_idx] = token_seq_len
+            if has_text and token_seq_padded is not None and token_seq_length is not None and utt.token_sequence is not None:
+                token_seq_len = utt.token_sequence.size(0)
+                token_seq_padded[utt_idx, :token_seq_len] = utt.token_sequence
+                token_seq_length[utt_idx] = token_seq_len
 
             spect_seq_padded[utt_idx, :, :spect_len] = utt.spectrogram
             spect_seq_length[utt_idx] = spect_len
 
             audio_padded[utt_idx, :, :audio_len] = utt.audio_norm
             audio_length[utt_idx] = audio_len
+
+        # Generate token sequence mask (B, T) — only when text is present
+        if has_text and token_seq_length is not None:
+            token_seq_mask = length_to_mask(token_seq_length, max_len=max_token_length)
 
         latent_sequence: Tensor | None = None
         latent_seq_length: Tensor | None = None
@@ -213,12 +266,13 @@ class UtteranceCollate:
             latent_seq_length = spect_seq_length
 
         return Batch(
-            token_sequence=token_seq_padded,
-            token_seq_length=token_seq_length,
             spect_sequence=spect_seq_padded,
             spect_seq_length=spect_seq_length,
             audio_sequence=audio_padded,
             audio_seq_length=audio_length,
+            token_sequence=token_seq_padded,
+            token_seq_length=token_seq_length,
+            token_seq_mask=token_seq_mask,
             latent_sequence=latent_sequence,
             latent_seq_length=latent_seq_length,
         )
@@ -233,7 +287,8 @@ class UtteranceDataModule(lightning.LightningDataModule):
         max_seq_length: int,
         batch_size: int = 8,
         num_workers: int = 2,
-        encoder_path: Path | str | None = None,
+        encoder_path: str | None = None,
+        max_spect_length: int | None = None,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths
@@ -244,14 +299,18 @@ class UtteranceDataModule(lightning.LightningDataModule):
         self.num_workers = num_workers
 
         # Dataset splits
-        self._datasets: dict[str, IterableDataset] = {}
+        self._datasets: dict[str, Dataset] = {}
 
         # Collate class
-        self.collate_fn = UtteranceCollate(segment_size=8192, encoder_path=encoder_path)
+        self.collate_fn = UtteranceCollate(
+            segment_size=8192,
+            encoder_path=encoder_path,
+            max_spect_length=max_spect_length,
+        )
 
     def setup(
         self: UtteranceDataModule,
-        stage: str | None = None,
+        stage: str | None = None,  # noqa: ARG002
     ) -> None:
         if not self.dataset_paths:
             _LOGGER.debug("No dataset to load")
@@ -266,9 +325,9 @@ class UtteranceDataModule(lightning.LightningDataModule):
         train_ds, test_ds, valid_ds = random_split(
             full_dataset, [train_set_size, self.num_test_examples, valid_set_size]
         )
-        self._datasets["training"] = cast(IterableDataset, train_ds.dataset)
-        self._datasets["testing"] = cast(IterableDataset, test_ds.dataset)
-        self._datasets["validation"] = cast(IterableDataset, valid_ds.dataset)
+        self._datasets["training"] = train_ds
+        self._datasets["testing"] = test_ds
+        self._datasets["validation"] = valid_ds
 
     def train_dataloader(self: UtteranceDataModule) -> DataLoader:
         return DataLoader(

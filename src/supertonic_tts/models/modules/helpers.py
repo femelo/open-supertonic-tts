@@ -17,6 +17,23 @@ def get_padding(kernel_size: int, dilation: int = 1) -> int:
     return int((kernel_size * dilation - dilation) / 2)
 
 
+def length_to_mask(length: torch.Tensor, max_len: int | None = None) -> torch.Tensor:
+    """
+    Convert length to binary mask.
+
+    Args:
+        length: (B,)
+        max_len: int
+
+    Returns:
+        mask: (B, 1, max_len)
+    """
+    max_len = max_len or int(length.max().int().item())
+    ids = torch.arange(0, max_len, device=length.device).unsqueeze(0)  # (1, max_len)
+    mask = (ids < length.unsqueeze(1)).float()
+    return mask[:, None, :]
+
+
 def mag_stft(
     x: torch.Tensor,
     fft_size: int,
