@@ -148,16 +148,15 @@ class SpeechGenerator(nn.Module):
         wav_length = (duration * self.sample_rate).long()
         latent_size = self.base_chunk_size * self.compression_factor
         latent_length = (wav_length + latent_size - 1) // latent_size
-        latent_mask = length_to_mask(latent_length)
-        return latent_mask
+        return length_to_mask(latent_length)  # (B, 1, T)
 
     def sample_crop_mask(
         self: SpeechGenerator,
         latent_mask: torch.Tensor,
     ) -> torch.Tensor:
         with torch.no_grad():
-            T = latent_mask.size(1)
-            min_len = int(latent_mask.sum(dim=1).min().item())
+            T = latent_mask.size(-1)
+            min_len = int(latent_mask.sum(dim=-1).min().item())
             mask = torch.zeros(T, dtype=torch.bool, device=latent_mask.device)
             min_len = max(min_len, self.crop_len)
             idx = random.randint(0, min_len - self.crop_len)
@@ -178,11 +177,11 @@ class SpeechGenerator(nn.Module):
         lat_emb: torch.Tensor,
         txt_msk: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        lat_emb, lat_msk = self.lat_compressor(lat_emb)  # (B, T, C), (B, T)
+        lat_emb, lat_msk = self.lat_compressor(lat_emb)  # (B, C, T), (B, 1, T)
         seg_msk = self.sample_crop_mask(lat_msk)
         duration = self.dur_predictor(
             txt_ids,
-            lat_emb[:, seg_msk, :],  # randomly cropped compressed latents
+            lat_emb[:, :, seg_msk],  # randomly cropped compressed latents
             txt_msk=txt_msk,
         )
         v_hat, dz_t = self.lat_encoder(

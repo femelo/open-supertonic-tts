@@ -292,7 +292,7 @@ class SupertonicModel(lightning.LightningModule):
 
     def configure_optimizers(
         self: SupertonicModel,
-    ) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LRScheduler]:
+    ) -> tuple[list[torch.optim.Optimizer], list[torch.optim.lr_scheduler.LRScheduler]]:
         optimizer = torch.optim.AdamW(
             self.generator.parameters(),
             lr=self._hp.learning_rate,
@@ -302,7 +302,7 @@ class SupertonicModel(lightning.LightningModule):
         scheduler = torch.optim.lr_scheduler.ExponentialLR(
             optimizer, gamma=self._hp.lr_decay
         )
-        return optimizer, scheduler
+        return [optimizer], [scheduler]
 
 
 class SpeechAutoencoderModel(lightning.LightningModule):

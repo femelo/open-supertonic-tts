@@ -304,6 +304,7 @@ class VectorFieldEstimator(nn.Module):
         latent_dim: int = 144,
         hidden_dim: int = 512,
         interm_dim: int = 1024,
+        txt_dim: int = 256,
         n_groups: int = 4,
         n_cn_layers: int = 4,
         time_emb_dim: int = 64,
@@ -354,7 +355,7 @@ class VectorFieldEstimator(nn.Module):
                     interm_dim=interm_dim,
                 )
             )
-            self.text_attn.append(VFTextCrossAttention())
+            self.text_attn.append(VFTextCrossAttention(txt_dim=txt_dim))
             self.small_convnext2.append(
                 ConvNextBlock(
                     dim=hidden_dim,

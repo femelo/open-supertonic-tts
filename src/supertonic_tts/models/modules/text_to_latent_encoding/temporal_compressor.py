@@ -47,8 +47,8 @@ class TemporalLatentCompressor(nn.Module):
         return self.c_factor
 
     def get_mask(self: TemporalLatentCompressor, x: torch.Tensor) -> torch.Tensor:
-        """``(B, C, T)`` → ``(B, T)`` boolean mask: 1 where any channel is non-zero."""
-        return (x != 0).any(dim=1).float()
+        """``(B, C, T)`` → ``(B, 1, T)`` boolean mask: 1 where any channel is non-zero."""
+        return (x != 0).any(dim=1, keepdim=True).float()
 
     def forward(
         self: TemporalLatentCompressor,

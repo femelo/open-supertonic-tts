@@ -143,7 +143,7 @@ class SpeechEncoder(nn.Module):
 
     @staticmethod
     def load(path: str) -> SpeechEncoder:
-        return torch.load(path)
+        return torch.load(path, weights_only=False)
 
 
 class SpeechDecoder(nn.Module):
@@ -267,7 +267,7 @@ class SpeechDecoder(nn.Module):
 
     @staticmethod
     def load(path: str) -> SpeechDecoder:
-        return torch.load(path)
+        return torch.load(path, weights_only=False)
 
     @staticmethod
     def load_from_onnx(onnx_path: str, training: bool = False) -> SpeechDecoder:

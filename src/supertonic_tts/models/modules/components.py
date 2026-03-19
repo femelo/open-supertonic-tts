@@ -404,14 +404,14 @@ class StyleCrossAttention(nn.Module):
         use_learnable_query: bool = False,
     ) -> None:
         super().__init__()
-        self.Dh = dim // n_heads  # 128 per head
+        self.Dh = stl_dim // n_heads  # head dim derived from stl_dim so splits are exact
         self.scale = torch.sqrt(torch.tensor(dim, dtype=torch.float32))
 
         # Learnable projections (loaded from unnamed ONNX weights)
         self.W_key = nn.Linear(dim, stl_dim)
         self.W_value = nn.Linear(dim, stl_dim)
         self.W_query = nn.Linear(stl_dim, stl_dim)
-        self.out_fc = nn.Linear(dim, dim)
+        self.out_fc = nn.Linear(stl_dim, stl_dim)
 
         # Learnable query (pre-tanh), shape (1, n_style, stl_dim).
         # The effective keys are tanh(query).
@@ -530,8 +530,7 @@ class StyleEncoderCrossAttention(nn.Module):
 
         x_t = self.norm(x_t)
 
-        # Transpose back and apply mask
-        return x_t.transpose(1, 2)  # (B, 16, 8)
+        return x_t  # (B, n_style, stl_dim) — time-first, as expected by downstream
 
 
 # ---------------------------------------------------------------------------
@@ -559,8 +558,8 @@ class SpeechPromptedCrossAttention(nn.Module):
 
         # Learnable projections (loaded from unnamed ONNX weights)
         self.W_query = nn.Linear(txt_dim, stl_dim)
-        self.W_value = nn.Linear(txt_dim, stl_dim)
-        self.out_fc = nn.Linear(stl_dim, stl_dim)
+        self.W_value = nn.Linear(stl_dim, stl_dim)  # values come from stl_emb, not text
+        self.out_fc = nn.Linear(stl_dim, txt_dim)  # project back to txt_dim for residual
 
         # Learnable key prototypes (pre-tanh), shape (2, 1, 128, n_style).
         # The effective keys are tanh(key).

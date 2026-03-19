@@ -55,8 +55,10 @@ class TTLStyleEncoder(nn.Module):
         self: TTLStyleEncoder,
         x: torch.Tensor,
     ) -> torch.Tensor:
-        x = self.proj_in(x)
-        x = self.convnext(x)
+        # x: (B, C, T) channels-first
+        x = self.proj_in(x.transpose(1, 2)).transpose(1, 2)  # (B, embed_dim, T)
+        for block in self.convnext:
+            x = block(x)
         return self.style_token_layer(x)  # (B, C_y=256, T_y=50)
 
 

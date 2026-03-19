@@ -70,6 +70,7 @@ class TextToLatentWrapper(nn.Module):
             latent_dim=latent_dim,
             hidden_dim=vf_est_hidden_dim,
             interm_dim=vf_est_interm_dim,
+            txt_dim=txt_enc_hidden_dim,
             n_groups=vf_est_blocks,
             n_cn_layers=vf_est_cn_layers,
             time_emb_dim=vf_time_emb_dim,
@@ -108,29 +109,35 @@ class TextToLatentWrapper(nn.Module):
         txt_msk: torch.Tensor,
         lat_msk: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        B, T, _C = latent.size()
+        # latent: (B, C, T) channels-first
         # Encode conditions
-        stl_emb = self.style_encoder(latent[:, seg_msk, :])
-        txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)
-        # Sample latent vector and conditioning variables for flow matching
+        stl_emb = self.style_encoder(latent[:, :, seg_msk])  # (B, n_style, stl_dim) time-first
+        txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)  # (B, C, T) ch-first
+
+        # All tensors are channels-first (B, C, T); BatchExpander and VFE share this convention.
+        stl_emb_cf = stl_emb.transpose(1, 2)  # (B, stl_dim, n_style) channels-first
+
         z_1, z_0, t, txt_emb_aug, stl_emb_aug, txt_msk_aug, lat_msk_aug = (
-            self.bat_expander.sample(latent, txt_emb, stl_emb, txt_msk, lat_msk)
+            self.bat_expander.sample(latent, txt_emb, stl_emb_cf, txt_msk, lat_msk)
         )
-        z_t = (1.0 - self.alpha * t) * z_0 + t * z_1
-        v_hat = self.vector_field(
+        # stl_emb_aug is (B*e, stl_dim, n_style); VFE expects time-first (B*e, n_style, stl_dim)
+        stl_emb_aug = stl_emb_aug.transpose(1, 2)
+
+        t_bcst = t[:, None, None]  # (B*e, 1, 1) for broadcasting with (B*e, C, T)
+        z_t = (1.0 - self.alpha * t_bcst) * z_0 + t_bcst * z_1
+        v_hat = self.vector_field.compute_velocity(
             z_t,
             txt_emb_aug,
             stl_emb_aug,
             lat_msk_aug,
             txt_msk_aug,
             t,
-            t_f=torch.ones_like(t, device=t.device),
         )
         dz_t = z_t - self.alpha * z_0
 
-        # Invert mask to avoid leaking information through style encoding
+        # Invert mask; v_hat/dz_t are channels-first (B*e, C, T) — index time on dim 2
         seg_msk = torch.logical_not(seg_msk)
-        return v_hat[:, seg_msk, :], dz_t[:, seg_msk, :]
+        return v_hat[:, :, seg_msk], dz_t[:, :, seg_msk]
 
     def predict(
         self: TextToLatentWrapper,

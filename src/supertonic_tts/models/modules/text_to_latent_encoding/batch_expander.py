@@ -27,11 +27,11 @@ class BatchExpander(nn.Module):
 
     def sample(
         self: BatchExpander,
-        z: torch.Tensor,  # (B, T, C)
-        txt_emb: torch.Tensor,  # (B, T_txt, C)
-        stl_emb: torch.Tensor,  # (B, T_stl, C)
-        txt_msk: torch.Tensor,  # (B, T_txt)
-        lat_msk: torch.Tensor,  # (B, T)
+        z: torch.Tensor,        # (B, C, T)
+        txt_emb: torch.Tensor,  # (B, C, T_txt)
+        stl_emb: torch.Tensor,  # (B, C, T_stl)
+        txt_msk: torch.Tensor,  # (B, 1, T_txt)
+        lat_msk: torch.Tensor,  # (B, 1, T)
     ) -> tuple[torch.Tensor, ...]:
         B = z.size(0)
         device = z.device
@@ -41,20 +41,15 @@ class BatchExpander(nn.Module):
         uncond_sample = torch.rand(B * self.e_factor, device=device)
         m_both_uncond = uncond_sample < self.p_both_uncond
         if m_both_uncond.any():
-            txt_len = txt_emb.size(1)
-            stl_len = stl_emb.size(1)
-            txt_emb_aug[m_both_uncond, ...] = self.uncond_txt_emb[None, None, :].expand(
-                -1, txt_len, -1
-            )
-            stl_emb_aug[m_both_uncond, ...] = self.uncond_stl_emb[None, None, :].expand(
-                -1, stl_len, -1
-            )
+            # uncond_*emb: (C,) → (1, C, 1) broadcasts to (count, C, T_*)
+            txt_emb_aug[m_both_uncond] = self.uncond_txt_emb[None, :, None].to(txt_emb_aug.dtype)
+            stl_emb_aug[m_both_uncond] = self.uncond_stl_emb[None, :, None].to(stl_emb_aug.dtype)
         # Expand latent vector
         z_1 = torch.repeat_interleave(z, self.e_factor, dim=0).to(device)
         # Expand masks
         txt_msk_aug = torch.repeat_interleave(txt_msk, self.e_factor, dim=0).to(device)
         lat_msk_aug = torch.repeat_interleave(lat_msk, self.e_factor, dim=0).to(device)
         # Sample time steps and noise
-        t = torch.rand((B * self.e_factor, 1, 1), device=device)
+        t = torch.rand(B * self.e_factor, device=device)
         z_0 = self.mu_0 + self.sigma_0 * torch.randn_like(z_1, device=device)
         return z_1, z_0, t, txt_emb_aug, stl_emb_aug, txt_msk_aug, lat_msk_aug
