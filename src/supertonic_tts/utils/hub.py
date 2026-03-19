@@ -131,7 +131,7 @@ def load_generator_from_hub(
     revision: str | None = None,
     token: str | None = None,
     training: bool = False,
-) -> "SpeechGenerator":  # noqa: F821  (avoid circular import at module level)
+) -> "SpeechGenerator":  # noqa: F821  (avoid circular import at module level); # type: ignore
     """Download ONNX models and return a ready-to-use ``SpeechGenerator``.
 
     Parameters
