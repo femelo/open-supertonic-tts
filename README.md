@@ -39,7 +39,7 @@ Audio ──► SpeechEncoder ──► TemporalLatentCompressor ──► Vecto
 | `SpeechEncoder` | Mel spectrogram → compressed latent `(B, 24, T)` |
 | `TemporalLatentCompressor` | `(B, 24, T)` → `(B, 144, T/6)` |
 | `TTLStyleEncoder` / `DPStyleEncoder` | Latent → fixed-size style token sequence |
-| `TTLTextEncoder` | Phoneme IDs → contextual text embeddings |
+| `TTLTextEncoder` | Tokenized text → contextual text embeddings |
 | `DurationPredictor` | Predicts per-phoneme durations conditioned on style |
 | `VectorFieldEstimator` | Flow-matching velocity field (text + style → latent) |
 | `SpeechDecoder` | Compressed latent → 44 100 Hz waveform (frozen ONNX in inference) |
