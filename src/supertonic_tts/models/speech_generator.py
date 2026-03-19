@@ -1,4 +1,6 @@
 from __future__ import annotations
+import datetime
+import json
 import torch
 import torch.nn as nn
 import random
@@ -141,6 +143,55 @@ class SpeechGenerator(nn.Module):
     ) -> None:
         self.style = Style.load(style_path)
 
+    def export_voice_style(
+        self: SpeechGenerator,
+        lat_emb: torch.Tensor,
+        output_path: str | Path,
+        source_file: str = "",
+    ) -> None:
+        """Extract and save a voice style from a latent embedding.
+
+        Parameters
+        ----------
+        lat_emb:
+            Uncompressed latent from ``SpeechEncoder``, shape ``(B, C, T)``
+            channels-first (same input as ``forward``).  A single utterance
+            ``(1, C, T)`` is sufficient; if a batch is given the style
+            encoders average implicitly via their attention pooling.
+        output_path:
+            Destination ``.json`` file.
+        source_file:
+            Optional filename to record in the metadata field.
+        """
+        with torch.no_grad():
+            lat_cf, _ = self.lat_compressor(lat_emb)                # (B, latent_dim, T), (B, 1, T)
+            stl_ttl_enc = self.lat_encoder.style_encoder(lat_cf)    # (B, n_style, stl_dim)
+            stl_dur_prd = self.dur_predictor.style_encoder(lat_cf)  # (B, n_style, stl_dim)
+
+        def _tensor_to_entry(t: torch.Tensor) -> dict:
+            t = t.float().cpu()
+            return {
+                "data": t.tolist(),
+                "dims": list(t.shape),
+                "type": "float32",
+            }
+
+        style_dict = {
+            "style_ttl": _tensor_to_entry(stl_ttl_enc),
+            "style_dp": _tensor_to_entry(stl_dur_prd),
+            "metadata": {
+                "source_file": source_file,
+                "source_sample_rate": self.sample_rate,
+                "target_sample_rate": self.sample_rate,
+                "extracted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+        }
+
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w") as f:
+            json.dump(style_dict, f)
+
     def get_latent_mask(
         self: SpeechGenerator,
         duration: torch.Tensor,
@@ -181,7 +232,7 @@ class SpeechGenerator(nn.Module):
         seg_msk = self.sample_crop_mask(lat_msk)
         duration = self.dur_predictor(
             txt_ids,
-            lat_emb[:, :, seg_msk],  # randomly cropped compressed latents
+            lat_emb,  # no need to crop for the duration prediction
             txt_msk=txt_msk,
         )
         v_hat, dz_t = self.lat_encoder(

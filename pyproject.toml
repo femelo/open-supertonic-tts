@@ -14,6 +14,7 @@ dependencies = [
     "numpy",
     "scipy",
     "transformers",
+    "huggingface_hub",
     "wandb",
     "onnx",
 ]

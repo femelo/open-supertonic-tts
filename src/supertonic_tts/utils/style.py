@@ -16,26 +16,29 @@ class Style:
             style_path = Path(style_path)
 
         if not style_path.exists():
-            raise ValueError(f"Invalid style path: {style_path}.")
+            raise IOError(f"Invalid style path: {style_path}.")
 
         with style_path.open("r") as f:
             style_dict = json.load(f)
 
-        if "style_ttl_enc" not in style_dict:
-            raise ValueError("Invalid style: key 'style_ttl_enc' not found.")
+        style_ttl_enc = style_dict.get("style_ttl_enc") or style_dict.get("style_ttl")
+        style_dur_prd = style_dict.get("style_dur_prd") or style_dict.get("style_dp")
 
-        if "style_dur_prd" not in style_dict:
-            raise ValueError("Invalid style: key 'style_dur_prd' not found.")
+        if not style_ttl_enc:
+            raise ValueError("Invalid style: 'style_ttl_enc/style_ttl' not found.")
 
-        ttl_enc_size = style_dict["style_ttl_enc"]["size"]
-        dur_prd_size = style_dict["style_dur_prd"]["size"]
+        if not style_dur_prd:
+            raise ValueError("Invalid style: 'style_dur_prd/style_dp' not found.")
+
+        ttl_enc_size = style_ttl_enc.get("size") or style_ttl_enc.get("dims")
+        dur_prd_size = style_dur_prd.get("size") or style_dur_prd.get("dims")
 
         ttl_enc_data = torch.tensor(
-            style_dict["style_ttl_enc"]["data"],
+            style_ttl_enc["data"],
             dtype=torch.float32,
         ).flatten()
         dur_prd_data = torch.tensor(
-            style_dict["style_dur_prd"]["data"],
+            style_dur_prd["data"],
             dtype=torch.float32,
         ).flatten()
         return Style(
