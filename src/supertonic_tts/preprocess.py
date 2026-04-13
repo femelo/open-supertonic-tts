@@ -107,6 +107,12 @@ def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
     if not wav_dir.is_dir():
         wav_dir = dataset_dir / "wavs"
 
+    if not wav_dir.is_dir():
+        wav_dir = dataset_dir / "flac"
+
+    if not wav_dir.is_dir():
+        wav_dir = dataset_dir / "flacs"
+
     with open(metadata_path, "r", encoding="utf-8") as csv_file:
         reader = csv.reader(csv_file, delimiter="|")
         for row in reader:
@@ -126,12 +132,20 @@ def ljspeech_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
                 wav_path = metadata_path.parent / f"{filename}.wav"
 
             if not wav_path.exists():
+                # Try with .flac
+                wav_path = metadata_path.parent / f"{filename}.flac"
+
+            if not wav_path.exists():
                 # Try wav/ or wavs/
                 wav_path = wav_dir / filename
 
             if not wav_path.exists():
                 # Try with .wav
                 wav_path = wav_dir / f"{filename}.wav"
+
+            if not wav_path.exists():
+                # Try with .flac
+                wav_path = wav_dir / f"{filename}.flac"
 
             if not skip_audio:
                 if not wav_path.exists():

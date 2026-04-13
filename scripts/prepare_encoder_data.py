@@ -75,7 +75,7 @@ DATASETS: list[DatasetSpec] = [
         lang="en",
         urls=[
             # VCTK 0.92 (wav48 edition; uses 48kHz — resampled to 44100 by librosa)
-            "https://datashare.ed.ac.uk/bitstream/handle/10283/2950/VCTK-Corpus.tar.gz",
+            "https://datashare.ed.ac.uk/download/DS_10283_3443.zip",
         ],
         fmt="vctk",
     ),
@@ -89,16 +89,16 @@ DATASETS: list[DatasetSpec] = [
         name="daps",
         lang="en",
         urls=[
-            "https://zenodo.org/records/4660670/files/daps.tar.gz?download=1",
+            "https://zenodo.org/records/4660670/files/daps.tar.gz",
         ],
-        fmt="audio",
+        fmt="daps",
     ),
     DatasetSpec(
         name="ears",
         lang="en",
         urls=[
             f"https://github.com/facebookresearch/ears_dataset/releases/download/dataset/p{i:03d}.zip"
-            for i in range(108)
+            for i in range(1, 108)
         ],
         fmt="audio",
         single_speaker=False,
@@ -109,13 +109,13 @@ DATASETS: list[DatasetSpec] = [
         urls=[
             "https://www2.spsc.tugraz.at/databases/PTDB-TUG/SPEECH_DATA_ZIPPED.zip",
         ],
-        fmt="audio",
+        fmt="ptdb_tug",
     ),
     DatasetSpec(
         name="ravdess",
         lang="en",
         urls=[
-            "https://zenodo.org/record/1188976/files/Audio_Speech_Actors_01-24.zip",
+            "https://zenodo.org/records/1188976/files/Audio_Speech_Actors_01-24.zip",
         ],
         fmt="audio",
     ),
@@ -130,8 +130,11 @@ DATASETS: list[DatasetSpec] = [
     DatasetSpec(
         name="att_hack",
         lang="fr",
-        urls=["https://www.openslr.org/resources/88/att-hack.tar.gz"],
-        fmt="audio",
+        urls=[
+            "https://www.openslr.org/resources/88/txt.tgz",
+            "https://www.openslr.org/resources/88/wav.tgz",
+        ],
+        fmt="att_hack",
     ),
     # ── Japanese ──────────────────────────────────────────────────────────────
     DatasetSpec(
@@ -183,153 +186,180 @@ DATASETS: list[DatasetSpec] = [
     ),
     # ── SLR 61-80 (Google crowdsourced high-quality multilingual) ─────────────
     DatasetSpec(
-        name="slr61",  # Javanese (larger)
-        lang="jv",
+        name="slr61",  # Argentinian Spanish
+        lang="es",
         urls=[
-            "https://www.openslr.org/resources/61/jv_id_female.zip",
-            "https://www.openslr.org/resources/61/jv_id_male.zip",
+            "https://www.openslr.org/resources/61/es_ar_female.zip",
+            "https://www.openslr.org/resources/61/es_ar_male.zip",
         ],
         fmt="openslr_tts",
     ),
     DatasetSpec(
-        name="slr63",  # Nepali
-        lang="ne",
-        urls=["https://www.openslr.org/resources/63/ne_np_female.zip"],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr64",  # Sundanese
-        lang="su",
-        urls=[
-            "https://www.openslr.org/resources/64/su_id_female.zip",
-            "https://www.openslr.org/resources/64/su_id_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr65",  # Catalan
-        lang="ca",
-        urls=[
-            "https://www.openslr.org/resources/65/ca_es_female.zip",
-            "https://www.openslr.org/resources/65/ca_es_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr66",  # Kazakh
-        lang="kk",
-        urls=[
-            "https://www.openslr.org/resources/66/kk_kz_female.zip",
-            "https://www.openslr.org/resources/66/kk_kz_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr69",  # Bengali
-        lang="bn",
-        urls=[
-            "https://www.openslr.org/resources/69/bn_bd_female.zip",
-            "https://www.openslr.org/resources/69/bn_bd_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr70",  # Javanese 10k
-        lang="jv",
-        urls=[
-            "https://www.openslr.org/resources/70/jv_id_female.zip",
-            "https://www.openslr.org/resources/70/jv_id_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr71",  # Khmer
-        lang="km",
-        urls=["https://www.openslr.org/resources/71/km_kh_male.zip"],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr72",  # Luganda
-        lang="lg",
-        urls=[
-            "https://www.openslr.org/resources/72/lg_ug_female.zip",
-            "https://www.openslr.org/resources/72/lg_ug_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr73",  # Malayalam
+        name="slr63",  # Malayalam
         lang="ml",
         urls=[
-            "https://www.openslr.org/resources/73/ml_in_female.zip",
-            "https://www.openslr.org/resources/73/ml_in_male.zip",
+            "https://www.openslr.org/resources/63/ml_in_female.zip",
+            "https://www.openslr.org/resources/63/ml_in_male.zip",
         ],
         fmt="openslr_tts",
     ),
     DatasetSpec(
-        name="slr74",  # Marathi
+        name="slr64",  # Marathi
         lang="mr",
-        urls=["https://www.openslr.org/resources/74/mr_in_female.zip"],
+        urls=[
+            "https://www.openslr.org/resources/64/mr_in_female.zip",
+        ],
         fmt="openslr_tts",
     ),
     DatasetSpec(
-        name="slr75",  # Burmese / Myanmar
-        lang="my",
-        urls=["https://www.openslr.org/resources/75/my_mm_female.zip"],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr76",  # Odia
-        lang="or",
-        urls=["https://www.openslr.org/resources/76/or_in_female.zip"],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr77",  # Tamil
+        name="slr65",  # Tamil
         lang="ta",
         urls=[
-            "https://www.openslr.org/resources/77/ta_in_female.zip",
-            "https://www.openslr.org/resources/77/ta_in_male.zip",
+            "https://www.openslr.org/resources/65/ta_in_female.zip",
+            "https://www.openslr.org/resources/65/ta_in_male.zip",
         ],
         fmt="openslr_tts",
     ),
     DatasetSpec(
-        name="slr78",  # Telugu
+        name="slr66",  # Telugu
         lang="te",
         urls=[
-            "https://www.openslr.org/resources/78/te_in_female.zip",
-            "https://www.openslr.org/resources/78/te_in_male.zip",
+            "https://www.openslr.org/resources/66/te_in_female.zip",
+            "https://www.openslr.org/resources/66/te_in_male.zip",
         ],
         fmt="openslr_tts",
     ),
     DatasetSpec(
-        name="slr79",  # Tonga
-        lang="to",
-        urls=["https://www.openslr.org/resources/79/to_to_female.zip"],
+        name="slr69",  # Catalan
+        lang="ca",
+        urls=[
+            "https://www.openslr.org/resources/69/ca_es_female.zip",
+            "https://www.openslr.org/resources/69/ca_es_male.zip",
+        ],
         fmt="openslr_tts",
     ),
     DatasetSpec(
-        name="slr80",  # Yoruba
+        name="slr70",  # Nigerian English
+        lang="en",
+        urls=[
+            "https://www.openslr.org/resources/70/en_ng_female.zip",
+            "https://www.openslr.org/resources/70/en_ng_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr71",  # Chilean Spanish
+        lang="es",
+        urls=[
+            "https://www.openslr.org/resources/71/es_cl_female.zip",
+            "https://www.openslr.org/resources/71/es_cl_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr72",  # Colombian Spanish
+        lang="es",
+        urls=[
+            "https://www.openslr.org/resources/72/es_co_female.zip",
+            "https://www.openslr.org/resources/72/es_co_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr73",  # Peruvian Spanish
+        lang="es",
+        urls=[
+            "https://www.openslr.org/resources/73/es_pe_female.zip",
+            "https://www.openslr.org/resources/73/es_pe_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr74",  # Puerto Rico Spanish
+        lang="es",
+        urls=[
+            "https://www.openslr.org/resources/74/es_pr_female.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr75",  # Venezuelan Spanish
+        lang="es",
+        urls=[
+            "https://www.openslr.org/resources/75/es_ve_female.zip",
+            "https://www.openslr.org/resources/75/es_ve_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr76",  # Basque
+        lang="eu",
+        urls=[
+            "https://www.openslr.org/resources/76/eu_es_female.zip",
+            "https://www.openslr.org/resources/76/eu_es_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr77",  # Galician
+        lang="gl",
+        urls=[
+            "https://www.openslr.org/resources/77/gl_es_female.zip",
+            "https://www.openslr.org/resources/77/gl_es_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr78",  # Gujarati
+        lang="gu",
+        urls=[
+            "https://www.openslr.org/resources/78/gu_in_female.zip",
+            "https://www.openslr.org/resources/78/gu_in_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr79",  # Kannada
+        lang="kn",
+        urls=[
+            "https://www.openslr.org/resources/79/kn_in_female.zip",
+            "https://www.openslr.org/resources/79/kn_in_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr80",  # Burmese
+        lang="my",
+        urls=[
+            "https://www.openslr.org/resources/80/my_mm_female.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    # ── English dialects and Yoruba ────────────────────────────────────────────────────────────
+    DatasetSpec(
+        name="slr83",  # UK and Ireland English Dialect
+        lang="en",
+        urls=[
+            "https://www.openslr.org/resources/83/irish_english_male.zip",
+            "https://www.openslr.org/resources/83/midlands_english_female.zip",
+            "https://www.openslr.org/resources/83/midlands_english_male.zip",
+            "https://www.openslr.org/resources/83/northern_english_female.zip",
+            "https://www.openslr.org/resources/83/northern_english_male.zip",
+            "https://www.openslr.org/resources/83/scottish_english_female.zip",
+            "https://www.openslr.org/resources/83/scottish_english_male.zip",
+            "https://www.openslr.org/resources/83/southern_english_female.zip",
+            "https://www.openslr.org/resources/83/southern_english_male.zip",
+            "https://www.openslr.org/resources/83/welsh_english_female.zip",
+            "https://www.openslr.org/resources/83/welsh_english_male.zip",
+        ],
+        fmt="openslr_tts",
+    ),
+    DatasetSpec(
+        name="slr86",  # Yoruba
         lang="yo",
         urls=[
-            "https://www.openslr.org/resources/80/yo_ng_female.zip",
-            "https://www.openslr.org/resources/80/yo_ng_male.zip",
-        ],
-        fmt="openslr_tts",
-    ),
-    # ── Portuguese ────────────────────────────────────────────────────────────
-    DatasetSpec(
-        name="slr83",  # Crowdsourced Brazilian Portuguese
-        lang="pt",
-        urls=["https://www.openslr.org/resources/83/crowdsourced_pt_br.zip"],
-        fmt="openslr_tts",
-    ),
-    DatasetSpec(
-        name="slr86",  # Multilingual-TEDx Portuguese (pt-BR)
-        lang="pt",
-        urls=[
-            "https://www.openslr.org/resources/86/ptbr_stt_all_female.zip",
-            "https://www.openslr.org/resources/86/ptbr_stt_all_male.zip",
+            "https://www.openslr.org/resources/86/yo_ng_female.zip",
+            "https://www.openslr.org/resources/86/yo_ng_male.zip",
         ],
         fmt="openslr_tts",
     ),
@@ -349,26 +379,14 @@ def _download_file(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     _LOG.info("  downloading %s → %s", url, dest.name)
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req) as resp, open(tmp, "wb") as fh:
-            total = int(resp.headers.get("Content-Length", 0))
-            downloaded = 0
-            block = 1 << 20  # 1 MiB
-            while True:
-                chunk = resp.read(block)
-                if not chunk:
-                    break
-                fh.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    pct = 100 * downloaded // total
-                    print(f"\r    {pct:3d}%  {downloaded >> 20} / {total >> 20} MiB", end="", flush=True)
-        print()
+    cmd = ["aria2c", url, "--user-agent", "Chrome", "-o", tmp.as_posix()]
+    result = subprocess.run(cmd)
+
+    if result.returncode == 0:
         tmp.rename(dest)
-    except Exception as exc:
+    else:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"Download failed: {url}") from exc
+        raise RuntimeError(f"Download failed: {url}")
 
 
 def _extract(archive: Path, dest_dir: Path) -> None:
@@ -475,7 +493,7 @@ def convert_libriTTS(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Con
 
     # Each split becomes a separate ljspeech-style directory
     for txt_file in sorted(raw_dir.rglob("*.normalized.txt")):
-        wav = txt_file.with_suffix(".wav")
+        wav = Path(txt_file.as_posix().replace(".normalized", "")).with_suffix(".wav")
         if not wav.exists():
             continue
 
@@ -533,6 +551,138 @@ def convert_vctk(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Convert
 
     if has_text:
         meta_path = staging_dir / "metadata.csv"
+        flacs_out = staging_dir / "flacs"
+        flacs_out.mkdir(exist_ok=True)
+        written = 0
+        with open(meta_path, "w", encoding="utf-8") as mf:
+            for speaker_dir in sorted(wav_root.iterdir()):
+                if not speaker_dir.is_dir():
+                    continue
+                for flac in sorted(speaker_dir.glob("*.flac")):
+                    txt_path = txt_root / speaker_dir.name / flac.with_suffix(".txt").name
+                    if not txt_path.exists():
+                        continue
+                    text = txt_path.read_text(encoding="utf-8").strip()
+                    dest = flacs_out / f"{flac.name}"
+                    if not dest.exists():
+                        shutil.copy2(flac, dest)
+                    mf.write(f"{flac.stem}|{speaker_dir.name}|{text}\n")
+                    written += 1
+        _LOG.info("  %d VCTK utterances staged (with text)", written)
+        return [(staging_dir, "ljspeech", [])]
+
+    # Audio-only fallback: use wav_root directly
+    return [(wav_root, "audio", [])]
+
+
+# ── DAPS ────────────────────────────────────────────────────────────────────────────
+# Layout:
+#   DAPS/
+#       daps/{input}/*.wav
+
+def convert_daps(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> ConvertResult:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    # Check for wav48 (48kHz) or wav16 (16kHz); prefer 48kHz
+    wav_root = _find_first(raw_dir, "daps")
+    if not wav_root or not wav_root.is_dir():
+        raise ValueError("Folder not found.")
+
+    # txt transcripts (optional)
+    txt_root: Path | None = None
+    txt_dir = _find_first(raw_dir, "scripts")
+    if txt_dir and txt_dir.is_dir():
+        txt_root = txt_dir
+    else:
+        raise ValueError("Folder not found.")
+
+    meta_path = staging_dir / "metadata.csv"
+    wavs_out = staging_dir / "wavs"
+    wavs_out.mkdir(exist_ok=True)
+
+    written = 0
+    with open(meta_path, "w", encoding="utf-8") as mf:
+        for wav in sorted(wav_root.glob("**/*.wav")):
+            wav_parts = wav.stem.split("_")
+            speaker_id = wav_parts[0]
+            txt_src = wav_parts[1]
+            txt_file = txt_root / f"{txt_src}.txt"
+            text = txt_file.read_text(encoding="utf-8")
+            dest = wavs_out / f"{wav.name}"
+            if not dest.exists():
+                shutil.copy2(wav, dest)
+                mf.write(f"{wav.stem}|{speaker_id}|{text}\n")
+                written += 1
+        _LOG.info("  %d DAPS utterances staged (with text)", written)
+        return [(staging_dir, "ljspeech", [])]
+
+    # Audio-only fallback: use wav_root directly
+    return [(wav_root, "audio", [])]
+
+
+# ── PTDB_TUG ──────────────────────────────────────────────────────────────────────
+# Layout:
+#   PTDB_TUG/
+#       speech_data/{male, female}/{input}/{speaker_id}/*.wav
+
+def convert_ptdb_tug(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> ConvertResult:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    # Check for wav48 (48kHz) or wav16 (16kHz); prefer 48kHz
+    wav_root = _find_first(raw_dir, "speech_data")
+    if not wav_root or not wav_root.is_dir():
+        raise ValueError("Folder not found.")
+
+    meta_path = staging_dir / "metadata.csv"
+    wavs_out = staging_dir / "wavs"
+    wavs_out.mkdir(exist_ok=True)
+    written = 0
+
+    with open(meta_path, "w", encoding="utf-8") as mf:
+        for wav in sorted(wav_root.glob("**/*.wav")):
+            speaker_dir = wav.parent
+            dest = wavs_out / f"{wav.name}"
+            if not dest.exists():
+                shutil.copy2(wav, dest)
+            mf.write(f"{wav.stem}|{speaker_dir.name}|\n")
+            written += 1
+        _LOG.info("  %d PTDB_TUG utterances staged (with text)", written)
+        return [(staging_dir, "ljspeech", [])]
+
+    # Audio-only fallback: use wav_root directly
+    return [(wav_root, "audio", [])]
+
+
+# ── ATT HACK ──────────────────────────────────────────────────────────────────────
+# Layout:
+#   ATT_HACK/
+#       wav/{speaker_id}/*.wav
+#       txt/{speaker_id}/*.txt  (optional)
+
+def convert_att_hack(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> ConvertResult:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+    # Check for wav48 (48kHz) or wav16 (16kHz); prefer 48kHz
+    for wav_root_name in ("wav16", "wav"):
+        wav_root = _find_first(raw_dir, wav_root_name)
+        if wav_root and wav_root.is_dir():
+            break
+    else:
+        # Fall back: treat whole dir as audio
+        return [(raw_dir, "audio", [])]
+
+    # txt transcripts (optional)
+    txt_root: Path | None = None
+    for txt_root_name in ("txt",):
+        cand = _find_first(raw_dir, txt_root_name)
+        if cand and cand.is_dir():
+            txt_root = cand
+            break
+
+    has_text = txt_root is not None
+
+    if has_text:
+        meta_path = staging_dir / "metadata.csv"
         wavs_out = staging_dir / "wavs"
         wavs_out.mkdir(exist_ok=True)
         written = 0
@@ -545,16 +695,17 @@ def convert_vctk(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Convert
                     if not txt_path.exists():
                         continue
                     text = txt_path.read_text(encoding="utf-8").strip()
-                    dest = wavs_out / f"{speaker_dir.name}_{wav.name}"
+                    dest = wavs_out / f"{wav.name}"
                     if not dest.exists():
                         shutil.copy2(wav, dest)
-                    mf.write(f"{speaker_dir.name}_{wav.stem}|{speaker_dir.name}|{text}\n")
+                    mf.write(f"{wav.stem}|{speaker_dir.name}|{text}\n")
                     written += 1
-        _LOG.info("  %d VCTK utterances staged (with text)", written)
+        _LOG.info("  %d ATT HACK utterances staged (with text)", written)
         return [(staging_dir, "ljspeech", [])]
 
     # Audio-only fallback: use wav_root directly
     return [(wav_root, "audio", [])]
+
 
 
 # ── Hi-Fi TTS ─────────────────────────────────────────────────────────────────
@@ -567,36 +718,38 @@ def convert_hifi_tts(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Con
     staging_dir.mkdir(parents=True, exist_ok=True)
     results: ConvertResult = []
 
-    for manifest_json in sorted(raw_dir.glob("*.json")):
+    for manifest_json in sorted(raw_dir.glob("**/*.json")):
         try:
-            entries = json.loads(manifest_json.read_text(encoding="utf-8"))
+            entries = list(map(json.loads, manifest_json.read_text(encoding="utf-8").splitlines()))
         except json.JSONDecodeError:
             continue
 
         if not isinstance(entries, list):
             continue
 
-        speaker_id = manifest_json.stem
-        speaker_dir = staging_dir / speaker_id
-        speaker_dir.mkdir(exist_ok=True)
-        wavs_dir = speaker_dir / "wavs"
-        wavs_dir.mkdir(exist_ok=True)
+        manifest_parts = manifest_json.stem.split("_")
+        speaker_id = manifest_parts[0]
+        split_id = manifest_parts[3]
+        speaker_dir = staging_dir / speaker_id / split_id
+        speaker_dir.mkdir(parents=True, exist_ok=True)
+        flacs_dir = speaker_dir / "flacs"
+        flacs_dir.mkdir(exist_ok=True)
         meta_path = speaker_dir / "metadata.csv"
 
         written = 0
         with open(meta_path, "w", encoding="utf-8") as mf:
             for entry in entries:
-                rel_audio = entry.get("audio") or entry.get("audio_file")
+                rel_audio = entry.get("audio") or entry.get("audio_filepath")
                 text = entry.get("text", "")
                 if not rel_audio:
                     continue
-                wav_src = raw_dir / rel_audio
-                if not wav_src.exists():
+                flac_src = manifest_json.parent / rel_audio
+                if not flac_src.exists():
                     continue
-                dest = wavs_dir / wav_src.name
+                dest = flacs_dir / flac_src.name
                 if not dest.exists():
-                    shutil.copy2(wav_src, dest)
-                mf.write(f"{wav_src.stem}|{text}\n")
+                    shutil.copy2(flac_src, dest)
+                mf.write(f"{flac_src.stem}|{text}\n")
                 written += 1
 
         if written:
@@ -686,6 +839,9 @@ _CONVERTERS: dict[str, Callable] = {
     "openslr_tts": convert_openslr_tts,
     "libriTTS": convert_libriTTS,
     "vctk": convert_vctk,
+    "att_hack": convert_att_hack,
+    "daps": convert_daps,
+    "ptdb_tug": convert_ptdb_tug,
     "hifi_tts": convert_hifi_tts,
     "aishell3": convert_aishell3,
     "audio": convert_audio,
@@ -751,7 +907,7 @@ def process_dataset(
     # ── Download ──────────────────────────────────────────────────────────────
     if not skip_download:
         for url in spec.urls:
-            filename = url.split("/")[-1]
+            filename = url.split("/")[-1].split("?")[0]
             archive_path = raw_dir / filename
             try:
                 _download_file(url, archive_path)
