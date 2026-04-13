@@ -395,6 +395,16 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             model_sr=sample_rate,
             slm_sr=slm_sr,
         )
+        # WavLM is a large frozen model (~376MB). Keep it on CPU when the SLM
+        # loss is disabled so it doesn't waste GPU memory the entire run.
+        if c_slm == 0:
+            self.wavlm_loss.cpu()
+        # Discriminators are only needed for adversarial training. Offload them
+        # to CPU when both c_gen and c_dsc are zero to free GPU memory.
+        if c_gen == 0 and c_dsc == 0:
+            self.mpd.cpu()
+            self.msd.cpu()
+            self.wd.cpu()
         self.mcd = MelCepstralDistortion(sample_rate=sample_rate)
         # Generation group
         self.gen_group = nn.ModuleList(
@@ -452,6 +462,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         x_speech = x_speech[..., :T_align].float()
         x_speech_hat = x_speech_hat[..., :T_align].float()
 
+        use_adv = self._hp.c_gen > 0 or self._hp.c_dsc > 0
         use_slm = self._hp.c_slm > 0
         with torch.no_grad():
             x_speech_embed = self.wavlm_loss.encode(x_speech.detach()) if use_slm else []
@@ -475,10 +486,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 if use_slm
                 else torch.tensor(0.0, device=self.device)
             )
-            # Generator loss
-            loss_gen = self.generator_loss(
-                x_speech.detach(), x_speech_hat
-            ).mean()
+            # Generator loss (skipped when adversarial training is disabled)
+            loss_gen = (
+                self.generator_loss(x_speech.detach(), x_speech_hat).mean()
+                if use_adv
+                else torch.tensor(0.0, device=self.device)
+            )
             # Total generation loss
             loss_gen_all = (
                 self._hp.c_gen * loss_gen
@@ -560,13 +573,22 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         optimizer_g.zero_grad()
         self.untoggle_optimizer(optimizer_g)
 
-        self.toggle_optimizer(optimizer_d)
-        loss_dsc = self.training_step_d(batch)
-        self.manual_backward(loss_dsc)
-        self.clip_gradients(optimizer_d, gradient_clip_val=self._hp.grad_clip)  # type: ignore[arg-type]
-        optimizer_d.step()
-        optimizer_d.zero_grad()
-        self.untoggle_optimizer(optimizer_d)
+        if self._hp.c_gen > 0 or self._hp.c_dsc > 0:
+            self.toggle_optimizer(optimizer_d)
+            loss_dsc = self.training_step_d(batch)
+            self.manual_backward(loss_dsc)
+            self.clip_gradients(optimizer_d, gradient_clip_val=self._hp.grad_clip)  # type: ignore[arg-type]
+            optimizer_d.step()
+            optimizer_d.zero_grad()
+            self.untoggle_optimizer(optimizer_d)
+        else:
+            # Adversarial training disabled — clear cross-step state that training_step_d
+            # would normally consume, to avoid stale tensors accumulating.
+            self._x_speech_hat = None
+            self._x_latent_hat = None
+            self._x_speech_embed = None
+            self._x_speech_hat_embed = None
+            self._x_speech_trimmed = None
 
     def on_train_epoch_end(self: SpeechAutoencoderModel) -> None:
         for scheduler in self.lr_schedulers():  # type: ignore[union-attr]
@@ -623,7 +645,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
     ]:
         optimizers = [
             torch.optim.AdamW(
-                [p for p in group.parameters() if p.requires_grad],
+                [p for p in group.parameters() if p.requires_grad and p.is_cuda],
                 lr=self._hp.learning_rate,
                 betas=self._hp.betas,
                 eps=self._hp.eps,

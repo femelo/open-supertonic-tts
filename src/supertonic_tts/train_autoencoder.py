@@ -21,7 +21,11 @@ from pathlib import Path
 import torch
 import torch._inductor.config as config
 import lightning
-from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
+from lightning.pytorch.callbacks import (
+    LearningRateMonitor,
+    ModelCheckpoint,
+    RichProgressBar,
+)
 from lightning.pytorch.loggers import WandbLogger
 
 from supertonic_tts.data.dataset import UtteranceDataModule
@@ -32,6 +36,53 @@ config.triton.cudagraph_skip_dynamic_graphs = True
 
 
 _LOGGER = logging.getLogger("supertonic_tts.train_autoencoder")
+
+
+class TerminalMetricsCallback(lightning.Callback):
+    """Prints a compact metrics summary to the terminal every N training steps."""
+
+    _KEYS = (
+        "loss_gen_all",
+        "loss_mel",
+        "loss_gen",
+        "loss_dsc",
+        "loss_slm",
+        "val_mel_loss",
+        "val_mcd",
+    )
+
+    def __init__(self, log_every_n_steps: int = 200) -> None:
+        self.log_every_n_steps = log_every_n_steps
+
+    def on_train_batch_end(
+        self,
+        trainer: lightning.Trainer,
+        pl_module: lightning.LightningModule,
+        outputs: object,
+        batch: object,
+        batch_idx: int,
+    ) -> None:
+        if (trainer.global_step + 1) % self.log_every_n_steps != 0:
+            return
+        metrics = trainer.callback_metrics
+        parts = [f"epoch={trainer.current_epoch}  step={trainer.global_step + 1}"]
+        for key in self._KEYS:
+            if key in metrics:
+                parts.append(f"{key}={metrics[key]:.4f}")
+        _LOGGER.info("  |  ".join(parts))
+
+    def on_validation_epoch_end(
+        self,
+        trainer: lightning.Trainer,
+        pl_module: lightning.LightningModule,
+    ) -> None:
+        metrics = trainer.callback_metrics
+        parts = [f"[val] epoch={trainer.current_epoch}"]
+        for key in self._KEYS:
+            if key in metrics:
+                parts.append(f"{key}={metrics[key]:.4f}")
+        if len(parts) > 1:
+            _LOGGER.info("  |  ".join(parts))
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -243,6 +294,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="WandB project name (omit to disable WandB)",
     )
     log.add_argument("--wandb-run-name", default=None)
+    log.add_argument(
+        "--terminal-log-every",
+        type=int,
+        default=200,
+        metavar="N",
+        help="Print a metrics summary to the terminal every N training steps",
+    )
     log.add_argument("--debug", action="store_true")
 
     return parser
@@ -322,7 +380,8 @@ def main() -> None:
         save_last=True,
     )
     lr_monitor = LearningRateMonitor(logging_interval="epoch")
-    callbacks = [checkpoint_callback, lr_monitor]
+    terminal_logger = TerminalMetricsCallback(log_every_n_steps=args.terminal_log_every)
+    callbacks = [checkpoint_callback, lr_monitor, terminal_logger, RichProgressBar()]
 
     # ---------------------------------------------------------------- logger
     logger: lightning.pytorch.loggers.Logger | bool  # type: ignore[name-defined]
