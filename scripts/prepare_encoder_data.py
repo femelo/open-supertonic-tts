@@ -998,6 +998,11 @@ def main() -> None:
         help="Skip downloading; assume archives are already in <data-dir>/raw/",
     )
     parser.add_argument(
+        "--skip-processing",
+        action="store_true",
+        help="Skip processing; assume archives are already in <data-dir>/processed/",
+    )
+    parser.add_argument(
         "--max-workers",
         type=int,
         default=max(1, (os.cpu_count() or 4) - 2),
@@ -1029,20 +1034,23 @@ def main() -> None:
     all_jsonl: list[Path] = []
     failed: list[str] = []
 
-    for spec in specs:
-        try:
-            paths = process_dataset(
-                spec,
-                args.data_dir,
-                args.skip_download,
-                args.max_workers,
-            )
-            all_jsonl.extend(paths)
-            if not paths:
+    if args.skip_processing:
+        all_jsonl = list((args.data_dir / "processed").rglob("**/dataset.jsonl"))
+    else:
+        for spec in specs:
+            try:
+                paths = process_dataset(
+                    spec,
+                    args.data_dir,
+                    args.skip_download,
+                    args.max_workers,
+                )
+                all_jsonl.extend(paths)
+                if not paths:
+                    failed.append(spec.name)
+            except Exception:
+                _LOG.exception("Unhandled error processing %s", spec.name)
                 failed.append(spec.name)
-        except Exception:
-            _LOG.exception("Unhandled error processing %s", spec.name)
-            failed.append(spec.name)
 
     if failed:
         _LOG.warning("The following datasets were skipped or failed: %s", ", ".join(failed))
