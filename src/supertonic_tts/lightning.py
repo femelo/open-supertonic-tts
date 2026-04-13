@@ -423,6 +423,20 @@ class SpeechAutoencoderModel(lightning.LightningModule):
     def _hp(self) -> _AutoencoderHparams:
         return cast(_AutoencoderHparams, self.hparams)
 
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Strip the ``_orig_mod.`` prefix that torch.compile adds to state dict keys.
+
+        Checkpoints saved from a compiled model cannot be loaded into an
+        uncompiled one (or vice-versa) without this fixup.
+        Keys go from e.g. ``encoder._orig_mod.conv.weight``
+                       to  ``encoder.conv.weight``.
+        """
+        sd = checkpoint["state_dict"]
+        if any("._orig_mod." in k for k in sd):
+            checkpoint["state_dict"] = {
+                k.replace("._orig_mod.", "."): v for k, v in sd.items()
+            }
+
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
         """Replace the decoder with weights loaded from an ONNX file.
 
