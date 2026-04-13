@@ -36,6 +36,7 @@ class Utterance:
     token_sequence: list[int] | None = None
     text: str | None = None
     speaker_id: int | None = None
+    lang: str = "unk"
 
 
 @dataclass
@@ -45,6 +46,7 @@ class TensorfiedUtterance:
     token_sequence: Tensor | None = None
     text: str | None = None
     speaker_id: Tensor | None = None
+    lang: str = "unk"
 
     @property
     def spect_length(self) -> int:
@@ -62,6 +64,7 @@ class Batch:
     token_seq_mask: Tensor | None = None
     latent_sequence: Tensor | None = None
     latent_seq_length: Tensor | None = None
+    langs: list[str] | None = None
 
 
 class UtteranceDataset(Dataset):
@@ -96,6 +99,7 @@ class UtteranceDataset(Dataset):
             speaker_id=Tensor([utt.speaker_id]).to(torch.int64)
             if utt.speaker_id is not None
             else None,
+            lang=utt.lang,
         )
 
     def __iter__(self: UtteranceDataset) -> Iterator[TensorfiedUtterance]:
@@ -151,6 +155,7 @@ class UtteranceDataset(Dataset):
             token_sequence=token_sequence,
             text=text,
             speaker_id=utt_dict.get("speaker_id"),
+            lang=lang,
         )
 
 
@@ -239,6 +244,7 @@ class UtteranceCollate:
         sorted_utterances = sorted(
             utterances, key=lambda u: u.spectrogram.size(1), reverse=True
         )
+        langs = [utt.lang for utt in sorted_utterances]
 
         for utt_idx, utt in enumerate(sorted_utterances):
             spect_len = utt.spectrogram.size(1)
@@ -275,6 +281,7 @@ class UtteranceCollate:
             token_seq_mask=token_seq_mask,
             latent_sequence=latent_sequence,
             latent_seq_length=latent_seq_length,
+            langs=langs,
         )
 
 
@@ -289,9 +296,11 @@ class UtteranceDataModule(lightning.LightningDataModule):
         num_workers: int = 2,
         encoder_path: str | None = None,
         max_spect_length: int | None = None,
+        val_dataset_paths: list[str | Path] | None = None,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths
+        self.val_dataset_paths = val_dataset_paths
         self.validation_split = validation_split
         self.num_test_examples = num_test_examples
         self.max_seq_length = max_seq_length
@@ -316,18 +325,36 @@ class UtteranceDataModule(lightning.LightningDataModule):
             _LOGGER.debug("No dataset to load")
             return
 
-        full_dataset = UtteranceDataset(
-            self.dataset_paths, max_seq_length=self.max_seq_length
-        )
-        valid_set_size = int(len(full_dataset) * self.validation_split)
-        train_set_size = len(full_dataset) - valid_set_size - self.num_test_examples
+        if self.val_dataset_paths:
+            # Pre-split mode: training and validation come from separate files.
+            # A small test set is carved out of the validation data so that the
+            # test_dataloader always has something to return.
+            train_ds = UtteranceDataset(
+                self.dataset_paths, max_seq_length=self.max_seq_length
+            )
+            full_val = UtteranceDataset(
+                self.val_dataset_paths, max_seq_length=self.max_seq_length
+            )
+            n_test = min(self.num_test_examples, len(full_val))
+            n_val  = len(full_val) - n_test
+            valid_ds, test_ds = random_split(full_val, [n_val, n_test])
+            self._datasets["training"]  = train_ds
+            self._datasets["validation"] = valid_ds
+            self._datasets["testing"]    = test_ds
+        else:
+            # Legacy mode: carve validation and test out of the single dataset.
+            full_dataset = UtteranceDataset(
+                self.dataset_paths, max_seq_length=self.max_seq_length
+            )
+            valid_set_size = int(len(full_dataset) * self.validation_split)
+            train_set_size = len(full_dataset) - valid_set_size - self.num_test_examples
 
-        train_ds, test_ds, valid_ds = random_split(
-            full_dataset, [train_set_size, self.num_test_examples, valid_set_size]
-        )
-        self._datasets["training"] = train_ds
-        self._datasets["testing"] = test_ds
-        self._datasets["validation"] = valid_ds
+            train_ds, test_ds, valid_ds = random_split(
+                full_dataset, [train_set_size, self.num_test_examples, valid_set_size]
+            )
+            self._datasets["training"]  = train_ds
+            self._datasets["testing"]   = test_ds
+            self._datasets["validation"] = valid_ds
 
     def train_dataloader(self: UtteranceDataModule) -> DataLoader:
         return DataLoader(

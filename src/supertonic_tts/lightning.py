@@ -1,4 +1,5 @@
 from __future__ import annotations
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Sequence, cast
 import lightning
@@ -57,6 +58,7 @@ class _AutoencoderHparams:
     betas: tuple[float, float]
     eps: float
     lr_decay: float
+    val_per_language: bool
 
 
 class SupertonicModel(lightning.LightningModule):
@@ -337,6 +339,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         eps: float = 1e-9,
         lr_decay: float = 0.999875,
         grad_clip: float = 1.0,
+        # validation
+        val_per_language: bool = False,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -557,6 +561,18 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         for scheduler in self.lr_schedulers():  # type: ignore[union-attr]
             scheduler.step()
 
+    def _val_metrics(
+        self: SpeechAutoencoderModel,
+        x_speech: torch.Tensor,
+        x_speech_hat: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return (mel_loss, mcd) for a (sub-)batch of aligned waveforms."""
+        loss_mel = self.stft_loss(
+            x_speech.squeeze(1), x_speech_hat.squeeze(1)
+        ).mean()
+        mcd = self.mcd(x_speech, x_speech_hat)
+        return loss_mel, mcd
+
     def validation_step(
         self: SpeechAutoencoderModel, batch: Batch, batch_idx: int
     ) -> None:
@@ -572,13 +588,22 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         x_speech     = x_speech[..., :T_align].float()
         x_speech_hat = x_speech_hat[..., :T_align].float()
 
-        loss_mel = self.stft_loss(
-            x_speech.squeeze(1), x_speech_hat.squeeze(1)
-        ).mean()
-        mcd = self.mcd(x_speech, x_speech_hat)
-
+        loss_mel, mcd = self._val_metrics(x_speech, x_speech_hat)
         self.log("val_mel_loss", loss_mel, prog_bar=True, sync_dist=True)
         self.log("val_mcd",      mcd,      prog_bar=True, sync_dist=True)
+
+        if self._hp.val_per_language and batch.langs:
+            lang_indices: dict[str, list[int]] = defaultdict(list)
+            for i, lang in enumerate(batch.langs):
+                lang_indices[lang].append(i)
+
+            for lang, idxs in lang_indices.items():
+                idx_t = torch.tensor(idxs, device=x_speech.device)
+                lang_mel, lang_mcd = self._val_metrics(
+                    x_speech[idx_t], x_speech_hat[idx_t]
+                )
+                self.log(f"val_mel_loss/{lang}", lang_mel, sync_dist=True)
+                self.log(f"val_mcd/{lang}",      lang_mcd, sync_dist=True)
 
     def configure_optimizers(
         self: SpeechAutoencoderModel,

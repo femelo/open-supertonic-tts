@@ -43,7 +43,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         nargs="+",
         required=True,
-        help="Path(s) to dataset.jsonl file(s) produced by the preprocessor",
+        help="Path(s) to training dataset.jsonl file(s) produced by the preprocessor",
+    )
+    data.add_argument(
+        "--val-dataset",
+        dest="val_dataset_paths",
+        metavar="PATH",
+        nargs="+",
+        default=None,
+        help="Path(s) to pre-split validation dataset.jsonl file(s). "
+             "When provided, --validation-split is ignored and no utterances are "
+             "held out from the training set.",
     )
     data.add_argument(
         "--validation-split",
@@ -192,6 +202,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # ----------------------------------------------------------- logging
     log = parser.add_argument_group("logging")
     log.add_argument(
+        "--val-per-language",
+        action="store_true",
+        default=False,
+        help="Log val_mcd/{lang} and val_mel_loss/{lang} curves in addition to "
+             "the aggregated metrics. Requires --val-dataset to be effective.",
+    )
+    log.add_argument(
         "--wandb-project",
         default=None,
         help="WandB project name (omit to disable WandB)",
@@ -234,6 +251,7 @@ def main() -> None:
         # not from pre-encoded latents.
         encoder_path=None,
         max_spect_length=args.max_spect_length,
+        val_dataset_paths=args.val_dataset_paths,
     )
     # Override the default segment_size if the user specified one
     data_module.collate_fn.segment_size = args.segment_size
@@ -259,6 +277,7 @@ def main() -> None:
         learning_rate=args.learning_rate,
         lr_decay=args.lr_decay,
         grad_clip=args.grad_clip,
+        val_per_language=args.val_per_language,
     )
 
     # --------------------------------------------------------------- callbacks
