@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 from typing import Callable
 import torch
 from torch import nn
@@ -222,6 +223,69 @@ def kl_loss(
     kl = torch.sum(kl * z_mask)
     l_kl = kl / torch.sum(z_mask)
     return l_kl
+
+
+class MelCepstralDistortion(nn.Module):
+    """Mel Cepstral Distortion (MCD) in dB.
+
+    MCD = (10 / ln 10) * sqrt(2) * mean_over_frames(
+              sqrt( sum_{k=1}^{K} (c_k_ref - c_k_hat)^2 )
+          )
+
+    Cepstral coefficient C_0 (overall energy) is excluded following the
+    standard MCD convention.  The mel spectrogram is computed internally
+    from raw waveforms so that the metric is independent of the training
+    mel filterbank configuration.
+    """
+
+    _SCALE: float = 10.0 / math.log(10) * math.sqrt(2)
+
+    def __init__(
+        self,
+        sample_rate: int,
+        n_mels: int = 80,
+        n_mfcc: int = 24,
+        n_fft: int = 2048,
+        hop_length: int = 512,
+        win_length: int = 2048,
+    ) -> None:
+        super().__init__()
+        self.mel = torchaudio.transforms.MelSpectrogram(
+            sample_rate=sample_rate,
+            n_fft=n_fft,
+            win_length=win_length,
+            hop_length=hop_length,
+            n_mels=n_mels,
+        )
+        # DCT matrix: (n_mels, n_mfcc+1) — we drop column 0 (C_0) after creation
+        dct = torchaudio.functional.create_dct(n_mfcc + 1, n_mels, norm="ortho")
+        # dct shape: (n_mels, n_mfcc+1) → keep columns 1..n_mfcc → (n_mels, n_mfcc)
+        self.register_buffer("dct_mat", dct[:, 1:])  # (n_mels, n_mfcc)
+
+    def forward(self, y: torch.Tensor, y_hat: torch.Tensor) -> torch.Tensor:
+        """Compute mean MCD over the batch.
+
+        Args:
+            y:     (B, 1, T) reference waveform, float32 in [-1, 1]
+            y_hat: (B, 1, T) reconstructed waveform, same shape
+
+        Returns:
+            Scalar MCD in dB.
+        """
+        # (B, n_mels, T_frames)
+        mel_y   = self.mel(y.squeeze(1))
+        mel_hat = self.mel(y_hat.squeeze(1))
+
+        log_mel_y   = torch.log(mel_y.clamp(min=1e-5))
+        log_mel_hat = torch.log(mel_hat.clamp(min=1e-5))
+
+        # (B, n_mfcc, T_frames)  via  (n_mels, n_mfcc)^T × (B, n_mels, T)
+        mc_y   = torch.einsum("mk,bmt->bkt", self.dct_mat, log_mel_y)
+        mc_hat = torch.einsum("mk,bmt->bkt", self.dct_mat, log_mel_hat)
+
+        # per-frame L2 distance, then mean over time and batch
+        mcd = (mc_y - mc_hat).pow(2).sum(dim=1).sqrt().mean()
+        return self._SCALE * mcd
 
 
 class GeneratorLoss(nn.Module):

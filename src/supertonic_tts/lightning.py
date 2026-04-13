@@ -26,6 +26,7 @@ from supertonic_tts.models.modules.discriminators import (
 from supertonic_tts.models.modules.losses import (
     GeneratorLoss,
     DiscriminatorLoss,
+    MelCepstralDistortion,
     WavLMLoss,
     MultiResolutionSTFTLoss,
 )
@@ -387,6 +388,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             model_sr=sample_rate,
             slm_sr=slm_sr,
         )
+        self.mcd = MelCepstralDistortion(sample_rate=sample_rate)
         # Generation group
         self.gen_group = nn.ModuleList(
             [self.encoder, self.decoder, self.mpd, self.msd, self.wd]
@@ -550,6 +552,33 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         optimizer_d.step()
         optimizer_d.zero_grad()
         self.untoggle_optimizer(optimizer_d)
+
+    def on_train_epoch_end(self: SpeechAutoencoderModel) -> None:
+        for scheduler in self.lr_schedulers():  # type: ignore[union-attr]
+            scheduler.step()
+
+    def validation_step(
+        self: SpeechAutoencoderModel, batch: Batch, batch_idx: int
+    ) -> None:
+        x_speech = batch.audio_sequence   # (B, 1, T_audio)
+        x_spect  = batch.spect_sequence   # (B, n_mels, T_spect)
+
+        with torch.no_grad():
+            x_latent_hat = self.encoder(x_spect)
+            x_latent_hat, _ = self.temporal_compressor.compress(x_latent_hat)
+            x_speech_hat = self.decoder(x_latent_hat).unsqueeze(1)
+
+        T_align = min(x_speech_hat.size(-1), x_speech.size(-1))
+        x_speech     = x_speech[..., :T_align].float()
+        x_speech_hat = x_speech_hat[..., :T_align].float()
+
+        loss_mel = self.stft_loss(
+            x_speech.squeeze(1), x_speech_hat.squeeze(1)
+        ).mean()
+        mcd = self.mcd(x_speech, x_speech_hat)
+
+        self.log("val_mel_loss", loss_mel, prog_bar=True, sync_dist=True)
+        self.log("val_mcd",      mcd,      prog_bar=True, sync_dist=True)
 
     def configure_optimizers(
         self: SpeechAutoencoderModel,
