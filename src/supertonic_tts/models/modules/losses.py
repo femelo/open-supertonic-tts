@@ -120,7 +120,7 @@ class MultiResolutionSTFTLoss(nn.Module):
             Tensor: Multi resolution spectral convergence loss value.
             Tensor: Multi resolution log STFT magnitude loss value.
         """
-        sc_loss = torch.tensor(0.0)
+        sc_loss = torch.tensor(0.0, device=y.device)
         for f in self.stft_losses:
             sc_l = f(y, y_hat)
             sc_loss += sc_l
@@ -133,7 +133,7 @@ def feature_loss(
     fmap_r: list[torch.Tensor],
     fmap_g: list[torch.Tensor],
 ) -> torch.Tensor:
-    loss = torch.tensor(0.0)
+    loss = torch.tensor(0.0, device=fmap_g[0][0].device)
     for dr, dg in zip(fmap_r, fmap_g):
         for rl, gl in zip(dr, dg):
             rl = rl.float().detach()
@@ -147,7 +147,7 @@ def discriminator_loss(
     disc_real_outputs: list[torch.Tensor],
     disc_generated_outputs: list[torch.Tensor],
 ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
-    loss = torch.tensor(0.0)
+    loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     r_losses = []
     g_losses = []
     for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
@@ -163,7 +163,7 @@ def discriminator_loss(
 
 
 def generator_loss(disc_outputs: list[torch.Tensor]) -> tuple[torch.Tensor, list[torch.Tensor]]:
-    loss = torch.tensor(0.0)
+    loss = torch.tensor(0.0, device=disc_outputs[0].device)
     gen_losses = []
     for dg in disc_outputs:
         dg = dg.float()
@@ -179,7 +179,7 @@ def discriminator_tprls_loss(
     disc_real_outputs: list[torch.Tensor],
     disc_generated_outputs: list[torch.Tensor],
 ) -> torch.Tensor:
-    loss = torch.tensor(0.0)
+    loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
         tau = 0.04
         m_DG = torch.median((dr-dg))
@@ -192,7 +192,7 @@ def generator_tprls_loss(
     disc_real_outputs: list[torch.Tensor],
     disc_generated_outputs: list[torch.Tensor],
 ) -> torch.Tensor:
-    loss = torch.tensor(0.0)
+    loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     for dg, dr in zip(disc_real_outputs, disc_generated_outputs):
         tau = 0.04
         m_DG = torch.median((dr - dg))
@@ -379,7 +379,7 @@ class WavLMLoss(nn.Module):
         rec_16 = self.resample(y_rec)
         rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
 
-        floss = torch.tensor(0.0)
+        floss = torch.tensor(0.0, device=rec_embeddings[0].device)
         for er, eg in zip(wav_embeddings, rec_embeddings):
             floss += torch.mean(torch.abs(er - eg))
 
@@ -430,7 +430,7 @@ class WavLMLoss(nn.Module):
         wav_embeddings: list[torch.Tensor],
         rec_embeddings: list[torch.Tensor],
     ) -> torch.Tensor:
-        floss = torch.tensor(0.0)
+        floss = torch.tensor(0.0, device=rec_embeddings[0].device)
         for er, eg in zip(wav_embeddings, rec_embeddings):
             floss += torch.mean(torch.abs(er - eg))
 
