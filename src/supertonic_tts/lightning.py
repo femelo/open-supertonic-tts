@@ -449,9 +449,10 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         x_speech = x_speech[..., :T_align]
         x_speech_hat = x_speech_hat[..., :T_align]
 
+        use_slm = self._hp.c_slm > 0
         with torch.no_grad():
-            x_speech_embed = self.wavlm_loss.encode(x_speech.detach())
-        x_speech_hat_embed = self.wavlm_loss.encode(x_speech_hat)
+            x_speech_embed = self.wavlm_loss.encode(x_speech.detach()) if use_slm else []
+        x_speech_hat_embed = self.wavlm_loss.encode(x_speech_hat) if use_slm else []
 
         # Save for discriminator training step (training_step_d)
         self._x_speech_hat = x_speech_hat
@@ -465,10 +466,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             loss_mel = self.stft_loss(
                 x_speech.detach().squeeze(1), x_speech_hat.squeeze(1)
             ).mean()
-            # SLM loss
-            loss_slm = self.wavlm_loss.loss_from_embeddings(
-                x_speech_embed, x_speech_hat_embed
-            ).mean()
+            # SLM loss (skipped when c_slm=0 to avoid allocating WavLM activations)
+            loss_slm = (
+                self.wavlm_loss.loss_from_embeddings(x_speech_embed, x_speech_hat_embed).mean()
+                if use_slm
+                else torch.tensor(0.0, device=self.device)
+            )
             # Generator loss
             loss_gen = self.generator_loss(
                 x_speech.detach(), x_speech_hat
@@ -514,13 +517,18 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_speech_hat_embed = None
         self._x_speech_trimmed = None
 
+        use_slm = self._hp.c_slm > 0
         with torch.autocast(self.device.type, enabled=False):
             # Discrimination adversarial loss
             loss_dsc = self.discriminator_loss(x_speech, x_speech_hat).mean()
-            # SLM loss
-            loss_dsc_slm = self.wavlm_loss.discriminator_from_embeddings(
-                x_speech_embed, x_speech_hat_embed
-            ).mean()
+            # SLM loss (skipped when c_slm=0)
+            loss_dsc_slm = (
+                self.wavlm_loss.discriminator_from_embeddings(
+                    x_speech_embed, x_speech_hat_embed
+                ).mean()
+                if use_slm
+                else torch.tensor(0.0, device=self.device)
+            )
             # Total discrimination loss
             loss_dsc_all = (
                 self._hp.c_dsc * loss_dsc + self._hp.c_slm * loss_dsc_slm
