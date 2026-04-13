@@ -9,7 +9,7 @@ from typing import Any, Iterator, Sequence
 
 import torch
 from torch import Tensor
-from torch.utils.data import DataLoader, Dataset, random_split
+from torch.utils.data import DataLoader, Dataset, RandomSampler, random_split
 
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
     SpeechEncoder,
@@ -65,6 +65,49 @@ class Batch:
     latent_sequence: Tensor | None = None
     latent_seq_length: Tensor | None = None
     langs: list[str] | None = None
+
+
+class ResumableSampler(torch.utils.data.Sampler):
+    """Random sampler that can save and restore its position within an epoch.
+
+    Saves the full shuffled index permutation and the current position so that
+    resuming from a checkpoint replays exactly the same order from the same
+    batch, rather than restarting the epoch from the beginning.
+    """
+
+    def __init__(self, dataset: Dataset, generator: torch.Generator | None = None) -> None:
+        self._len = len(dataset)  # type: ignore[arg-type]
+        self._generator = generator or torch.Generator()
+        self._perm: Tensor | None = None   # shuffled indices for current epoch
+        self._pos: int = 0                 # next index into _perm to yield
+
+    def _new_perm(self) -> Tensor:
+        return torch.randperm(self._len, generator=self._generator)
+
+    def __len__(self) -> int:
+        return self._len
+
+    def __iter__(self) -> Iterator[int]:
+        if self._perm is None:
+            self._perm = self._new_perm()
+        while self._pos < self._len:
+            yield int(self._perm[self._pos])
+            self._pos += 1
+        # Epoch done — reset for the next one
+        self._perm = None
+        self._pos = 0
+
+    def state_dict(self) -> dict:
+        return {
+            "generator_state": self._generator.get_state(),
+            "perm": self._perm,
+            "pos": self._pos,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self._generator.set_state(state["generator_state"])
+        self._perm = state["perm"]
+        self._pos = state["pos"]
 
 
 class UtteranceDataset(Dataset):
@@ -317,6 +360,9 @@ class UtteranceDataModule(lightning.LightningDataModule):
             max_spect_length=max_spect_length,
         )
 
+        # Stateful sampler — created in setup(), saved/loaded with checkpoints
+        self._train_sampler: ResumableSampler | None = None
+
     def setup(
         self: UtteranceDataModule,
         stage: str | None = None,  # noqa: ARG002
@@ -356,11 +402,22 @@ class UtteranceDataModule(lightning.LightningDataModule):
             self._datasets["testing"]   = test_ds
             self._datasets["validation"] = valid_ds
 
+        self._train_sampler = ResumableSampler(self._datasets["training"])
+
+    def state_dict(self) -> dict:
+        if self._train_sampler is None:
+            return {}
+        return {"train_sampler": self._train_sampler.state_dict()}
+
+    def load_state_dict(self, state: dict) -> None:
+        if self._train_sampler is not None and "train_sampler" in state:
+            self._train_sampler.load_state_dict(state["train_sampler"])
+
     def train_dataloader(self: UtteranceDataModule) -> DataLoader:
         return DataLoader(
             self._datasets["training"],
             batch_size=self.batch_size,
-            shuffle=True,
+            sampler=self._train_sampler,
             collate_fn=self.collate_fn,
             num_workers=self.num_workers,
         )
