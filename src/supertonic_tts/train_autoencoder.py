@@ -253,6 +253,8 @@ def main() -> None:
         format="%(levelname)s:%(name)s:%(message)s",
     )
 
+    torch.set_float32_matmul_precision("high")
+
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ data
