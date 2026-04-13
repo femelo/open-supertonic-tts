@@ -19,12 +19,16 @@ import logging
 from pathlib import Path
 
 import torch
+import torch._inductor.config as config
 import lightning
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger
 
 from supertonic_tts.data.dataset import UtteranceDataModule
 from supertonic_tts.lightning import SpeechAutoencoderModel
+
+
+config.triton.cudagraph_skip_dynamic_graphs = True
 
 
 _LOGGER = logging.getLogger("supertonic_tts.train_autoencoder")
