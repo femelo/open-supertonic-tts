@@ -259,9 +259,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     tr.add_argument(
         "--val-check-interval",
-        type=float,
-        default=1.0,
-        help="How often to run validation (fraction of epoch or integer steps)",
+        type=int,
+        default=1000,
+        metavar="STEPS",
+        help="Run validation every N training steps. At B=64 on 953K utterances "
+             "one epoch is ~14,900 steps, so 1000 steps ≈ every 4 minutes at "
+             "typical throughput — fine-grained enough to catch divergence early.",
     )
 
     # ----------------------------------------------------------- output
@@ -277,6 +280,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Resume training from a Lightning checkpoint",
+    )
+    out.add_argument(
+        "--checkpoint-every-n-steps",
+        type=int,
+        default=2000,
+        metavar="N",
+        help="Save a periodic checkpoint every N training steps regardless of metric "
+             "improvement. At B=64 on 953K utterances, 2000 steps ≈ every ~8 minutes.",
     )
 
     # ----------------------------------------------------------- logging
@@ -371,17 +382,33 @@ def main() -> None:
     )
 
     # --------------------------------------------------------------- callbacks
-    checkpoint_callback = ModelCheckpoint(
+    # Best checkpoints by val_mel_loss — comparable across warmup and adversarial
+    # phases since it doesn't change definition when c_gen/c_dsc are reintroduced.
+    best_checkpoint_callback = ModelCheckpoint(
         dirpath=args.output_dir / "checkpoints",
-        filename="autoencoder-{epoch:04d}-{loss_gen_all:.4f}",
-        monitor="loss_gen_all",
+        filename="best-{epoch:04d}-{val_mel_loss:.4f}",
+        monitor="val_mel_loss",
         mode="min",
-        save_top_k=3,
+        save_top_k=5,
         save_last=True,
+    )
+    # Periodic checkpoint every N steps regardless of metric, so there is always
+    # a recent save to fall back to when stopping manually mid-training.
+    periodic_checkpoint_callback = ModelCheckpoint(
+        dirpath=args.output_dir / "checkpoints",
+        filename="periodic-{step:07d}",
+        every_n_train_steps=args.checkpoint_every_n_steps,
+        save_top_k=-1,  # keep all periodic checkpoints
     )
     lr_monitor = LearningRateMonitor(logging_interval="epoch")
     terminal_logger = TerminalMetricsCallback(log_every_n_steps=args.terminal_log_every)
-    callbacks = [checkpoint_callback, lr_monitor, terminal_logger, RichProgressBar()]
+    callbacks = [
+        best_checkpoint_callback,
+        periodic_checkpoint_callback,
+        lr_monitor,
+        terminal_logger,
+        RichProgressBar(),
+    ]
 
     # ---------------------------------------------------------------- logger
     logger: lightning.pytorch.loggers.Logger | bool  # type: ignore[name-defined]
@@ -437,7 +464,7 @@ def main() -> None:
     )
 
     # ------------------------------------------------ export encoder/decoder
-    best_ckpt = checkpoint_callback.best_model_path
+    best_ckpt = best_checkpoint_callback.best_model_path
     if best_ckpt:
         _LOGGER.info("Loading best checkpoint: %s", best_ckpt)
         model = SpeechAutoencoderModel.load_from_checkpoint(best_ckpt)

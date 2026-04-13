@@ -625,6 +625,25 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self.log("val_mel_loss", loss_mel, prog_bar=True, sync_dist=True)
         self.log("val_mcd",      mcd,      prog_bar=True, sync_dist=True)
 
+        # Log a few audio samples to WandB on the first validation batch so
+        # reconstruction quality can be heard directly rather than inferred from numbers.
+        if batch_idx == 0 and isinstance(self.logger, WandbLogger):
+            n = min(3, x_speech.size(0))
+            sr = self._hp.sample_rate
+            self.logger.experiment.log(
+                {
+                    "val_audio/real": [
+                        wandb.Audio(x_speech[i, 0].cpu().float().numpy(), sample_rate=sr)
+                        for i in range(n)
+                    ],
+                    "val_audio/reconstructed": [
+                        wandb.Audio(x_speech_hat[i, 0].cpu().float().numpy(), sample_rate=sr)
+                        for i in range(n)
+                    ],
+                },
+                step=self.global_step,
+            )
+
         if self._hp.val_per_language and batch.langs:
             lang_indices: dict[str, list[int]] = defaultdict(list)
             for i, lang in enumerate(batch.langs):
