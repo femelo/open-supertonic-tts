@@ -33,6 +33,7 @@ from supertonic_tts.lightning import SpeechAutoencoderModel
 
 
 config.triton.cudagraph_skip_dynamic_graphs = True
+config.triton.cudagraphs = False  # disable CUDA graph capture; private pool was eating ~9GB
 
 
 _LOGGER = logging.getLogger("supertonic_tts.train_autoencoder")
