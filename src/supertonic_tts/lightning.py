@@ -341,6 +341,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         grad_clip: float = 1.0,
         # validation
         val_per_language: bool = False,
+        # memory
+        enc_gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -363,6 +365,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             output_dim=enc_output_dim,
             interm_dim=enc_interm_dim,
             cn_n_layers=enc_cn_n_layers,
+            gradient_checkpointing=enc_gradient_checkpointing,
         )
         self.decoder: SpeechDecoder = SpeechDecoder(
             lat_channels=dec_input_channels,

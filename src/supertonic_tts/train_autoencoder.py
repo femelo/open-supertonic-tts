@@ -18,6 +18,7 @@ import argparse
 import logging
 from pathlib import Path
 
+import torch
 import lightning
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger
@@ -99,6 +100,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     enc.add_argument("--enc-hidden-dim", type=int, default=512)
     enc.add_argument("--enc-interm-dim", type=int, default=2048)
     enc.add_argument("--enc-cn-n-layers", type=int, default=10)
+    enc.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        default=False,
+        help="Enable gradient checkpointing on encoder ConvNextBlocks to reduce activation "
+             "memory at the cost of ~30%% extra compute",
+    )
 
     # --------------------------------------------------------------- decoder
     dec = parser.add_argument_group("decoder architecture")
@@ -177,6 +185,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--accumulate-grad-batches",
         type=int,
         default=1,
+    )
+    tr.add_argument(
+        "--compile",
+        action="store_true",
+        default=False,
+        help="Apply torch.compile to the encoder and decoder for faster training "
+             "(requires PyTorch >= 2.0; adds a one-time compilation overhead on the "
+             "first batch)",
+    )
+    tr.add_argument(
+        "--compile-mode",
+        default="default",
+        choices=("default", "reduce-overhead", "max-autotune"),
+        help="torch.compile mode (default: 'default'). "
+             "'reduce-overhead' lowers per-step CPU overhead via CUDA graphs. "
+             "'max-autotune' searches for the fastest kernel configuration (slow to compile).",
     )
     tr.add_argument(
         "--val-check-interval",
@@ -279,6 +303,7 @@ def main() -> None:
         lr_decay=args.lr_decay,
         grad_clip=args.grad_clip,
         val_per_language=args.val_per_language,
+        enc_gradient_checkpointing=args.gradient_checkpointing,
     )
 
     # --------------------------------------------------------------- callbacks
@@ -313,6 +338,12 @@ def main() -> None:
     if args.freeze_decoder:
         model.decoder.requires_grad_(False)
         _LOGGER.info("Decoder parameters frozen")
+
+    # --------------------------------------------------------- torch.compile
+    if args.compile:
+        model.encoder = torch.compile(model.encoder, mode=args.compile_mode)  # type: ignore[assignment]
+        model.decoder = torch.compile(model.decoder, mode=args.compile_mode)  # type: ignore[assignment]
+        _LOGGER.info("torch.compile applied to encoder and decoder (mode=%s)", args.compile_mode)
 
     # --------------------------------------------------------------- trainer
     accelerator = "gpu" if args.gpus > 0 else "cpu"

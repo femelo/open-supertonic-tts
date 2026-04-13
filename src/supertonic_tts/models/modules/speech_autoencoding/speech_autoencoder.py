@@ -4,6 +4,7 @@ from typing import Any
 
 import onnx
 import torch
+import torch.utils.checkpoint
 from torch import nn
 import numpy as np
 from onnx import numpy_helper
@@ -89,8 +90,10 @@ class SpeechEncoder(nn.Module):
         interm_dim: int = 2048,
         cn_n_layers: int = 10,
         scale: float | None = None,
+        gradient_checkpointing: bool = False,
     ) -> None:
         super().__init__()
+        self.gradient_checkpointing = gradient_checkpointing
         self.input_channels = input_channels
         self.pad = ((7 - 1) * 1 // 2, (7 - 1) * 1 // 2)
         self.conv = nn.Conv1d(
@@ -127,7 +130,10 @@ class SpeechEncoder(nn.Module):
         x = self.conv(x)                  # (B, hidden_dim, T)
         x = self.norm(x)
         for conv_block in self.cn_layers:
-            x = conv_block(x)             # (B, hidden_dim, T)
+            if self.gradient_checkpointing and self.training:
+                x = torch.utils.checkpoint.checkpoint(conv_block, x, use_reentrant=False)
+            else:
+                x = conv_block(x)         # (B, hidden_dim, T)
         x = x.transpose(1, 2)            # (B, T, hidden_dim)
         x = self.linear_layer(x)         # (B, T, output_dim)
         x = self.final_layer_norm(x)     # (B, T, output_dim)
