@@ -103,6 +103,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # --------------------------------------------------------------- decoder
     dec = parser.add_argument_group("decoder architecture")
     dec.add_argument("--dec-input-channels", type=int, default=24)
+    dec.add_argument("--dec-n-codebooks", type=int, default=6)
     dec.add_argument("--dec-hidden-dim", type=int, default=512)
     dec.add_argument("--dec-output-dim", type=int, default=512)
     dec.add_argument("--dec-interm-dim", type=int, default=2048)
