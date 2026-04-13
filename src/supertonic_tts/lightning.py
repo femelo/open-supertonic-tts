@@ -449,8 +449,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
 
         # Align lengths: integer pooling may cause ±n_cb sample mismatch vs real audio
         T_align = min(x_speech_hat.size(-1), x_speech.size(-1))
-        x_speech = x_speech[..., :T_align]
-        x_speech_hat = x_speech_hat[..., :T_align]
+        x_speech = x_speech[..., :T_align].float()
+        x_speech_hat = x_speech_hat[..., :T_align].float()
 
         use_slm = self._hp.c_slm > 0
         with torch.no_grad():
