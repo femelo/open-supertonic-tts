@@ -335,17 +335,22 @@ class DiscriminatorLoss(torch.nn.Module):
         # MPD
         y_df_hat_r, y_df_hat_g, _, _ = self.mpd(y, y_hat)
         loss_disc_f, _losses_disc_f_r, _losses_disc_f_g = discriminator_loss(y_df_hat_r, y_df_hat_g)
-        loss_rel = discriminator_tprls_loss(y_df_hat_r, y_df_hat_g)
+        # NOTE: discriminator_tprls_loss is intentionally excluded from the discriminator
+        # update. Its unbounded squared term (dr - dg)² causes loss_dsc to grow to 30–40+
+        # as the discriminator separates real from fake, which in turn drives loss_gen to
+        # 300+ and destabilises training. It is kept in GeneratorLoss where the relativistic
+        # signal is useful but does not feed back into discriminator weight updates.
+        # loss_rel = discriminator_tprls_loss(y_df_hat_r, y_df_hat_g)
         d_loss = loss_disc_f
 
         # MSD
         if self.msd is not None:
             y_ds_hat_r, y_ds_hat_g, _, _ = self.msd(y, y_hat)
             loss_disc_s, _losses_disc_s_r, _losses_disc_s_g = discriminator_loss(y_ds_hat_r, y_ds_hat_g)
-            loss_rel += discriminator_tprls_loss(y_ds_hat_r, y_ds_hat_g)
+            # loss_rel += discriminator_tprls_loss(y_ds_hat_r, y_ds_hat_g)
             d_loss += loss_disc_s
 
-        d_loss += loss_rel
+        # d_loss += loss_rel
 
         return d_loss.mean()
 
