@@ -65,19 +65,20 @@ class MultiResolutionDiscriminator(nn.Module):
         hop_sizes: tuple[int, ...] | list[int] = (512 // 4, 1024 // 4, 2048 // 4),
         win_lengths: tuple[int, ...] | list[int] = (512, 1024, 2048),
         window: str = "hann_window",
+        use_spectral_norm: bool = False,
     ) -> None:
         super().__init__()
 
         self.discriminators = nn.ModuleList(
             [
                 SpectralDiscriminator(
-                    fft_sizes[0], hop_sizes[0], win_lengths[0], window
+                    fft_sizes[0], hop_sizes[0], win_lengths[0], window, use_spectral_norm
                 ),
                 SpectralDiscriminator(
-                    fft_sizes[1], hop_sizes[1], win_lengths[1], window
+                    fft_sizes[1], hop_sizes[1], win_lengths[1], window, use_spectral_norm
                 ),
                 SpectralDiscriminator(
-                    fft_sizes[2], hop_sizes[2], win_lengths[2], window
+                    fft_sizes[2], hop_sizes[2], win_lengths[2], window, use_spectral_norm
                 ),
             ]
         )

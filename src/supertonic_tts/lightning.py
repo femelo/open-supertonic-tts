@@ -388,7 +388,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         )
         # Discriminators
         self.mpd = MultiPeriodDiscriminator(use_spectral_norm=use_spectral_norm)
-        self.msd = MultiResolutionDiscriminator()
+        self.msd = MultiResolutionDiscriminator(use_spectral_norm=use_spectral_norm)
         self.wd = WavLMDiscriminator(use_spectral_norm=use_spectral_norm)
         # Losses wrappers
         self.stft_loss = MultiResolutionSTFTLoss()
