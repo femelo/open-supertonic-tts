@@ -226,6 +226,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     loss.add_argument("--c-gen", type=float, default=1.0)
     loss.add_argument("--c-dsc", type=float, default=1.0)
     loss.add_argument("--c-slm", type=float, default=1.0)
+    loss.add_argument(
+        "--r1-gamma",
+        type=float,
+        default=10.0,
+        help="R1 gradient penalty weight for the discriminator. Penalises large "
+             "discriminator gradients on real samples, preventing logit explosion. "
+             "Set to 0 to disable. Typical range: 1–10.",
+    )
 
     # ---------------------------------------------------------- optimiser
     opt = parser.add_argument_group("optimiser")
@@ -400,6 +408,7 @@ def main() -> None:
         grad_clip=args.grad_clip,
         val_per_language=args.val_per_language,
         dsc_segment_size=args.dsc_segment_size,
+        r1_gamma=args.r1_gamma,
         enc_gradient_checkpointing=args.gradient_checkpointing,
     )
 

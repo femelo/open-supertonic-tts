@@ -62,6 +62,7 @@ class _AutoencoderHparams:
     val_per_language: bool
     sample_rate: int
     dsc_segment_size: int
+    r1_gamma: float
 
 
 class SupertonicModel(lightning.LightningModule):
@@ -347,6 +348,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         val_per_language: bool = False,
         # discriminator
         dsc_segment_size: int = 65536,
+        r1_gamma: float = 10.0,
         # memory
         enc_gradient_checkpointing: bool = False,
     ) -> None:
@@ -589,6 +591,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_speech_trimmed = None
 
         use_slm = self._hp.c_slm > 0
+        use_r1 = self._hp.r1_gamma > 0
         with torch.autocast(self.device.type, enabled=False):
             # Discrimination adversarial loss
             loss_dsc = self.discriminator_loss(x_speech, x_speech_hat).mean()
@@ -600,15 +603,34 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 if use_slm
                 else torch.tensor(0.0, device=self.device)
             )
+            # R1 gradient penalty — penalises large discriminator gradients on
+            # real samples, preventing the discriminator from becoming overconfident
+            # and producing unbounded logits regardless of LR or loss weights.
+            if use_r1:
+                x_real_r1 = x_speech.detach().requires_grad_(True)
+                real_out, _ = self.mpd(x_real_r1, x_real_r1)
+                real_sum = torch.stack([r.sum() for r in real_out]).sum()
+                r1_grads = torch.autograd.grad(
+                    outputs=real_sum,
+                    inputs=x_real_r1,
+                    create_graph=True,
+                    retain_graph=True,
+                )[0]
+                loss_r1 = r1_grads.pow(2).reshape(r1_grads.size(0), -1).sum(1).mean()
+            else:
+                loss_r1 = torch.tensor(0.0, device=self.device)
             # Total discrimination loss
             loss_dsc_all = (
-                self._hp.c_dsc * loss_dsc + self._hp.c_slm * loss_dsc_slm
+                self._hp.c_dsc * loss_dsc
+                + self._hp.c_slm * loss_dsc_slm
+                + self._hp.r1_gamma * 0.5 * loss_r1
             )
 
             self.log_dict(
                 {
                     "loss_dsc": loss_dsc,
                     "loss_dsc_slm": loss_dsc_slm,
+                    "loss_r1": loss_r1,
                     "loss_dsc_all": loss_dsc_all,
                 }
             )
