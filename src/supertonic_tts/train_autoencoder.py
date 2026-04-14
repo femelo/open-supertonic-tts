@@ -219,6 +219,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # ---------------------------------------------------------- optimiser
     opt = parser.add_argument_group("optimiser")
     opt.add_argument("--learning-rate", type=float, default=2e-4)
+    opt.add_argument(
+        "--lr-discriminator",
+        type=float,
+        default=None,
+        metavar="LR",
+        help="Learning rate for the discriminator optimiser (TTUR). "
+             "Defaults to learning_rate / 5. Set explicitly to override.",
+    )
     opt.add_argument("--lr-decay", type=float, default=0.999875)
     opt.add_argument("--grad-clip", type=float, default=1.0)
 
@@ -376,6 +384,7 @@ def main() -> None:
         c_dsc=args.c_dsc,
         c_slm=args.c_slm,
         learning_rate=args.learning_rate,
+        lr_discriminator=args.lr_discriminator,
         lr_decay=args.lr_decay,
         grad_clip=args.grad_clip,
         val_per_language=args.val_per_language,

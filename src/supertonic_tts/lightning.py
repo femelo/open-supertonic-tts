@@ -55,10 +55,12 @@ class _AutoencoderHparams:
     c_dsc: float
     grad_clip: float
     learning_rate: float
+    lr_discriminator: float
     betas: tuple[float, float]
     eps: float
     lr_decay: float
     val_per_language: bool
+    sample_rate: int
 
 
 class SupertonicModel(lightning.LightningModule):
@@ -335,6 +337,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         c_dsc: float = 1.0,
         c_slm: float = 1.0,
         learning_rate: float = 2e-4,
+        lr_discriminator: float | None = None,
         betas: tuple[float, float] = (0.8, 0.99),
         eps: float = 1e-9,
         lr_decay: float = 0.999875,
@@ -344,6 +347,9 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # memory
         enc_gradient_checkpointing: bool = False,
     ) -> None:
+        # Default discriminator LR to 1/5th of generator LR (TTUR heuristic)
+        if lr_discriminator is None:
+            lr_discriminator = learning_rate / 5.0
         super().__init__()
         self.save_hyperparameters()
         self.automatic_optimization = False
@@ -695,14 +701,15 @@ class SpeechAutoencoderModel(lightning.LightningModule):
     ) -> tuple[
         Sequence[torch.optim.Optimizer], Sequence[torch.optim.lr_scheduler.LRScheduler]
     ]:
+        lrs = [self._hp.learning_rate, self._hp.lr_discriminator]
         optimizers = [
             torch.optim.AdamW(
                 [p for p in group.parameters() if p.requires_grad and p.is_cuda],
-                lr=self._hp.learning_rate,
+                lr=lr,
                 betas=self._hp.betas,
                 eps=self._hp.eps,
             )
-            for group in (self.gen_group, self.dsc_group)
+            for group, lr in zip((self.gen_group, self.dsc_group), lrs)
         ]
         schedulers = [
             torch.optim.lr_scheduler.ExponentialLR(
