@@ -188,6 +188,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # ---------------------------------------------------------- discriminator
     dsc = parser.add_argument_group("discriminator")
     dsc.add_argument(
+        "--reset-discriminators",
+        action="store_true",
+        default=False,
+        help="Re-initialise discriminator weights before training. Use when reintroducing "
+             "adversarial losses after a warmup phase where discriminators were offloaded "
+             "to CPU and excluded from the optimizer.",
+    )
+    dsc.add_argument(
         "--use-spectral-norm",
         action="store_true",
         default=False,
@@ -451,6 +459,14 @@ def main() -> None:
         )
     else:
         logger = True  # default TensorBoard logger
+
+    # ----------------------------------------- reset discriminators if requested
+    if args.reset_discriminators:
+        model.reset_discriminators()
+        _LOGGER.info(
+            "Discriminators re-initialised — use this when reintroducing adversarial "
+            "losses after a warmup phase where discriminators were offloaded to CPU."
+        )
 
     # --------------------------------------------------- load decoder from ONNX
     if args.decoder_onnx:

@@ -467,6 +467,25 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             new_sd[k] = v
         checkpoint["state_dict"] = new_sd
 
+    def reset_discriminators(self) -> None:
+        """Re-initialise discriminator weights and move them to the current device.
+
+        Call this before reintroducing adversarial losses after a mel-only warmup
+        phase where the discriminators were offloaded to CPU and excluded from the
+        optimizer. Fresh weights + fresh Adam states give a clean starting point
+        and prevent erratic large-logit behaviour caused by stale/uninitialised
+        optimizer momentum.
+        """
+        device = next(self.encoder.parameters()).device
+        for module in (self.mpd, self.msd, self.wd):
+            module.to(device)
+            for m in module.modules():
+                if isinstance(m, (nn.Conv1d, nn.Conv2d, nn.Linear)):
+                    nn.init.trunc_normal_(m.weight, std=0.02)
+                    if m.bias is not None:
+                        nn.init.zeros_(m.bias)
+        _LOGGER.info("Discriminator weights re-initialised on %s", device)
+
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
         """Replace the decoder with weights loaded from an ONNX file.
 
