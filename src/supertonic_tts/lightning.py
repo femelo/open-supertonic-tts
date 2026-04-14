@@ -346,7 +346,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # validation
         val_per_language: bool = False,
         # discriminator
-        dsc_segment_size: int = 16384,
+        dsc_segment_size: int = 65536,
         # memory
         enc_gradient_checkpointing: bool = False,
     ) -> None:
