@@ -151,8 +151,8 @@ def discriminator_loss(
     r_losses = []
     g_losses = []
     for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
-        dr = dr.float()
-        dg = dg.float()
+        dr = dr.float().clamp(-10.0, 10.0)
+        dg = dg.float().clamp(-10.0, 10.0)
         r_loss = torch.mean((1.0 - dr) ** 2)
         g_loss = torch.mean(dg ** 2)
         loss += r_loss + g_loss
