@@ -340,6 +340,7 @@ class UtteranceDataModule(lightning.LightningDataModule):
         encoder_path: str | None = None,
         max_spect_length: int | None = None,
         val_dataset_paths: list[str | Path] | None = None,
+        min_audio_length: int = 33280,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths
@@ -353,9 +354,10 @@ class UtteranceDataModule(lightning.LightningDataModule):
         # Dataset splits
         self._datasets: dict[str, Dataset] = {}
 
-        # Collate class
+        # Collate class — segment_size sets the minimum padded audio length so that
+        # short utterances are always long enough for the discriminator segment crop.
         self.collate_fn = UtteranceCollate(
-            segment_size=8192,
+            segment_size=min_audio_length,
             encoder_path=encoder_path,
             max_spect_length=max_spect_length,
         )

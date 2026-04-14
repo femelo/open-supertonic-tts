@@ -388,9 +388,10 @@ def main() -> None:
         encoder_path=None,
         max_spect_length=args.max_spect_length,
         val_dataset_paths=args.val_dataset_paths,
+        # Ensure short utterances are padded to at least the discriminator segment
+        # size so the fallback path in training_step never feeds sub-minimum audio.
+        min_audio_length=max(args.segment_size, args.dsc_segment_size),
     )
-    # Override the default segment_size if the user specified one
-    data_module.collate_fn.segment_size = args.segment_size
 
     # ----------------------------------------------------------------- model
     model = SpeechAutoencoderModel(
