@@ -150,6 +150,7 @@ def discriminator_loss(
     loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     r_losses = []
     g_losses = []
+    n = len(disc_real_outputs)
     for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
         # Clamp logits to ±3: caps per-head loss at (1−(−3))²+(3²) = 16+9 = 25,
         # preventing runaway discriminator values from destabilising the generator.
@@ -161,6 +162,9 @@ def discriminator_loss(
         r_losses.append(r_loss.item())
         g_losses.append(g_loss.item())
 
+    # Normalize by number of heads so the loss scale is independent of
+    # how many discriminators are active.
+    loss = loss / n
     return loss, r_losses, g_losses
 
 
@@ -175,6 +179,8 @@ def generator_loss(disc_outputs: list[torch.Tensor]) -> tuple[torch.Tensor, list
         gen_losses.append(l_dg)
         loss += l_dg
 
+    # Normalize by number of heads so scale is independent of discriminator count.
+    loss = loss / len(disc_outputs)
     return loss, gen_losses
 
 
