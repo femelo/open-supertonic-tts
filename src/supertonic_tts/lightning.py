@@ -437,10 +437,19 @@ class SpeechAutoencoderModel(lightning.LightningModule):
     def on_load_checkpoint(self, checkpoint: dict) -> None:
         """Reconcile state dict keys between compiled and uncompiled checkpoints.
 
-        torch.compile wraps submodules so their keys gain a ``._orig_mod.``
-        segment (e.g. ``encoder.conv.weight`` → ``encoder._orig_mod.conv.weight``).
-        This hook remaps keys in either direction so that compiled and uncompiled
-        checkpoints are interchangeable.
+        Handles two incompatibilities:
+
+        1. torch.compile wraps submodules so their keys gain a ``._orig_mod.``
+           segment (e.g. ``encoder.conv.weight`` → ``encoder._orig_mod.conv.weight``).
+           Keys are remapped in either direction so compiled and uncompiled checkpoints
+           are interchangeable.
+
+        2. weight_norm ↔ spectral_norm schema mismatch.  weight_norm stores
+           ``parametrizations.weight.original0`` / ``original1`` while spectral_norm
+           uses ``parametrizations.weight.original`` + ``0._u`` / ``0._v``.
+           When the checkpoint was saved with one norm and the model uses the other,
+           the discriminator keys are simply dropped so they initialise fresh
+           (equivalent to passing --reset-discriminators).
         """
         sd = checkpoint["state_dict"]
         model_keys = set(self.state_dict().keys())
@@ -462,6 +471,14 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             without_orig = k.replace("._orig_mod.", ".")
             if without_orig in model_keys:
                 new_sd[without_orig] = v
+                continue
+            # weight_norm/spectral_norm schema mismatch: drop the key so the
+            # discriminator re-initialises from scratch (same effect as --reset-discriminators).
+            if "parametrizations.weight.original" in k:
+                _LOGGER.warning(
+                    "Dropping checkpoint key with norm parametrization mismatch "
+                    "(weight_norm ↔ spectral_norm): %s", k
+                )
                 continue
             # no mapping found — keep as-is so the error is visible
             new_sd[k] = v
