@@ -193,6 +193,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Use spectral norm instead of weight norm in discriminators",
     )
+    dsc.add_argument(
+        "--dsc-segment-size",
+        type=int,
+        default=16384,
+        metavar="SAMPLES",
+        help="Audio segment length fed to the discriminators. Shorter = faster. "
+             "16384 samples ≈ 0.37s at 44.1kHz. The mel loss still uses the full "
+             "sequence; only the adversarial passes are cropped.",
+    )
 
     # --------------------------------------------------------------- WavLM
     slm = parser.add_argument_group("WavLM / SLM loss")
@@ -388,6 +397,7 @@ def main() -> None:
         lr_decay=args.lr_decay,
         grad_clip=args.grad_clip,
         val_per_language=args.val_per_language,
+        dsc_segment_size=args.dsc_segment_size,
         enc_gradient_checkpointing=args.gradient_checkpointing,
     )
 

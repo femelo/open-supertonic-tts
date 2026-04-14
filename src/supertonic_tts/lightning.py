@@ -61,6 +61,7 @@ class _AutoencoderHparams:
     lr_decay: float
     val_per_language: bool
     sample_rate: int
+    dsc_segment_size: int
 
 
 class SupertonicModel(lightning.LightningModule):
@@ -344,6 +345,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         grad_clip: float = 1.0,
         # validation
         val_per_language: bool = False,
+        # discriminator
+        dsc_segment_size: int = 16384,
         # memory
         enc_gradient_checkpointing: bool = False,
     ) -> None:
@@ -507,12 +510,25 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             x_speech_embed = self.wavlm_loss.encode(x_speech.detach()) if use_slm else []
         x_speech_hat_embed = self.wavlm_loss.encode(x_speech_hat) if use_slm else []
 
+        # Crop to a short window for discriminator input — the discriminator only
+        # needs a few thousand samples to judge waveform quality, and running it
+        # on full-length sequences (307k samples at max_spect_length=600) is the
+        # dominant training cost. This matches standard HiFi-GAN practice.
+        dsc_len = self._hp.dsc_segment_size
+        if use_adv and x_speech.size(-1) > dsc_len:
+            dsc_start = torch.randint(0, x_speech.size(-1) - dsc_len, (1,)).item()
+            x_speech_dsc = x_speech[..., dsc_start : dsc_start + dsc_len]
+            x_speech_hat_dsc = x_speech_hat[..., dsc_start : dsc_start + dsc_len]
+        else:
+            x_speech_dsc = x_speech
+            x_speech_hat_dsc = x_speech_hat
+
         # Save for discriminator training step (training_step_d)
-        self._x_speech_hat = x_speech_hat
+        self._x_speech_hat = x_speech_hat_dsc
         self._x_latent_hat = x_latent_hat
         self._x_speech_embed = x_speech_embed
         self._x_speech_hat_embed = x_speech_hat_embed
-        self._x_speech_trimmed = x_speech      # trimmed real audio for discriminator step
+        self._x_speech_trimmed = x_speech_dsc
 
         with torch.autocast(self.device.type, enabled=False):
             # Likelihood loss (Mel spectrogram multi-resolution STFT loss)
@@ -525,9 +541,9 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 if use_slm
                 else torch.tensor(0.0, device=self.device)
             )
-            # Generator loss (skipped when adversarial training is disabled)
+            # Generator loss on the discriminator crop (skipped when adversarial training is disabled)
             loss_gen = (
-                self.generator_loss(x_speech.detach(), x_speech_hat).mean()
+                self.generator_loss(x_speech_dsc.detach(), x_speech_hat_dsc).mean()
                 if use_adv
                 else torch.tensor(0.0, device=self.device)
             )
