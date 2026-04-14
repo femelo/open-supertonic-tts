@@ -424,18 +424,37 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         return cast(_AutoencoderHparams, self.hparams)
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        """Strip the ``_orig_mod.`` prefix that torch.compile adds to state dict keys.
+        """Reconcile state dict keys between compiled and uncompiled checkpoints.
 
-        Checkpoints saved from a compiled model cannot be loaded into an
-        uncompiled one (or vice-versa) without this fixup.
-        Keys go from e.g. ``encoder._orig_mod.conv.weight``
-                       to  ``encoder.conv.weight``.
+        torch.compile wraps submodules so their keys gain a ``._orig_mod.``
+        segment (e.g. ``encoder.conv.weight`` → ``encoder._orig_mod.conv.weight``).
+        This hook remaps keys in either direction so that compiled and uncompiled
+        checkpoints are interchangeable.
         """
         sd = checkpoint["state_dict"]
-        if any("._orig_mod." in k for k in sd):
-            checkpoint["state_dict"] = {
-                k.replace("._orig_mod.", "."): v for k, v in sd.items()
-            }
+        model_keys = set(self.state_dict().keys())
+        if not (set(sd.keys()) - model_keys):
+            return  # already compatible
+
+        new_sd: dict = {}
+        for k, v in sd.items():
+            if k in model_keys:
+                new_sd[k] = v
+                continue
+            # checkpoint key has no _orig_mod but model does → insert it
+            first, _, rest = k.partition(".")
+            with_orig = f"{first}._orig_mod.{rest}"
+            if with_orig in model_keys:
+                new_sd[with_orig] = v
+                continue
+            # checkpoint key has _orig_mod but model doesn't → strip it
+            without_orig = k.replace("._orig_mod.", ".")
+            if without_orig in model_keys:
+                new_sd[without_orig] = v
+                continue
+            # no mapping found — keep as-is so the error is visible
+            new_sd[k] = v
+        checkpoint["state_dict"] = new_sd
 
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
         """Replace the decoder with weights loaded from an ONNX file.
