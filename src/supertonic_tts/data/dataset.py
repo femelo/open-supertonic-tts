@@ -340,7 +340,7 @@ class UtteranceDataModule(lightning.LightningDataModule):
         encoder_path: str | None = None,
         max_spect_length: int | None = None,
         val_dataset_paths: list[str | Path] | None = None,
-        min_audio_length: int = 33280,
+        min_audio_length: int = 65536,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths

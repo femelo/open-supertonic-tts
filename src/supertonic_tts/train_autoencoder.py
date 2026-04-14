@@ -207,9 +207,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=65536,
         metavar="SAMPLES",
         help="Audio segment length fed to the discriminators. Shorter = faster. "
-             "Must be ≥ 33280 for the MSD's largest spectral sub-discriminator "
-             "(fft=2048, hop=512) to have enough time frames. "
-             "65536 ≈ 1.5s at 44.1kHz (~5x faster than full 307k-sample sequences). "
+             "Hard minimum: 43008 samples — the MSD's largest sub-discriminator "
+             "(fft=2048, hop=512) needs ≥81 time frames or the Conv2d stack "
+             "collapses the time dimension to 1 before the final 3×3 kernel. "
+             "65536 ≈ 1.5s at 44.1kHz is a safe default. "
              "The mel loss still uses the full sequence; only adversarial passes are cropped.",
     )
 
@@ -365,6 +366,17 @@ def main() -> None:
     torch.set_float32_matmul_precision("high")
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # MSD hard minimum: fft=2048 sub-discriminator needs ≥81 time frames,
+    # which requires T ≥ (81-1)*512+2048 = 43008 samples (center=False).
+    _MSD_MIN = 43008
+    if args.dsc_segment_size < _MSD_MIN:
+        parser.error(
+            f"--dsc-segment-size {args.dsc_segment_size} is too small. "
+            f"The MSD fft=2048 sub-discriminator collapses the time dimension "
+            f"to <3 frames, causing a Conv2d kernel-size error. "
+            f"Minimum: {_MSD_MIN} samples."
+        )
 
     # ------------------------------------------------------------------ data
     # Round max_spect_length down to the nearest multiple of dec_n_codebooks so
