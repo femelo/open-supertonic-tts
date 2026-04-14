@@ -472,16 +472,32 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             if without_orig in model_keys:
                 new_sd[without_orig] = v
                 continue
-            # weight_norm/spectral_norm schema mismatch: drop the key so the
-            # discriminator re-initialises from scratch (same effect as --reset-discriminators).
+            # weight_norm/spectral_norm schema mismatch: drop the incompatible key.
+            # Missing spectral_norm keys are filled in below from the fresh model state.
             if "parametrizations.weight.original" in k:
-                _LOGGER.warning(
-                    "Dropping checkpoint key with norm parametrization mismatch "
-                    "(weight_norm ↔ spectral_norm): %s", k
-                )
                 continue
             # no mapping found — keep as-is so the error is visible
             new_sd[k] = v
+
+        # Fill any keys that ended up missing (e.g. spectral_norm _u/_v/original after
+        # dropping weight_norm original0/original1) with fresh model values so that
+        # strict=True load_state_dict succeeds.
+        missing = model_keys - set(new_sd.keys())
+        if missing:
+            fresh = self.state_dict()
+            n_filled = 0
+            for mk in missing:
+                if "parametrizations.weight" in mk:
+                    new_sd[mk] = fresh[mk]
+                    n_filled += 1
+            if n_filled:
+                _LOGGER.warning(
+                    "Norm parametrization mismatch (weight_norm ↔ spectral_norm): "
+                    "dropped %d checkpoint keys, filled %d fresh discriminator keys. "
+                    "Discriminators will start from a clean initialisation.",
+                    n_filled, n_filled,
+                )
+
         checkpoint["state_dict"] = new_sd
 
     def reset_discriminators(self) -> None:
