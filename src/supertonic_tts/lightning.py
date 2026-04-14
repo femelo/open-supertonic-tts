@@ -483,6 +483,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # dropping weight_norm original0/original1) with fresh model values so that
         # strict=True load_state_dict succeeds.
         missing = model_keys - set(new_sd.keys())
+        norm_mismatch = False
         if missing:
             fresh = self.state_dict()
             n_filled = 0
@@ -490,15 +491,22 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 if "parametrizations.weight" in mk:
                     new_sd[mk] = fresh[mk]
                     n_filled += 1
+                    norm_mismatch = True
             if n_filled:
                 _LOGGER.warning(
                     "Norm parametrization mismatch (weight_norm ↔ spectral_norm): "
-                    "dropped %d checkpoint keys, filled %d fresh discriminator keys. "
-                    "Discriminators will start from a clean initialisation.",
-                    n_filled, n_filled,
+                    "dropped checkpoint discriminator keys, filled %d fresh keys. "
+                    "Discriminators and optimizer states will start from a clean initialisation.",
+                    n_filled,
                 )
 
         checkpoint["state_dict"] = new_sd
+
+        # The optimizer parameter-group sizes changed (weight_norm adds extra params).
+        # Clear the stale optimizer states so Lightning doesn't try to restore them.
+        if norm_mismatch and "optimizer_states" in checkpoint:
+            _LOGGER.warning("Clearing optimizer states due to norm parametrization mismatch.")
+            checkpoint["optimizer_states"] = []
 
     def reset_discriminators(self) -> None:
         """Re-initialise discriminator weights and move them to the current device.
