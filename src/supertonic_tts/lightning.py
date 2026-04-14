@@ -608,7 +608,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             # and producing unbounded logits regardless of LR or loss weights.
             if use_r1:
                 x_real_r1 = x_speech.detach().requires_grad_(True)
-                real_out, _ = self.mpd(x_real_r1, x_real_r1)
+                real_out, _, _, _ = self.mpd(x_real_r1, x_real_r1)
                 real_sum = torch.stack([r.sum() for r in real_out]).sum()
                 r1_grads = torch.autograd.grad(
                     outputs=real_sum,
