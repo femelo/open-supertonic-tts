@@ -140,7 +140,7 @@ def feature_loss(
             gl = gl.float()
             loss += torch.mean(torch.abs(rl - gl))
 
-    return loss * 2
+    return loss * 2 / len(fmap_r)
 
 
 def discriminator_loss(
@@ -191,6 +191,8 @@ def discriminator_tprls_loss(
 ) -> torch.Tensor:
     loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+        dr = dr.float().clamp(-3.0, 3.0)
+        dg = dg.float().clamp(-3.0, 3.0)
         tau = 0.04
         m_DG = torch.median((dr-dg))
         L_rel = torch.mean((((dr - dg) - m_DG) ** 2)[dr < dg + m_DG])
@@ -204,6 +206,8 @@ def generator_tprls_loss(
 ) -> torch.Tensor:
     loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     for dg, dr in zip(disc_real_outputs, disc_generated_outputs):
+        dr = dr.float().clamp(-3.0, 3.0)
+        dg = dg.float().clamp(-3.0, 3.0)
         tau = 0.04
         m_DG = torch.median((dr - dg))
         L_rel = torch.mean((((dr - dg) - m_DG) ** 2)[dr < dg + m_DG])
