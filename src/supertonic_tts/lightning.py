@@ -669,11 +669,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             if use_r1:
                 x_real_r1 = x_speech.detach().requires_grad_(True)
                 real_out_mpd, _, _, _ = self.mpd(x_real_r1, x_real_r1)
-                real_out_msd, _, _, _ = self.msd(x_real_r1, x_real_r1)
-                real_sum = (
-                    torch.stack([r.sum() for r in real_out_mpd]).sum()
-                    + torch.stack([r.sum() for r in real_out_msd]).sum()
-                )
+                # R1 is applied to MPD only. MSD uses STFT which produces large
+                # output tensors (time × freq bins); summing all logits before
+                # differentiating inflates the gradient norm by orders of magnitude
+                # relative to MPD, causing loss_r1 to explode to ~10^11.
+                # Spectral norm already constrains MSD's Lipschitz constant.
+                real_sum = torch.stack([r.sum() for r in real_out_mpd]).sum()
                 r1_grads = torch.autograd.grad(
                     outputs=real_sum,
                     inputs=x_real_r1,
