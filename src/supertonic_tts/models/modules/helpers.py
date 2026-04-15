@@ -56,4 +56,7 @@ def mag_stft(
     )
     # real = x_stft[..., 0]
     # imag = x_stft[..., 1]
-    return torch.abs(x_stft).transpose(2, 1)
+    # Use sqrt(real² + imag² + ε) instead of torch.abs so that gradients are
+    # well-defined everywhere. torch.abs(complex) has gradient z/|z| which is
+    # NaN when |z|=0 — this causes NaN R1 penalties when backpropping through MSD.
+    return (x_stft.real.pow(2) + x_stft.imag.pow(2) + 1e-8).sqrt().transpose(2, 1)
