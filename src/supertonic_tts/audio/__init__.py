@@ -61,8 +61,16 @@ def cache_norm_audio(
             duration=duration_sec,
         )
 
-        # Save to cache directory
+        # RMS-normalize to -20 dBFS (linear RMS ≈ 0.1) so that low-volume
+        # recordings contribute equally to training rather than being swamped
+        # by louder samples. Clamp to [-1, 1] after scaling to prevent clipping
+        # on already-loud utterances that are slightly above the target RMS.
         audio_norm_tensor = torch.Tensor(audio_norm_array).unsqueeze(0)
+        rms = audio_norm_tensor.pow(2).mean().sqrt()
+        if rms > 1e-8:
+            audio_norm_tensor = (audio_norm_tensor * (0.1 / rms)).clamp(-1.0, 1.0)
+
+        # Save to cache directory
         torch.save(audio_norm_tensor, audio_norm_path)
 
     # Compute spectrogram
