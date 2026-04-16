@@ -228,7 +228,8 @@ class SupertonicModel(lightning.LightningModule):
             {
                 "loss_duration": loss_duration,
                 "loss_matching": loss_matching,
-            }
+            },
+            batch_size=batch.audio_sequence.size(0),
         )
 
         return loss_duration, loss_matching
@@ -276,8 +277,8 @@ class SupertonicModel(lightning.LightningModule):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             loss_duration, loss_matching = self(batch)
-        self.log("validation_duration_loss", loss_duration)
-        self.log("validation_matching_loss", loss_matching)
+        self.log("validation_duration_loss", loss_duration, batch_size=batch.audio_sequence.size(0))
+        self.log("validation_matching_loss", loss_matching, batch_size=batch.audio_sequence.size(0))
 
         if batch_idx == 0:
             self.generate_audio_examples(batch, stage="val")
@@ -289,8 +290,8 @@ class SupertonicModel(lightning.LightningModule):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with torch.no_grad():
             loss_duration, loss_matching = self(batch)
-        self.log("test_duration_loss", loss_duration)
-        self.log("test_matching_loss", loss_matching)
+        self.log("test_duration_loss", loss_duration, batch_size=batch.audio_sequence.size(0))
+        self.log("test_matching_loss", loss_matching, batch_size=batch.audio_sequence.size(0))
 
         # Generate audio examples
         self.generate_audio_examples(batch, stage="test")
@@ -622,7 +623,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                     "loss_slm": loss_slm,
                     "loss_mel": loss_mel,
                     "loss_gen_all": loss_gen_all,
-                }
+                },
+                batch_size=batch.audio_sequence.size(0),
             )
 
             return loss_gen_all
@@ -697,7 +699,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                     "loss_dsc_slm": loss_dsc_slm,
                     "loss_r1": loss_r1,
                     "loss_dsc_all": loss_dsc_all,
-                }
+                },
+                batch_size=batch.audio_sequence.size(0),
             )
 
             return loss_dsc_all
@@ -764,8 +767,9 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         x_speech_hat = x_speech_hat[..., :T_align].float()
 
         loss_mel, mcd = self._val_metrics(x_speech, x_speech_hat)
-        self.log("val_mel_loss", loss_mel, prog_bar=True, sync_dist=True)
-        self.log("val_mcd",      mcd,      prog_bar=True, sync_dist=True)
+        batch_size = batch.audio_sequence.size(0)
+        self.log("val_mel_loss", loss_mel, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log("val_mcd",      mcd,      prog_bar=True, sync_dist=True, batch_size=batch_size)
 
         # Log a few audio samples to WandB on the first validation batch so
         # reconstruction quality can be heard directly rather than inferred from numbers.
@@ -796,8 +800,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 lang_mel, lang_mcd = self._val_metrics(
                     x_speech[idx_t], x_speech_hat[idx_t]
                 )
-                self.log(f"val_mel_loss/{lang}", lang_mel, sync_dist=True)
-                self.log(f"val_mcd/{lang}",      lang_mcd, sync_dist=True)
+                self.log(f"val_mel_loss/{lang}", lang_mel, sync_dist=True, batch_size=len(idxs))
+                self.log(f"val_mcd/{lang}",      lang_mcd, sync_dist=True, batch_size=len(idxs))
 
     def configure_optimizers(
         self: SpeechAutoencoderModel,
