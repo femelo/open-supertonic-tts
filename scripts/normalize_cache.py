@@ -34,6 +34,9 @@ _detector = None
 
 def _worker_init(n_fft: int, win_length: int, hop_length: int, sample_rate: int, n_mels: int, use_vad: bool) -> None:
     global _preprocessor, _detector
+    # Each worker uses 1 PyTorch thread — prevents 22 workers × 24 threads = 528
+    # threads thrashing over 24 cores.
+    torch.set_num_threads(1)
     _preprocessor = SpeechPreprocessor(
         n_fft=n_fft,
         win_length=win_length,
