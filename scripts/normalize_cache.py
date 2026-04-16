@@ -55,6 +55,7 @@ def _trim_with_vad(audio: torch.Tensor, sample_rate: int) -> torch.Tensor:
     resample = T.Resample(orig_freq=sample_rate, new_freq=_VAD_SR)
     audio_16k = resample(audio).squeeze(0).numpy()
 
+    assert _detector is not None
     offset_sec, duration_sec = trim_silence(
         audio_16k,
         _detector,

@@ -58,6 +58,8 @@ class TextCasing:
 # Helper to process batch
 def process_batch(args: argparse.Namespace, queue_in: JoinableQueue, queue_out: Queue):
     try:
+        import torch
+        torch.set_num_threads(1)
         casing = TextCasing(args.text_casing)
         silence_detector = SileroVoiceActivityDetector.load()
 
