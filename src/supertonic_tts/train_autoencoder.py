@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import time
 from pathlib import Path
+
+from rich.logging import RichHandler
 
 import torch
 import torch._inductor.config as config
@@ -24,7 +27,6 @@ import lightning
 from lightning.pytorch.callbacks import (
     LearningRateMonitor,
     ModelCheckpoint,
-    RichProgressBar,
 )
 from lightning.pytorch.loggers import WandbLogger
 
@@ -54,6 +56,12 @@ class TerminalMetricsCallback(lightning.Callback):
 
     def __init__(self, log_every_n_steps: int = 200) -> None:
         self.log_every_n_steps = log_every_n_steps
+        self._t_last: float = 0.0
+        self._steps_since_log: int = 0
+
+    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx) -> None:  # type: ignore[override]  # noqa: ARG002
+        if self._t_last == 0.0:
+            self._t_last = time.perf_counter()
 
     def on_train_batch_end(
         self,
@@ -63,10 +71,19 @@ class TerminalMetricsCallback(lightning.Callback):
         batch: object,
         batch_idx: int,
     ) -> None:
+        self._steps_since_log += 1
         if (trainer.global_step + 1) % self.log_every_n_steps != 0:
             return
+        now = time.perf_counter()
+        secs_per_step = (now - self._t_last) / max(self._steps_since_log, 1)
+        self._t_last = now
+        self._steps_since_log = 0
+
         metrics = trainer.callback_metrics
-        parts = [f"epoch={trainer.current_epoch}  step={trainer.global_step + 1}"]
+        parts = [
+            f"epoch={trainer.current_epoch}  step={trainer.global_step + 1}",
+            f"s/step={secs_per_step:.2f}",
+        ]
         for key in self._KEYS:
             if key in metrics:
                 parts.append(f"{key}={metrics[key]:.4f}")
@@ -360,7 +377,8 @@ def main() -> None:
 
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
-        format="%(levelname)s:%(name)s:%(message)s",
+        format="%(name)s: %(message)s",
+        handlers=[RichHandler(rich_tracebacks=True, show_time=False)],
     )
 
     torch.set_float32_matmul_precision("high")
@@ -459,7 +477,6 @@ def main() -> None:
         periodic_checkpoint_callback,
         lr_monitor,
         terminal_logger,
-        RichProgressBar(),
     ]
 
     # ---------------------------------------------------------------- logger
