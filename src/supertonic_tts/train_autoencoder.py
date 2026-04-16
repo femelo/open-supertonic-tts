@@ -57,7 +57,8 @@ class TerminalMetricsCallback(lightning.Callback):
     def __init__(self, log_every_n_steps: int = 200) -> None:
         self.log_every_n_steps = log_every_n_steps
         self._t_last: float = 0.0
-        self._steps_since_log: int = 0
+        self._batches_since_log: int = 0
+        self._total_batches: int = 0
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx) -> None:  # type: ignore[override]  # noqa: ARG002
         if self._t_last == 0.0:
@@ -71,13 +72,14 @@ class TerminalMetricsCallback(lightning.Callback):
         batch: object,
         batch_idx: int,
     ) -> None:
-        self._steps_since_log += 1
-        if (trainer.global_step + 1) % self.log_every_n_steps != 0:
+        self._batches_since_log += 1
+        self._total_batches += 1
+        if self._total_batches % self.log_every_n_steps != 0:
             return
         now = time.perf_counter()
-        secs_per_step = (now - self._t_last) / max(self._steps_since_log, 1)
+        secs_per_step = (now - self._t_last) / max(self._batches_since_log, 1)
         self._t_last = now
-        self._steps_since_log = 0
+        self._batches_since_log = 0
 
         metrics = trainer.callback_metrics
         parts = [
