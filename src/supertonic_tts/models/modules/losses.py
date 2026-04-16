@@ -184,6 +184,27 @@ def generator_loss(disc_outputs: list[torch.Tensor]) -> tuple[torch.Tensor, list
     return loss, gen_losses
 
 
+def _tprls_l_rel(dr: torch.Tensor, dg: torch.Tensor) -> torch.Tensor:
+    """Compute the L_rel term for TPRLS safely.
+
+    torch.mean(tensor[mask]) returns NaN when the mask is all-False, which
+    happens when the discriminator is saturated (all outputs clamped to ±3,
+    so dr−dg is a constant and the median equals every element, leaving
+    no values strictly below it).  We use a safe masked mean instead.
+    """
+    dr = dr.float().clamp(-3.0, 3.0)
+    dg = dg.float().clamp(-3.0, 3.0)
+    diff = dr - dg
+    m_DG = torch.median(diff)
+    mask = (diff < m_DG).float()
+    diffs_sq = (diff - m_DG) ** 2
+    # Safe mean: if mask is all-zero (saturated discriminator), L_rel = 0
+    # and the loss contribution is tau - relu(tau - 0) = 0, providing no
+    # gradient — correct behaviour when the discriminator is fully confident.
+    n = mask.sum().clamp(min=1.0)
+    return (diffs_sq * mask).sum() / n
+
+
 """ https://dl.acm.org/doi/abs/10.1145/3573834.3574506 """
 def discriminator_tprls_loss(
     disc_real_outputs: list[torch.Tensor],
@@ -191,11 +212,8 @@ def discriminator_tprls_loss(
 ) -> torch.Tensor:
     loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
-        dr = dr.float().clamp(-3.0, 3.0)
-        dg = dg.float().clamp(-3.0, 3.0)
         tau = 0.04
-        m_DG = torch.median((dr-dg))
-        L_rel = torch.mean((((dr - dg) - m_DG) ** 2)[dr < dg + m_DG])
+        L_rel = _tprls_l_rel(dr, dg)
         loss += tau - F.relu(tau - L_rel)
     return loss
 
@@ -206,11 +224,8 @@ def generator_tprls_loss(
 ) -> torch.Tensor:
     loss = torch.tensor(0.0, device=disc_generated_outputs[0].device)
     for dg, dr in zip(disc_real_outputs, disc_generated_outputs):
-        dr = dr.float().clamp(-3.0, 3.0)
-        dg = dg.float().clamp(-3.0, 3.0)
         tau = 0.04
-        m_DG = torch.median((dr - dg))
-        L_rel = torch.mean((((dr - dg) - m_DG) ** 2)[dr < dg + m_DG])
+        L_rel = _tprls_l_rel(dr, dg)
         loss += tau - F.relu(tau - L_rel)
     return loss
 
