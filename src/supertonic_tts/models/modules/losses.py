@@ -400,10 +400,10 @@ class WavLMLoss(nn.Module):
             param.requires_grad = False
         self.wd = wd
         self.resample = torchaudio.transforms.Resample(model_sr, slm_sr)
-        n_wavlm_layers = len(self.wavlm.base_model.encoder.layer)
+        n_wavlm_layers = len(self.wavlm.base_model.encoder.layers)
         self.layers_to_match: list[int] = layers_to_match if layers_to_match is not None else list(range(7))
         assert all(0 <= i < n_wavlm_layers for i in self.layers_to_match), \
-            f"layers_to_match indices must be in [0, {n_wavlm_layers})"
+            f"layers_to_match indices must be in [0, {n_wavlm_layers}), got {self.layers_to_match}"
 
     def _select(self: WavLMLoss, embeddings: tuple | list) -> list[torch.Tensor]:
         return [embeddings[i] for i in self.layers_to_match]
