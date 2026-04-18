@@ -274,7 +274,7 @@ class WavLMDiscriminator(nn.Module):
     def __init__(
         self: WavLMDiscriminator,
         slm_hidden: int = 768,
-        slm_layers: int = 13,
+        slm_layers: int = 7,
         initial_channel: int = 64,
         use_spectral_norm: bool = False,
     ) -> None:

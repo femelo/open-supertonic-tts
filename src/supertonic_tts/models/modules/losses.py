@@ -392,6 +392,7 @@ class WavLMLoss(nn.Module):
         wd: WavLMDiscriminator,
         model_sr: int,
         slm_sr: int = 16000,
+        layers_to_match: list[int] | None = None,
     ) -> None:
         super().__init__()
         self.wavlm = AutoModel.from_pretrained(model)
@@ -399,11 +400,17 @@ class WavLMLoss(nn.Module):
             param.requires_grad = False
         self.wd = wd
         self.resample = torchaudio.transforms.Resample(model_sr, slm_sr)
+        n_wavlm_layers = len(self.wavlm.base_model.encoder.layer)
+        self.layers_to_match: list[int] = layers_to_match if layers_to_match is not None else list(range(7))
+        assert all(0 <= i < n_wavlm_layers for i in self.layers_to_match), \
+            f"layers_to_match indices must be in [0, {n_wavlm_layers})"
+
+    def _select(self: WavLMLoss, embeddings: tuple | list) -> list[torch.Tensor]:
+        return [embeddings[i] for i in self.layers_to_match]
 
     def encode(self: WavLMLoss, x: torch.Tensor) -> list[torch.Tensor]:
         x_r = self.resample(x)
         embeddings = self.wavlm(input_values=x_r.squeeze(1), output_hidden_states=True).hidden_states
-
         return list(embeddings)
 
     def forward(self: WavLMLoss, y_wav: torch.Tensor, y_rec: torch.Tensor) -> torch.Tensor:
@@ -414,7 +421,7 @@ class WavLMLoss(nn.Module):
         rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
 
         floss = torch.tensor(0.0, device=rec_embeddings[0].device)
-        for er, eg in zip(wav_embeddings, rec_embeddings):
+        for er, eg in zip(self._select(wav_embeddings), self._select(rec_embeddings)):
             floss += torch.mean(torch.abs(er - eg))
 
         return floss.mean()
@@ -422,7 +429,7 @@ class WavLMLoss(nn.Module):
     def generator(self: WavLMLoss, y_rec: torch.Tensor) -> torch.Tensor:
         rec_16 = self.resample(y_rec)
         rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
-        rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        rec_embeddings = torch.stack(self._select(rec_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
         y_df_hat_g = self.wd(rec_embeddings)
         loss_gen = torch.mean((1.0 - y_df_hat_g) ** 2)
 
@@ -435,8 +442,8 @@ class WavLMLoss(nn.Module):
             rec_16 = self.resample(y_rec)
             rec_embeddings = self.wavlm(input_values=rec_16.squeeze(), output_hidden_states=True).hidden_states
 
-            y_wav_embeddings = torch.stack(wav_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
-            y_rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+            y_wav_embeddings = torch.stack(self._select(wav_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+            y_rec_embeddings = torch.stack(self._select(rec_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
 
         y_d_rs = self.wd(y_wav_embeddings)
         y_d_gs = self.wd(y_rec_embeddings)
@@ -453,7 +460,7 @@ class WavLMLoss(nn.Module):
         with torch.no_grad():
             wav_16 = self.resample(y_wav)
             wav_embeddings = self.wavlm(input_values=wav_16.squeeze(), output_hidden_states=True).hidden_states
-            y_wav_embeddings = torch.stack(wav_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+            y_wav_embeddings = torch.stack(self._select(wav_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
 
         y_d_rs = self.wd(y_wav_embeddings)
 
@@ -465,7 +472,7 @@ class WavLMLoss(nn.Module):
         rec_embeddings: list[torch.Tensor],
     ) -> torch.Tensor:
         floss = torch.tensor(0.0, device=rec_embeddings[0].device)
-        for er, eg in zip(wav_embeddings, rec_embeddings):
+        for er, eg in zip(self._select(wav_embeddings), self._select(rec_embeddings)):
             floss += torch.mean(torch.abs(er - eg))
 
         return floss.mean()
@@ -474,7 +481,7 @@ class WavLMLoss(nn.Module):
         self: WavLMLoss,
         rec_embeddings: list[torch.Tensor],
     ) -> torch.Tensor:
-        y_rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_rec_embeddings = torch.stack(self._select(rec_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
         y_df_hat_g = self.wd(y_rec_embeddings)
         loss_gen = torch.mean((1.0 - y_df_hat_g) ** 2)
 
@@ -485,8 +492,8 @@ class WavLMLoss(nn.Module):
         wav_embeddings: list[torch.Tensor],
         rec_embeddings: list[torch.Tensor],
     ) -> torch.Tensor:
-        y_wav_embeddings = torch.stack(wav_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
-        y_rec_embeddings = torch.stack(rec_embeddings, dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_wav_embeddings = torch.stack(self._select(wav_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
+        y_rec_embeddings = torch.stack(self._select(rec_embeddings), dim=1).transpose(-1, -2).flatten(start_dim=1, end_dim=2)
         y_d_rs = self.wd(y_wav_embeddings)
         y_d_gs = self.wd(y_rec_embeddings)
 

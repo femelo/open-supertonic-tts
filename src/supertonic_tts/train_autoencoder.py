@@ -215,6 +215,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "to CPU and excluded from the optimizer.",
     )
     dsc.add_argument(
+        "--reset-wavlm-discriminator",
+        action="store_true",
+        default=False,
+        help="Re-initialise only the WavLM discriminator weights before training.",
+    )
+    dsc.add_argument(
         "--use-spectral-norm",
         action="store_true",
         default=False,
@@ -241,6 +247,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="HuggingFace model ID for the WavLM discriminator",
     )
     slm.add_argument("--slm-sr", type=int, default=16000)
+    slm.add_argument(
+        "--slm-layers",
+        type=int,
+        default=7,
+        help="Number of WavLM layers to use for SLM loss and WavLM discriminator (first N layers). "
+             "Default 7 uses only acoustic/phonetic layers, excluding higher semantic layers.",
+    )
     slm.add_argument(
         "--sample-rate",
         type=int,
@@ -438,6 +451,7 @@ def main() -> None:
         use_spectral_norm=args.use_spectral_norm,
         slm_model=args.slm_model,
         slm_sr=args.slm_sr,
+        slm_layers=args.slm_layers,
         sample_rate=args.sample_rate,
         c_mel=args.c_mel,
         c_gen=args.c_gen,
@@ -499,6 +513,8 @@ def main() -> None:
             "Discriminators re-initialised — use this when reintroducing adversarial "
             "losses after a warmup phase where discriminators were offloaded to CPU."
         )
+    if args.reset_wavlm_discriminator:
+        model.reset_wavlm_discriminator()
 
     # --------------------------------------------------- load decoder from ONNX
     if args.decoder_onnx:

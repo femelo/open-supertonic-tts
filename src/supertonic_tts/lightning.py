@@ -333,6 +333,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # WavLM / SLM
         slm_model: str = "microsoft/wavlm-base-plus",
         slm_sr: int = 16000,
+        slm_layers: int = 7,
         sample_rate: int = 44100,
         # training
         c_mel: float = 45.0,
@@ -390,7 +391,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         # Discriminators
         self.mpd = MultiPeriodDiscriminator(use_spectral_norm=use_spectral_norm)
         self.msd = MultiResolutionDiscriminator(use_spectral_norm=use_spectral_norm)
-        self.wd = WavLMDiscriminator(use_spectral_norm=use_spectral_norm)
+        self.wd = WavLMDiscriminator(slm_layers=slm_layers, use_spectral_norm=use_spectral_norm)
         # Losses wrappers
         self.stft_loss = MultiResolutionSTFTLoss()
         self.discriminator_loss = DiscriminatorLoss(
@@ -406,6 +407,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             wd=self.wd,
             model_sr=sample_rate,
             slm_sr=slm_sr,
+            layers_to_match=list(range(slm_layers)),
         )
         # WavLM is a large frozen model (~376MB). Keep it on CPU when the SLM
         # loss is disabled so it doesn't waste GPU memory the entire run.
@@ -480,32 +482,48 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             # no mapping found — keep as-is so the error is visible
             new_sd[k] = v
 
+        # Drop wd keys whose tensor shapes don't match the current model (e.g. when
+        # slm_layers changed so the input channel count of WavLMDiscriminator changed).
+        fresh_for_shapes = self.state_dict()
+        wd_shape_mismatch = False
+        for k in list(new_sd.keys()):
+            if not k.startswith("wavlm_loss.wd.") and not k.startswith("wd."):
+                continue
+            if k in fresh_for_shapes and new_sd[k].shape != fresh_for_shapes[k].shape:
+                del new_sd[k]
+                wd_shape_mismatch = True
+        if wd_shape_mismatch:
+            _LOGGER.warning(
+                "WavLM discriminator shape mismatch (slm_layers changed): "
+                "dropped stale wd keys. WavLM discriminator will start from fresh initialisation."
+            )
+
         # Fill any keys that ended up missing (e.g. spectral_norm _u/_v/original after
-        # dropping weight_norm original0/original1) with fresh model values so that
-        # strict=True load_state_dict succeeds.
+        # dropping weight_norm original0/original1, or wd keys dropped above) with fresh
+        # model values so that strict=True load_state_dict succeeds.
         missing = model_keys - set(new_sd.keys())
         norm_mismatch = False
         if missing:
-            fresh = self.state_dict()
+            fresh = fresh_for_shapes
             n_filled = 0
             for mk in missing:
-                if "parametrizations.weight" in mk:
+                if mk in fresh:
                     new_sd[mk] = fresh[mk]
                     n_filled += 1
-                    norm_mismatch = True
+                    if "parametrizations.weight" in mk:
+                        norm_mismatch = True
             if n_filled:
                 _LOGGER.warning(
-                    "Norm parametrization mismatch (weight_norm ↔ spectral_norm): "
-                    "dropped checkpoint discriminator keys, filled %d fresh keys. "
-                    "Discriminators and optimizer states will start from a clean initialisation.",
-                    n_filled,
+                    "Filled %d missing keys from fresh model state "
+                    "(norm mismatch=%s, wd shape mismatch=%s).",
+                    n_filled, norm_mismatch, wd_shape_mismatch,
                 )
 
         checkpoint["state_dict"] = new_sd
 
         # The optimizer parameter-group sizes changed (weight_norm adds extra params).
         # Clear the stale optimizer states so Lightning doesn't try to restore them.
-        if norm_mismatch and "optimizer_states" in checkpoint:
+        if (norm_mismatch or wd_shape_mismatch) and "optimizer_states" in checkpoint:
             _LOGGER.warning("Clearing optimizer states due to norm parametrization mismatch.")
             checkpoint["optimizer_states"] = []
 
@@ -527,6 +545,17 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                     if m.bias is not None:
                         nn.init.zeros_(m.bias)
         _LOGGER.info("Discriminator weights re-initialised on %s", device)
+
+    def reset_wavlm_discriminator(self) -> None:
+        """Re-initialise only the WavLM discriminator weights and move it to the current device."""
+        device = next(self.encoder.parameters()).device
+        self.wd.to(device)
+        for m in self.wd.modules():
+            if isinstance(m, (nn.Conv1d, nn.Linear)):
+                nn.init.trunc_normal_(m.weight, std=0.02)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+        _LOGGER.info("WavLM discriminator weights re-initialised on %s", device)
 
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
         """Replace the decoder with weights loaded from an ONNX file.
