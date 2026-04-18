@@ -455,8 +455,14 @@ class SpeechAutoencoderModel(lightning.LightningModule):
            (equivalent to passing --reset-discriminators).
         """
         sd = checkpoint["state_dict"]
-        model_keys = set(self.state_dict().keys())
-        if not (set(sd.keys()) - model_keys):
+        fresh_model_sd = self.state_dict()
+        model_keys = set(fresh_model_sd.keys())
+        has_key_diff = bool(set(sd.keys()) - model_keys)
+        has_shape_diff = any(
+            k in fresh_model_sd and sd[k].shape != fresh_model_sd[k].shape
+            for k in sd
+        )
+        if not has_key_diff and not has_shape_diff:
             return  # already compatible
 
         new_sd: dict = {}
@@ -482,20 +488,19 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             # no mapping found — keep as-is so the error is visible
             new_sd[k] = v
 
-        # Drop wd keys whose tensor shapes don't match the current model (e.g. when
-        # slm_layers changed so the input channel count of WavLMDiscriminator changed).
-        fresh_for_shapes = self.state_dict()
+        # Drop any keys whose tensor shapes don't match the current model (e.g. when
+        # slm_layers changed, the WavLMDiscriminator input channels change and the same
+        # wd module is registered under multiple paths: wd.*, wavlm_loss.wd.*,
+        # gen_group.4.*, dsc_group.2.*).
         wd_shape_mismatch = False
         for k in list(new_sd.keys()):
-            if not k.startswith("wavlm_loss.wd.") and not k.startswith("wd."):
-                continue
-            if k in fresh_for_shapes and new_sd[k].shape != fresh_for_shapes[k].shape:
+            if k in fresh_model_sd and new_sd[k].shape != fresh_model_sd[k].shape:
                 del new_sd[k]
                 wd_shape_mismatch = True
         if wd_shape_mismatch:
             _LOGGER.warning(
-                "WavLM discriminator shape mismatch (slm_layers changed): "
-                "dropped stale wd keys. WavLM discriminator will start from fresh initialisation."
+                "Shape mismatch detected (slm_layers changed?): "
+                "dropped stale keys. Affected modules will start from fresh initialisation."
             )
 
         # Fill any keys that ended up missing (e.g. spectral_norm _u/_v/original after
@@ -504,7 +509,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         missing = model_keys - set(new_sd.keys())
         norm_mismatch = False
         if missing:
-            fresh = fresh_for_shapes
+            fresh = fresh_model_sd
             n_filled = 0
             for mk in missing:
                 if mk in fresh:
