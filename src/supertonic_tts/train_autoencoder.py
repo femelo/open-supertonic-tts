@@ -60,17 +60,17 @@ class TerminalMetricsCallback(lightning.Callback):
         self._batches_since_log: int = 0
         self._total_batches: int = 0
 
-    def on_train_batch_start(self, trainer, pl_module, batch, batch_idx) -> None:  # type: ignore[override]  # noqa: ARG002
+    def on_train_batch_start(self, trainer, _pl_module, _batch, _batch_idx) -> None:  # type: ignore[override]
         if self._t_last == 0.0:
             self._t_last = time.perf_counter()
 
     def on_train_batch_end(
         self,
         trainer: lightning.Trainer,
-        pl_module: lightning.LightningModule,
-        outputs: object,
-        batch: object,
-        batch_idx: int,
+        _pl_module: lightning.LightningModule,
+        _outputs: object,
+        _batch: object,
+        _batch_idx: int,
     ) -> None:
         self._batches_since_log += 1
         self._total_batches += 1
@@ -94,7 +94,7 @@ class TerminalMetricsCallback(lightning.Callback):
     def on_validation_epoch_end(
         self,
         trainer: lightning.Trainer,
-        pl_module: lightning.LightningModule,
+        _pl_module: lightning.LightningModule,
     ) -> None:
         metrics = trainer.callback_metrics
         parts = [f"[val] epoch={trainer.current_epoch}"]
