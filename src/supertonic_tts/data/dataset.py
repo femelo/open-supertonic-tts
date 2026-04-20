@@ -47,6 +47,7 @@ class TensorfiedUtterance:
     text: str | None = None
     speaker_id: Tensor | None = None
     lang: str = "unk"
+    target_latent: Tensor | None = None  # (144, T_lat) — golden distillation target
 
     @property
     def spect_length(self) -> int:
@@ -65,6 +66,7 @@ class Batch:
     latent_sequence: Tensor | None = None
     latent_seq_length: Tensor | None = None
     langs: list[str] | None = None
+    target_latent: Tensor | None = None  # (B, 144, T_lat) — golden distillation targets
 
 
 class ResumableSampler(torch.utils.data.Sampler):
@@ -314,6 +316,23 @@ class UtteranceCollate:
             latent_sequence = self.encoder.encode(spect_seq_padded)
             latent_seq_length = spect_seq_length
 
+        # Stack golden distillation targets if present — pad along the time axis
+        target_latent: Tensor | None = None
+        if any(utt.target_latent is not None for utt in sorted_utterances):
+            max_lat_len = max(
+                utt.target_latent.size(-1) for utt in sorted_utterances
+                if utt.target_latent is not None
+            )
+            lat_channels = next(
+                utt.target_latent.size(0) for utt in sorted_utterances
+                if utt.target_latent is not None
+            )
+            target_latent = torch.zeros(n_utterances, lat_channels, max_lat_len)
+            for i, utt in enumerate(sorted_utterances):
+                if utt.target_latent is not None:
+                    T = utt.target_latent.size(-1)
+                    target_latent[i, :, :T] = utt.target_latent
+
         return Batch(
             spect_sequence=spect_seq_padded,
             spect_seq_length=spect_seq_length,
@@ -325,7 +344,70 @@ class UtteranceCollate:
             latent_sequence=latent_sequence,
             latent_seq_length=latent_seq_length,
             langs=langs,
+            target_latent=target_latent,
         )
+
+
+class GoldenUtteranceDataset(Dataset):
+    """Dataset that loads pre-generated golden (audio, spectrogram, latent) triples.
+
+    Each entry in the manifest JSONL must have fields:
+        ``audio_path``, ``spect_path``, ``latent_path``, ``lang`` (optional ``text``).
+    """
+
+    def __init__(self: GoldenUtteranceDataset, manifest_path: str | Path) -> None:
+        self.entries: list[dict] = []
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    self.entries.append(json.loads(line))
+        _LOGGER.info("GoldenUtteranceDataset: loaded %d entries from %s", len(self.entries), manifest_path)
+
+    def __len__(self: GoldenUtteranceDataset) -> int:
+        return len(self.entries)
+
+    def __getitem__(self: GoldenUtteranceDataset, idx: int) -> TensorfiedUtterance:
+        e = self.entries[idx]
+        return TensorfiedUtterance(
+            spectrogram=torch.load(e["spect_path"], weights_only=True),
+            audio_norm=torch.load(e["audio_path"], weights_only=True),
+            lang=e.get("lang", "unk"),
+            text=e.get("text"),
+            target_latent=torch.load(e["latent_path"], weights_only=True),
+        )
+
+
+class InterleavedLoader:
+    """Wraps a main DataLoader and injects batches from a golden DataLoader every N steps.
+
+    On golden steps (``step % golden_every == 0``) the batch yielded is drawn
+    from the golden loader (cycling). On all other steps the main loader batch
+    is used. The golden batch has ``Batch.target_latent`` set; regular batches
+    have it as ``None``.
+    """
+
+    def __init__(
+        self: InterleavedLoader,
+        main_loader: DataLoader,
+        golden_loader: DataLoader,
+        golden_every: int = 10,
+    ) -> None:
+        self._main = main_loader
+        self._golden = golden_loader
+        self._golden_every = golden_every
+
+    def __len__(self: InterleavedLoader) -> int:
+        return len(self._main)
+
+    def __iter__(self: InterleavedLoader):
+        from itertools import cycle
+        golden_cycle = cycle(self._golden)
+        for step, batch in enumerate(self._main):
+            if step % self._golden_every == 0:
+                yield next(golden_cycle)
+            else:
+                yield batch
 
 
 class UtteranceDataModule(lightning.LightningDataModule):
@@ -341,6 +423,8 @@ class UtteranceDataModule(lightning.LightningDataModule):
         max_spect_length: int | None = None,
         val_dataset_paths: list[str | Path] | None = None,
         min_audio_length: int = 65536,
+        golden_dataset_path: str | Path | None = None,
+        golden_every: int = 10,
     ):
         super().__init__()
         self.dataset_paths = dataset_paths
@@ -350,6 +434,8 @@ class UtteranceDataModule(lightning.LightningDataModule):
         self.max_seq_length = max_seq_length
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.golden_dataset_path = golden_dataset_path
+        self.golden_every = golden_every
 
         # Dataset splits
         self._datasets: dict[str, Dataset] = {}
@@ -415,14 +501,29 @@ class UtteranceDataModule(lightning.LightningDataModule):
         if self._train_sampler is not None and "train_sampler" in state:
             self._train_sampler.load_state_dict(state["train_sampler"])
 
-    def train_dataloader(self: UtteranceDataModule) -> DataLoader:
-        return DataLoader(
+    def train_dataloader(self: UtteranceDataModule) -> DataLoader | InterleavedLoader:
+        main_loader = DataLoader(
             self._datasets["training"],
             batch_size=self.batch_size,
             sampler=self._train_sampler,
             collate_fn=self.collate_fn,
             num_workers=self.num_workers,
         )
+        if self.golden_dataset_path is None:
+            return main_loader
+        golden_ds = GoldenUtteranceDataset(self.golden_dataset_path)
+        # Golden dataset uses a simpler collate — no encoder, no max_spect_length crop
+        # (golden utterances are short synthetic samples, typically < 5 s)
+        golden_collate = UtteranceCollate(segment_size=self.collate_fn.segment_size)
+        golden_loader = DataLoader(
+            golden_ds,
+            batch_size=self.batch_size,
+            shuffle=True,
+            collate_fn=golden_collate,
+            num_workers=min(self.num_workers, 2),
+            drop_last=False,
+        )
+        return InterleavedLoader(main_loader, golden_loader, golden_every=self.golden_every)
 
     def val_dataloader(self: UtteranceDataModule) -> DataLoader:
         return DataLoader(

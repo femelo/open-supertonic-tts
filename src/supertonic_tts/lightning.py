@@ -53,6 +53,7 @@ class _AutoencoderHparams:
     c_slm: float
     c_mel: float
     c_dsc: float
+    c_distill: float
     grad_clip: float
     learning_rate: float
     lr_discriminator: float
@@ -340,6 +341,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         c_gen: float = 1.0,
         c_dsc: float = 1.0,
         c_slm: float = 1.0,
+        c_distill: float = 1.0,
         learning_rate: float = 2e-4,
         lr_discriminator: float | None = None,
         betas: tuple[float, float] = (0.8, 0.99),
@@ -644,11 +646,22 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 if use_adv
                 else torch.tensor(0.0, device=self.device)
             )
+            # Latent distillation loss — only on golden batches (target_latent is not None)
+            use_distill = self._hp.c_distill > 0 and batch.target_latent is not None
+            if use_distill:
+                target = batch.target_latent.to(x_latent_hat)  # type: ignore[union-attr]
+                T = min(x_latent_hat.size(-1), target.size(-1))
+                loss_distill = torch.nn.functional.mse_loss(
+                    x_latent_hat[..., :T], target[..., :T]
+                )
+            else:
+                loss_distill = torch.tensor(0.0, device=self.device)
             # Total generation loss
             loss_gen_all = (
                 self._hp.c_gen * loss_gen
                 + self._hp.c_slm * loss_slm
                 + self._hp.c_mel * loss_mel
+                + self._hp.c_distill * loss_distill
             )
 
             self.log_dict(
@@ -656,6 +669,7 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                     "loss_gen": loss_gen,
                     "loss_slm": loss_slm,
                     "loss_mel": loss_mel,
+                    "loss_distill": loss_distill,
                     "loss_gen_all": loss_gen_all,
                 },
                 batch_size=batch.audio_sequence.size(0),
