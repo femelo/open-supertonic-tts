@@ -706,11 +706,20 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                     "loss_gen": loss_gen,
                     "loss_slm": loss_slm,
                     "loss_mel": loss_mel,
-                    "loss_distill": loss_distill,
                     "loss_gen_all": loss_gen_all,
                 },
                 batch_size=batch.audio_sequence.size(0),
             )
+            # Log loss_distill only on golden batches so W&B shows the real value
+            # rather than a 1/golden_every diluted mean.
+            if use_distill:
+                self.log(
+                    "loss_distill",
+                    loss_distill,
+                    batch_size=batch.audio_sequence.size(0),
+                    on_step=True,
+                    on_epoch=False,
+                )
 
             return loss_gen_all
 
@@ -805,22 +814,11 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         optimizer_g, optimizer_d = optimizers
 
         # Replace the regular batch with a golden batch every golden_every steps
-        if self._golden_batch_count == 0:
-            _LOGGER.info(
-                "training_step: _golden_loader is %s, _golden_every=%d",
-                "SET" if self._golden_loader is not None else "NONE",
-                self._golden_every,
-            )
         if (
             self._golden_loader is not None
             and self._golden_batch_count % self._golden_every == 0
         ):
             batch = self._fetch_golden_batch()
-            _LOGGER.info(
-                "Golden batch injected at count=%d, target_latent=%s",
-                self._golden_batch_count,
-                None if batch.target_latent is None else tuple(batch.target_latent.shape),
-            )
         self._golden_batch_count += 1
 
         self.toggle_optimizer(optimizer_g)
