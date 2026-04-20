@@ -614,6 +614,10 @@ def generate_golden_dataset(
 
 
 def main() -> None:
+    # One torch thread per process prevents OpenMP/MKL oversubscription when the
+    # script is launched in parallel (e.g. multiple processes via xargs or GNU parallel).
+    torch.set_num_threads(1)
+
     parser = argparse.ArgumentParser(
         description="Generate golden (audio, spectrogram, latent) pairs for distillation training",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
