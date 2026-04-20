@@ -20,6 +20,7 @@ import argparse
 import json
 import logging
 import random
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import torch
@@ -411,6 +412,74 @@ def load_styles(styles_dir: Path) -> list[dict[str, torch.Tensor]]:
     return styles
 
 
+def _generate_one(
+    task_id: int,
+    lang: str,
+    idx: int,
+    text: str,
+    styles: list[dict[str, torch.Tensor]],
+    jitter_amount: float,
+    n_steps: int,
+    sample_rate: int,
+    output_dir: Path,
+    device: str,
+    generator,   # SpeechGenerator — shared across threads (read-only in eval mode)
+    decoder,     # SpeechDecoder
+    preprocessor,  # SpeechPreprocessor
+    vectorizer,
+) -> dict:
+    """Generate one (audio, spect, latent) triple. Thread-safe."""
+    # Fixed seed for the flow ODE initial noise — every task starts from the same
+    # noise realisation so that only the conditioning (text + style) drives the
+    # output difference. The style jitter uses the global RNG (stochastic).
+    noise_gen = torch.Generator()
+    noise_gen.manual_seed(42)
+
+    pair_id = f"{lang}_{idx:04d}"
+    audio_path = output_dir / f"{pair_id}_audio.pt"
+    spect_path = output_dir / f"{pair_id}_spect.pt"
+    latent_path = output_dir / f"{pair_id}_latent.pt"
+
+    tokens, text_mask = vectorizer.tokenize([text], lang_seq=lang)
+    tokens = tokens.to(device)
+    text_mask = text_mask.to(device)
+
+    style = create_synthetic_style_jitter(styles, jitter_amount)
+    style_ttl = style["style_ttl"].to(device)
+    style_dp = style["style_dp"].to(device)
+
+    with torch.no_grad():
+        lat_hat, _ = generator.predict(
+            tokens,
+            txt_msk=text_mask,
+            ttl_enc_stl_emb=style_ttl,
+            dur_prd_stl_emb=style_dp,
+            n_steps=n_steps,
+            speech_decoder=None,
+            noise_generator=noise_gen,
+        )
+        audio_flat = decoder.decode(lat_hat)          # (1, T_audio)
+        audio_norm = audio_flat.unsqueeze(1)           # (1, 1, T_audio)
+        peak = audio_norm.abs().max().clamp(min=1e-6)
+        audio_norm = (audio_norm / peak).squeeze(1)    # (1, T_audio)
+        spect = preprocessor(audio_norm)               # (1, n_mels, T_spect)
+
+    audio_cpu = audio_norm.cpu()  # (1, T_audio)
+    torch.save(audio_cpu, audio_path)
+    torch.save(spect.squeeze(0).cpu(), spect_path)         # (n_mels, T_spect)
+    torch.save(lat_hat.squeeze(0).cpu(), latent_path)      # (144, T_lat)
+    torchaudio.save(str(audio_path.with_suffix(".wav")), audio_cpu.float(), sample_rate)
+
+    return {
+        "audio_path": str(audio_path.resolve()),
+        "spect_path": str(spect_path.resolve()),
+        "latent_path": str(latent_path.resolve()),
+        "lang": lang,
+        "text": text,
+        "_pair_id": pair_id,  # used for sorting; stripped before writing
+    }
+
+
 def generate_golden_dataset(
     onnx_dir: Path,
     styles_dir: Path,
@@ -420,6 +489,7 @@ def generate_golden_dataset(
     jitter_amount: float,
     sample_rate: int,
     device: str = "cpu",
+    num_workers: int = 4,
 ) -> None:
     from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
     from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
@@ -430,6 +500,7 @@ def generate_golden_dataset(
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # ---- load models once ------------------------------------------------
     _LOGGER.info("Loading PyTorch models from ONNX weights in %s", onnx_dir)
     generator = SpeechGenerator()
     generator.load_from_onnx(str(onnx_dir), training=False)
@@ -438,86 +509,73 @@ def generate_golden_dataset(
     decoder = SpeechDecoder.load_from_onnx(str(onnx_dir / "vocoder.onnx"), training=False)
     decoder = decoder.to(device).eval()
 
-    # SpeechPreprocessor produces the same mel spectrogram as the training preprocessor
     preprocessor = SpeechPreprocessor(sample_rate=sample_rate).to(device).eval()
 
     styles = load_styles(styles_dir)
     vectorizer = TextVectorizer()
 
-    manifest_path = output_dir / "golden_dataset.jsonl"
-    total = 0
+    # ---- build task list -------------------------------------------------
+    tasks = []
+    global_idx = 0
+    for lang, prompts in PROMPTS.items():
+        prompt_cycle = [prompts[i % len(prompts)] for i in range(pairs_per_lang)]
+        for idx, text in enumerate(prompt_cycle):
+            tasks.append((global_idx, lang, idx, text))
+            global_idx += 1
+
+    total_tasks = len(tasks)
+    _LOGGER.info(
+        "Generating %d pairs across %d languages with %d worker threads",
+        total_tasks, len(PROMPTS), num_workers,
+    )
+
+    # ---- parallel inference ----------------------------------------------
+    # ThreadPoolExecutor shares models in-memory (no copies, no re-loading).
+    # PyTorch releases the GIL during C++ forward passes, so N threads run
+    # inference concurrently. Each thread gets its own seeded RNG so style
+    # jitter is reproducible and independent across threads.
+    results: dict[str, dict] = {}
     failed = 0
 
+    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+        futures = {
+            pool.submit(
+                _generate_one,
+                seed, lang, idx, text,
+                styles, jitter_amount, n_steps, sample_rate,
+                output_dir, device,
+                generator, decoder, preprocessor, vectorizer,
+            ): (lang, idx)
+            for seed, lang, idx, text in tasks
+        }
+
+        done = 0
+        for fut in as_completed(futures):
+            lang, idx = futures[fut]
+            pair_id = f"{lang}_{idx:04d}"
+            try:
+                entry = fut.result()
+                results[entry["_pair_id"]] = entry
+            except Exception:
+                _LOGGER.exception("Failed on pair %s", pair_id)
+                failed += 1
+            done += 1
+            if done % 50 == 0:
+                _LOGGER.info("Completed %d/%d pairs", done, total_tasks)
+
+    # ---- write manifest in deterministic order ---------------------------
+    manifest_path = output_dir / "golden_dataset.jsonl"
     with manifest_path.open("w") as mf:
-        for lang, prompts in PROMPTS.items():
-            _LOGGER.info("Generating %d pairs for lang=%s", pairs_per_lang, lang)
-            prompt_cycle = [prompts[i % len(prompts)] for i in range(pairs_per_lang)]
+        for _, lang, idx, _ in sorted(tasks, key=lambda t: (t[1], t[2])):
+            pair_id = f"{lang}_{idx:04d}"
+            if pair_id in results:
+                entry = {k: v for k, v in results[pair_id].items() if k != "_pair_id"}
+                mf.write(json.dumps(entry) + "\n")
 
-            for idx, text in enumerate(prompt_cycle):
-                pair_id = f"{lang}_{idx:04d}"
-                audio_path = output_dir / f"{pair_id}_audio.pt"
-                spect_path = output_dir / f"{pair_id}_spect.pt"
-                latent_path = output_dir / f"{pair_id}_latent.pt"
-
-                try:
-                    # Tokenize
-                    tokens, text_mask = vectorizer.tokenize([text], lang_seq=lang)
-                    tokens = tokens.to(device)       # (1, T_text)
-                    text_mask = text_mask.to(device)  # (1, 1, T_text)
-
-                    # Build jittered style and move to device
-                    torch.manual_seed(total + idx)
-                    random.seed(total + idx)
-                    style = create_synthetic_style_jitter(styles, jitter_amount)
-                    style_ttl = style["style_ttl"].to(device)  # (1, 50, 256)
-                    style_dp = style["style_dp"].to(device)    # (1, 8, 16)
-
-                    # Run PyTorch inference pipeline
-                    with torch.no_grad():
-                        # lat_hat: (1, 144, T_lat) — the TTL latent for distillation
-                        lat_hat, _ = generator.predict(
-                            tokens,
-                            txt_msk=text_mask,
-                            ttl_enc_stl_emb=style_ttl,
-                            dur_prd_stl_emb=style_dp,
-                            n_steps=n_steps,
-                            speech_decoder=None,
-                        )
-                        audio_flat = decoder.decode(lat_hat)  # (1, T_audio)
-                        audio_norm = audio_flat.unsqueeze(1)  # (1, 1, T_audio)
-                        peak = audio_norm.abs().max().clamp(min=1e-6)
-                        audio_norm = (audio_norm / peak).squeeze(1)  # (1, T_audio)
-                        spect = preprocessor(audio_norm.squeeze(0).unsqueeze(0))  # (1, n_mels, T_spect) → squeeze to (n_mels, T_spect)
-
-                    # Save to CPU
-                    audio_cpu = audio_norm.squeeze(0).unsqueeze(0).cpu()  # (1, T_audio)
-                    torch.save(audio_cpu, audio_path)
-                    torch.save(spect.squeeze(0).cpu(), spect_path)         # (n_mels, T_spect)
-                    torch.save(lat_hat.squeeze(0).cpu(), latent_path)      # (144, T_lat)
-                    torchaudio.save(
-                        str(audio_path.with_suffix(".wav")),
-                        audio_cpu.float(),
-                        sample_rate,
-                    )
-
-                    entry = {
-                        "audio_path": str(audio_path.resolve()),
-                        "spect_path": str(spect_path.resolve()),
-                        "latent_path": str(latent_path.resolve()),
-                        "lang": lang,
-                        "text": text,
-                    }
-                    mf.write(json.dumps(entry) + "\n")
-                    total += 1
-
-                    if total % 50 == 0:
-                        _LOGGER.info("Generated %d/%d pairs", total, pairs_per_lang * len(PROMPTS))
-
-                except Exception:
-                    _LOGGER.exception("Failed on pair %s: %r", pair_id, text)
-                    failed += 1
-
-    _LOGGER.info("Done. Generated %d pairs (%d failed). Manifest: %s", total, failed, manifest_path)
+    _LOGGER.info(
+        "Done. Generated %d pairs (%d failed). Manifest: %s",
+        len(results), failed, manifest_path,
+    )
 
 
 def main() -> None:
@@ -537,6 +595,12 @@ def main() -> None:
     parser.add_argument("--jitter-amount", type=float, default=0.05)
     parser.add_argument("--sample-rate", type=int, default=44100)
     parser.add_argument("--device", default="cpu", help="Torch device for inference (cpu or cuda)")
+    parser.add_argument(
+        "--num-workers", type=int, default=4,
+        help="Number of parallel inference threads. Each thread shares the loaded models "
+             "and uses 1 PyTorch thread (set via torch.set_num_threads). "
+             "Good starting point: number of physical CPU cores.",
+    )
     args = parser.parse_args()
 
     generate_golden_dataset(
@@ -548,6 +612,7 @@ def main() -> None:
         jitter_amount=args.jitter_amount,
         sample_rate=args.sample_rate,
         device=args.device,
+        num_workers=args.num_workers,
     )
 
 

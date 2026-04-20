@@ -253,6 +253,7 @@ class SpeechGenerator(nn.Module):
         n_steps: int = 10,
         speed: float = 1.0,
         speech_decoder: SpeechDecoder | None = None,
+        noise_generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ttl_enc_stl_emb = (
             ttl_enc_stl_emb if ttl_enc_stl_emb is not None else self.ttl_enc_stl_emb
@@ -273,6 +274,7 @@ class SpeechGenerator(nn.Module):
             txt_msk=txt_msk,
             lat_msk=lat_msk,
             n_steps=n_steps,
+            noise_generator=noise_generator,
         )
         if speech_decoder is None:
             return lat_hat, duration

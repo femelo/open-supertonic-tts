@@ -146,12 +146,13 @@ class TextToLatentWrapper(nn.Module):
         txt_msk: torch.Tensor | None,
         lat_msk: torch.Tensor,
         n_steps: int = 10,
+        noise_generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         with torch.no_grad():
             B = txt_ids.size(0)
             T = lat_msk.size(-1)
             txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)
-            z = torch.randn(B, self.latent_dim, T).to(txt_ids.device)
+            z = torch.randn(B, self.latent_dim, T, generator=noise_generator).to(txt_ids.device)
             time_steps = (
                 (torch.arange(0, n_steps) / n_steps).view(-1, 1).to(txt_ids.device)
             )
