@@ -22,7 +22,6 @@ import logging
 import random
 from pathlib import Path
 
-import numpy as np
 import torch
 import torchaudio
 
@@ -412,92 +411,6 @@ def load_styles(styles_dir: Path) -> list[dict[str, torch.Tensor]]:
     return styles
 
 
-def build_latent_mask(latent_len: int) -> np.ndarray:
-    return np.ones((1, 1, latent_len), dtype=np.float32)
-
-
-def run_flow_matching(
-    sessions: dict,
-    text_ids: np.ndarray,
-    text_mask: np.ndarray,
-    style_ttl: np.ndarray,
-    style_dp: np.ndarray,
-    n_steps: int,
-    sample_rate: int,
-    base_chunk_size: int,
-    compress_factor: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Run the full TTS inference pipeline and return (latent_144, audio)."""
-    # 1. Encode text
-    text_emb = sessions["text_encoder"].run(
-        None,
-        {"text_ids": text_ids, "style_ttl": style_ttl, "text_mask": text_mask},
-    )[0]  # (1, 256, T_text)
-
-    # 2. Predict duration (seconds)
-    duration_arr = sessions["duration_predictor"].run(
-        None,
-        {"text_ids": text_ids, "style_dp": style_dp, "text_mask": text_mask},
-    )[0]  # scalar
-    duration_secs = float(duration_arr[0]) if duration_arr.ndim > 0 else float(duration_arr)
-
-    # 3. Compute latent length
-    wav_len = int(duration_secs * sample_rate)
-    latent_size = base_chunk_size * compress_factor  # 512 * 6 = 3072
-    latent_len = max(1, (wav_len + latent_size - 1) // latent_size)
-    latent_mask = build_latent_mask(latent_len)
-
-    # 4. Flow matching: Euler ODE with n_steps
-    rng = np.random.default_rng(42)
-    z = rng.standard_normal((1, 144, latent_len)).astype(np.float32)
-
-    for step in range(1, n_steps + 1):
-        current_step = np.array([step], dtype=np.float32)
-        total_step = np.array([n_steps], dtype=np.float32)
-        v = sessions["vector_estimator"].run(
-            None,
-            {
-                "noisy_latent": z,
-                "text_emb": text_emb,
-                "style_ttl": style_ttl,
-                "latent_mask": latent_mask,
-                "text_mask": text_mask,
-                "current_step": current_step,
-                "total_step": total_step,
-            },
-        )[0]
-        z = z + (1.0 / n_steps) * v
-
-    # z is now the clean latent (1, 144, latent_len)
-    # 5. Decode to audio
-    audio = sessions["vocoder"].run(None, {"latent": z})[0]  # (1, T_audio) or (T_audio,)
-    if audio.ndim == 1:
-        audio = audio[np.newaxis, :]
-    return z, audio
-
-
-def compute_mel_spectrogram(
-    audio_tensor: torch.Tensor,
-    sample_rate: int,
-    n_fft: int = 2048,
-    win_length: int = 2048,
-    hop_length: int = 512,
-    n_mels: int = 228,
-) -> torch.Tensor:
-    """Compute log-mel spectrogram matching the preprocessor's parameters."""
-    mel_transform = torchaudio.transforms.MelSpectrogram(
-        sample_rate=sample_rate,
-        n_fft=n_fft,
-        win_length=win_length,
-        hop_length=hop_length,
-        n_mels=n_mels,
-        power=1.0,
-    )
-    mel = mel_transform(audio_tensor.squeeze(0))  # (n_mels, T)
-    mel = torch.log(mel.clamp(min=1e-5))
-    return mel
-
-
 def generate_golden_dataset(
     onnx_dir: Path,
     styles_dir: Path,
@@ -506,29 +419,29 @@ def generate_golden_dataset(
     n_steps: int,
     jitter_amount: float,
     sample_rate: int,
-    base_chunk_size: int,
-    compress_factor: int,
+    device: str = "cpu",
 ) -> None:
-    try:
-        import onnxruntime as ort
-    except ImportError:
-        raise ImportError("onnxruntime is required. Install with: pip install onnxruntime-gpu")
+    from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
+    from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
+        SpeechDecoder,
+        SpeechPreprocessor,
+    )
+    from supertonic_tts.models.speech_generator import SpeechGenerator
 
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Load ONNX sessions
-    _LOGGER.info("Loading ONNX models from %s", onnx_dir)
-    sess_opts = ort.SessionOptions()
-    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    sessions = {
-        name: ort.InferenceSession(str(onnx_dir / f"{name}.onnx"), sess_opts, providers=providers)
-        for name in ("text_encoder", "duration_predictor", "vector_estimator", "vocoder")
-    }
+    _LOGGER.info("Loading PyTorch models from ONNX weights in %s", onnx_dir)
+    generator = SpeechGenerator()
+    generator.load_from_onnx(str(onnx_dir), training=False)
+    generator = generator.to(device).eval()
+
+    decoder = SpeechDecoder.load_from_onnx(str(onnx_dir / "vocoder.onnx"), training=False)
+    decoder = decoder.to(device).eval()
+
+    # SpeechPreprocessor produces the same mel spectrogram as the training preprocessor
+    preprocessor = SpeechPreprocessor(sample_rate=sample_rate).to(device).eval()
 
     styles = load_styles(styles_dir)
-
-    from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
     vectorizer = TextVectorizer()
 
     manifest_path = output_dir / "golden_dataset.jsonl"
@@ -538,8 +451,6 @@ def generate_golden_dataset(
     with manifest_path.open("w") as mf:
         for lang, prompts in PROMPTS.items():
             _LOGGER.info("Generating %d pairs for lang=%s", pairs_per_lang, lang)
-
-            # Cycle through prompts deterministically
             prompt_cycle = [prompts[i % len(prompts)] for i in range(pairs_per_lang)]
 
             for idx, text in enumerate(prompt_cycle):
@@ -551,48 +462,44 @@ def generate_golden_dataset(
                 try:
                     # Tokenize
                     tokens, text_mask = vectorizer.tokenize([text], lang_seq=lang)
-                    text_ids_np = tokens.numpy().astype(np.int64)      # (1, T_text)
-                    text_mask_np = text_mask.numpy().astype(np.float32)  # (1, 1, T_text)
+                    tokens = tokens.to(device)       # (1, T_text)
+                    text_mask = text_mask.to(device)  # (1, 1, T_text)
 
-                    # Build jittered style
+                    # Build jittered style and move to device
                     torch.manual_seed(total + idx)
                     random.seed(total + idx)
                     style = create_synthetic_style_jitter(styles, jitter_amount)
-                    style_ttl_np = style["style_ttl"].numpy()  # (1, 50, 256) — batch dim already in JSON dims
-                    style_dp_np = style["style_dp"].numpy()    # (1, 8, 16)
+                    style_ttl = style["style_ttl"].to(device)  # (1, 50, 256)
+                    style_dp = style["style_dp"].to(device)    # (1, 8, 16)
 
-                    # Run ONNX pipeline
-                    latent_np, audio_np = run_flow_matching(
-                        sessions,
-                        text_ids_np,
-                        text_mask_np,
-                        style_ttl_np,
-                        style_dp_np,
-                        n_steps,
+                    # Run PyTorch inference pipeline
+                    with torch.no_grad():
+                        # lat_hat: (1, 144, T_lat) — the TTL latent for distillation
+                        lat_hat, _ = generator.predict(
+                            tokens,
+                            txt_msk=text_mask,
+                            ttl_enc_stl_emb=style_ttl,
+                            dur_prd_stl_emb=style_dp,
+                            n_steps=n_steps,
+                            speech_decoder=None,
+                        )
+                        audio_flat = decoder.decode(lat_hat)  # (1, T_audio)
+                        audio_norm = audio_flat.unsqueeze(1)  # (1, 1, T_audio)
+                        peak = audio_norm.abs().max().clamp(min=1e-6)
+                        audio_norm = (audio_norm / peak).squeeze(1)  # (1, T_audio)
+                        spect = preprocessor(audio_norm.squeeze(0).unsqueeze(0))  # (1, n_mels, T_spect) → squeeze to (n_mels, T_spect)
+
+                    # Save to CPU
+                    audio_cpu = audio_norm.squeeze(0).unsqueeze(0).cpu()  # (1, T_audio)
+                    torch.save(audio_cpu, audio_path)
+                    torch.save(spect.squeeze(0).cpu(), spect_path)         # (n_mels, T_spect)
+                    torch.save(lat_hat.squeeze(0).cpu(), latent_path)      # (144, T_lat)
+                    torchaudio.save(
+                        str(audio_path.with_suffix(".wav")),
+                        audio_cpu.float(),
                         sample_rate,
-                        base_chunk_size,
-                        compress_factor,
                     )
 
-                    # Convert to tensors
-                    latent_t = torch.from_numpy(latent_np).squeeze(0)  # (144, T_lat)
-                    audio_t = torch.from_numpy(audio_np)               # (1, T_audio) or (T_audio,)
-                    if audio_t.ndim == 1:
-                        audio_t = audio_t.unsqueeze(0)
-                    audio_t = audio_t.unsqueeze(0)  # (1, 1, T_audio)
-                    # Normalize to [-1, 1]
-                    peak = audio_t.abs().max().clamp(min=1e-6)
-                    audio_norm_t = (audio_t / peak).squeeze(0)  # (1, T_audio)
-
-                    # Compute mel spectrogram
-                    spect_t = compute_mel_spectrogram(audio_norm_t, sample_rate)  # (n_mels, T_spect)
-
-                    # Save tensors
-                    torch.save(audio_norm_t, audio_path)
-                    torch.save(spect_t, spect_path)
-                    torch.save(latent_t, latent_path)
-
-                    # Write manifest entry
                     entry = {
                         "audio_path": str(audio_path.resolve()),
                         "spect_path": str(spect_path.resolve()),
@@ -629,8 +536,7 @@ def main() -> None:
     parser.add_argument("--n-steps", type=int, default=10)
     parser.add_argument("--jitter-amount", type=float, default=0.05)
     parser.add_argument("--sample-rate", type=int, default=44100)
-    parser.add_argument("--base-chunk-size", type=int, default=512)
-    parser.add_argument("--compress-factor", type=int, default=6)
+    parser.add_argument("--device", default="cpu", help="Torch device for inference (cpu or cuda)")
     args = parser.parse_args()
 
     generate_golden_dataset(
@@ -641,8 +547,7 @@ def main() -> None:
         n_steps=args.n_steps,
         jitter_amount=args.jitter_amount,
         sample_rate=args.sample_rate,
-        base_chunk_size=args.base_chunk_size,
-        compress_factor=args.compress_factor,
+        device=args.device,
     )
 
 
