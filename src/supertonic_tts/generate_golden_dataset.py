@@ -558,8 +558,8 @@ def generate_golden_dataset(
                     torch.manual_seed(total + idx)
                     random.seed(total + idx)
                     style = create_synthetic_style_jitter(styles, jitter_amount)
-                    style_ttl_np = style["style_ttl"].unsqueeze(0).numpy()  # (1, 50, 256)
-                    style_dp_np = style["style_dp"].unsqueeze(0).numpy()    # (1, 8, 16)
+                    style_ttl_np = style["style_ttl"].numpy()  # (1, 50, 256) — batch dim already in JSON dims
+                    style_dp_np = style["style_dp"].numpy()    # (1, 8, 16)
 
                     # Run ONNX pipeline
                     latent_np, audio_np = run_flow_matching(
