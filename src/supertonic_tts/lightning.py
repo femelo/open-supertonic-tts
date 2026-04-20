@@ -1,7 +1,7 @@
 from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Sequence, cast
+from typing import Iterator, Sequence, cast
 import lightning
 from lightning.pytorch.core.optimizer import LightningOptimizer
 from lightning.pytorch.loggers import WandbLogger
@@ -10,6 +10,7 @@ import logging
 
 import torch
 import torch.nn as nn
+from torch.utils.data import DataLoader
 
 from supertonic_tts.models.speech_generator import SpeechGenerator
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
@@ -435,6 +436,12 @@ class SpeechAutoencoderModel(lightning.LightningModule):
         self._x_speech_hat_embed: list[torch.Tensor] | None = None
         self._x_speech_trimmed: torch.Tensor | None = None
 
+        # Golden dataset injection — populated by set_golden_loader() in train script
+        self._golden_loader: DataLoader | None = None
+        self._golden_iter: Iterator[Batch] | None = None
+        self._golden_every: int = 10
+        self._golden_batch_count: int = 0
+
     @property
     def _hp(self) -> _AutoencoderHparams:
         return cast(_AutoencoderHparams, self.hparams)
@@ -563,6 +570,36 @@ class SpeechAutoencoderModel(lightning.LightningModule):
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
         _LOGGER.info("WavLM discriminator weights re-initialised on %s", device)
+
+    def set_golden_loader(
+        self: SpeechAutoencoderModel,
+        loader: DataLoader,
+        golden_every: int = 10,
+    ) -> None:
+        """Attach a golden DataLoader whose batches are injected every N training steps."""
+        self._golden_loader = loader
+        self._golden_iter = iter(loader)
+        self._golden_every = golden_every
+        self._golden_batch_count = 0
+        _LOGGER.info("Golden loader attached — injecting every %d steps", golden_every)
+
+    @staticmethod
+    def _move_batch_to_device(batch: Batch, device: torch.device) -> Batch:
+        def _t(x: torch.Tensor | None) -> torch.Tensor | None:
+            return x.to(device) if x is not None else None
+        return Batch(
+            spect_sequence=batch.spect_sequence.to(device),
+            spect_seq_length=batch.spect_seq_length.to(device),
+            audio_sequence=batch.audio_sequence.to(device),
+            audio_seq_length=batch.audio_seq_length.to(device),
+            token_sequence=_t(batch.token_sequence),
+            token_seq_length=_t(batch.token_seq_length),
+            token_seq_mask=_t(batch.token_seq_mask),
+            latent_sequence=_t(batch.latent_sequence),
+            latent_seq_length=_t(batch.latent_seq_length),
+            langs=batch.langs,
+            target_latent=_t(batch.target_latent),
+        )
 
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:
         """Replace the decoder with weights loaded from an ONNX file.
@@ -753,10 +790,27 @@ class SpeechAutoencoderModel(lightning.LightningModule):
 
             return loss_dsc_all
 
+    def _fetch_golden_batch(self: SpeechAutoencoderModel) -> Batch:
+        assert self._golden_loader is not None and self._golden_iter is not None
+        try:
+            golden_batch = next(self._golden_iter)
+        except StopIteration:
+            self._golden_iter = iter(self._golden_loader)
+            golden_batch = next(self._golden_iter)
+        return self._move_batch_to_device(golden_batch, self.device)
+
     def training_step(self: SpeechAutoencoderModel, batch: Batch) -> None:
         optimizers = self.optimizers()
         assert isinstance(optimizers, list)
         optimizer_g, optimizer_d = optimizers
+
+        # Replace the regular batch with a golden batch every golden_every steps
+        if (
+            self._golden_loader is not None
+            and self._golden_batch_count % self._golden_every == 0
+        ):
+            batch = self._fetch_golden_batch()
+        self._golden_batch_count += 1
 
         self.toggle_optimizer(optimizer_g)
         loss_gen = self.training_step_g(batch)

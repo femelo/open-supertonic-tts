@@ -501,21 +501,22 @@ class UtteranceDataModule(lightning.LightningDataModule):
         if self._train_sampler is not None and "train_sampler" in state:
             self._train_sampler.load_state_dict(state["train_sampler"])
 
-    def train_dataloader(self: UtteranceDataModule) -> DataLoader | InterleavedLoader:
-        main_loader = DataLoader(
+    def train_dataloader(self: UtteranceDataModule) -> DataLoader:
+        return DataLoader(
             self._datasets["training"],
             batch_size=self.batch_size,
             sampler=self._train_sampler,
             collate_fn=self.collate_fn,
             num_workers=self.num_workers,
         )
+
+    def build_golden_loader(self: UtteranceDataModule) -> DataLoader | None:
+        """Build and return a DataLoader for the golden dataset, or None if not configured."""
         if self.golden_dataset_path is None:
-            return main_loader
+            return None
         golden_ds = GoldenUtteranceDataset(self.golden_dataset_path)
-        # Golden dataset uses a simpler collate — no encoder, no max_spect_length crop
-        # (golden utterances are short synthetic samples, typically < 5 s)
         golden_collate = UtteranceCollate(segment_size=self.collate_fn.segment_size)
-        golden_loader = DataLoader(
+        return DataLoader(
             golden_ds,
             batch_size=self.batch_size,
             shuffle=True,
@@ -523,7 +524,6 @@ class UtteranceDataModule(lightning.LightningDataModule):
             num_workers=min(self.num_workers, 2),
             drop_last=False,
         )
-        return InterleavedLoader(main_loader, golden_loader, golden_every=self.golden_every)
 
     def val_dataloader(self: UtteranceDataModule) -> DataLoader:
         return DataLoader(

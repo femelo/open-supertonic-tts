@@ -574,6 +574,18 @@ def main() -> None:
         log_every_n_steps=10,
     )
 
+    # ------------------------------------------- attach golden loader to model
+    if args.golden_dataset_path:
+        data_module.setup("fit")
+        golden_loader = data_module.build_golden_loader()
+        if golden_loader is not None:
+            model.set_golden_loader(golden_loader, golden_every=args.golden_every)
+            _LOGGER.info(
+                "Golden dataset: %s  (injecting every %d steps)",
+                args.golden_dataset_path,
+                args.golden_every,
+            )
+
     # ------------------------------------------------------------------ fit
     _LOGGER.info(
         "Starting autoencoder training — output dir: %s", args.output_dir
