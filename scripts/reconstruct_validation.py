@@ -129,14 +129,14 @@ def main() -> None:
     for entry in all_scores:
         by_lang[entry[0]].append(entry)
 
-    # dataset_idx → (lang, rank_within_lang)
-    selected: dict[int, tuple[str, int]] = {}
+    # dataset_idx → lang
+    selected: dict[int, str] = {}
     for lang, entries in sorted(by_lang.items()):
         n = max(1, math.ceil(len(entries) * args.top_p / 100.0))
         worst = sorted(entries, key=lambda x: x[1], reverse=True)[:n]
         _LOG.info("  %s: %d clips total → selecting %d worst", lang, len(entries), n)
-        for rank, (_, score, idx) in enumerate(worst):
-            selected[idx] = (lang, rank)
+        for _, score, idx in worst:
+            selected[idx] = lang
 
     # ------------------------------------------ pass 2: re-encode and save
     _LOG.info("Pass 2 — saving %d clips …", len(selected))
@@ -144,7 +144,7 @@ def main() -> None:
 
     # Iterate dataset in order and save only selected indices
     for idx in sorted(selected):
-        lang, rank = selected[idx]
+        lang = selected[idx]
         utt = dataset[idx]
 
         spect = utt.spectrogram.unsqueeze(0).to(device)   # (1, n_mels, T)
@@ -157,9 +157,8 @@ def main() -> None:
         lang_dir = output_dir / lang
         lang_dir.mkdir(parents=True, exist_ok=True)
 
-        # Score from pass 1 for the filename
         _, score, _ = all_scores[idx]
-        out_path = lang_dir / f"{rank:05d}_score{score:.4f}.wav"
+        out_path = lang_dir / f"{idx:06d}_score{score:.4f}.wav"
         torchaudio.save(str(out_path), x_hat.unsqueeze(0), sample_rate)
         saved += 1
 
