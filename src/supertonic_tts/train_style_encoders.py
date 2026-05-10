@@ -52,6 +52,24 @@ from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor i
 _LOGGER = logging.getLogger("supertonic_tts.train_style_encoders")
 
 
+def _load_speech_encoder(path: str) -> SpeechEncoder:
+    """Load a SpeechEncoder from a standalone .pt or a Lightning .ckpt."""
+    obj = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(obj, SpeechEncoder):
+        return obj
+    # Compiled encoder: torch.compile wraps the module; unwrap _orig_mod
+    if hasattr(obj, "_orig_mod") and isinstance(obj._orig_mod, SpeechEncoder):
+        return obj._orig_mod
+    if isinstance(obj, dict):
+        # Lightning checkpoint — reconstruct model and extract encoder
+        from supertonic_tts.lightning import SpeechAutoencoderModel
+        model = SpeechAutoencoderModel.load_from_checkpoint(path, map_location="cpu")
+        return model.encoder
+    raise ValueError(
+        f"Cannot load SpeechEncoder from {path!r}: unexpected type {type(obj).__name__}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Terminal logging callback
 # ---------------------------------------------------------------------------
@@ -195,8 +213,8 @@ class StyleEncoderModel(lightning.LightningModule):
 
         compressed_dim = lat_channels * lat_n_codebooks
 
-        # Frozen speech encoder — loaded from .pt, not trained
-        speech_encoder = SpeechEncoder.load(encoder_path)
+        # Frozen speech encoder — loaded from .pt or Lightning .ckpt
+        speech_encoder = _load_speech_encoder(encoder_path)
         speech_encoder.requires_grad_(False)
         speech_encoder.eval()
         self.speech_encoder = speech_encoder
