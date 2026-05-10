@@ -48,6 +48,8 @@ class TensorfiedUtterance:
     speaker_id: Tensor | None = None
     lang: str = "unk"
     target_latent: Tensor | None = None  # (144, T_lat) — golden distillation target
+    style_ttl: Tensor | None = None      # sampled TTL style embedding
+    style_dp: Tensor | None = None       # sampled duration-predictor style embedding
 
     @property
     def spect_length(self) -> int:
@@ -67,6 +69,8 @@ class Batch:
     latent_seq_length: Tensor | None = None
     langs: list[str] | None = None
     target_latent: Tensor | None = None  # (B, 144, T_lat) — golden distillation targets
+    style_ttl: Tensor | None = None      # (B, ...) sampled TTL style embeddings
+    style_dp: Tensor | None = None       # (B, ...) sampled duration-predictor style embeddings
 
 
 class ResumableSampler(torch.utils.data.Sampler):
@@ -333,6 +337,18 @@ class UtteranceCollate:
                     T = utt.target_latent.size(-1)
                     target_latent[i, :, :T] = utt.target_latent
 
+        # Stack style embeddings if present (fixed size — no padding needed)
+        style_ttl: Tensor | None = None
+        style_dp: Tensor | None = None
+        if any(utt.style_ttl is not None for utt in sorted_utterances):
+            style_ttl = torch.stack([
+                utt.style_ttl for utt in sorted_utterances if utt.style_ttl is not None
+            ])
+        if any(utt.style_dp is not None for utt in sorted_utterances):
+            style_dp = torch.stack([
+                utt.style_dp for utt in sorted_utterances if utt.style_dp is not None
+            ])
+
         return Batch(
             spect_sequence=spect_seq_padded,
             spect_seq_length=spect_seq_length,
@@ -345,6 +361,8 @@ class UtteranceCollate:
             latent_seq_length=latent_seq_length,
             langs=langs,
             target_latent=target_latent,
+            style_ttl=style_ttl,
+            style_dp=style_dp,
         )
 
 
@@ -375,6 +393,8 @@ class GoldenUtteranceDataset(Dataset):
             lang=e.get("lang", "unk"),
             text=e.get("text"),
             target_latent=torch.load(e["latent_path"], weights_only=True),
+            style_ttl=torch.load(e["style_ttl_path"], weights_only=True) if "style_ttl_path" in e else None,
+            style_dp=torch.load(e["style_dp_path"], weights_only=True) if "style_dp_path" in e else None,
         )
 
 

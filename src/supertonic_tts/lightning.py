@@ -599,6 +599,8 @@ class SpeechAutoencoderModel(lightning.LightningModule):
             latent_seq_length=_t(batch.latent_seq_length),
             langs=batch.langs,
             target_latent=_t(batch.target_latent),
+            style_ttl=_t(batch.style_ttl),
+            style_dp=_t(batch.style_dp),
         )
 
     def load_decoder_from_onnx(self: SpeechAutoencoderModel, onnx_path: str) -> None:

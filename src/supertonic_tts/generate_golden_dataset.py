@@ -439,6 +439,8 @@ def _generate_one(
     audio_path = output_dir / f"{pair_id}_audio.pt"
     spect_path = output_dir / f"{pair_id}_spect.pt"
     latent_path = output_dir / f"{pair_id}_latent.pt"
+    style_ttl_path = output_dir / f"{pair_id}_style_ttl.pt"
+    style_dp_path  = output_dir / f"{pair_id}_style_dp.pt"
 
     tokens, text_mask = vectorizer.tokenize([text], lang_seq=lang)
     tokens = tokens.to(device)
@@ -468,12 +470,16 @@ def _generate_one(
     torch.save(audio_cpu, audio_path)
     torch.save(spect.squeeze(0).cpu(), spect_path)         # (n_mels, T_spect)
     torch.save(lat_hat.squeeze(0).cpu(), latent_path)      # (144, T_lat)
+    torch.save(style_ttl.cpu(), style_ttl_path)
+    torch.save(style_dp.cpu(), style_dp_path)
     torchaudio.save(str(audio_path.with_suffix(".wav")), audio_cpu.float(), sample_rate)
 
     return {
         "audio_path": str(audio_path.resolve()),
         "spect_path": str(spect_path.resolve()),
         "latent_path": str(latent_path.resolve()),
+        "style_ttl_path": str(style_ttl_path.resolve()),
+        "style_dp_path": str(style_dp_path.resolve()),
         "lang": lang,
         "text": text,
         "_pair_id": pair_id,  # used for sorting; stripped before writing
