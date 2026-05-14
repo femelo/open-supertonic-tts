@@ -398,6 +398,130 @@ class GoldenUtteranceDataset(Dataset):
         )
 
 
+@dataclass
+class LatentBatch:
+    latent: Tensor          # (B, compressed_dim, T_lat) padded
+    lat_len: Tensor         # (B,) int32 — unpadded frame counts
+    lat_msk: Tensor         # (B, 1, T_lat) float
+    duration: Tensor        # (B,) float32 — ground truth durations in seconds
+    txt_ids: Tensor | None  # (B, T_txt) int64 — None when dataset has no text
+    txt_msk: Tensor | None  # (B, 1, T_txt) float — None when dataset has no text
+    langs: list[str]
+
+
+class LatentDataset(Dataset):
+    """Loads pre-computed compressed latents produced by precompute_latents.py.
+
+    Each entry in the manifest must have ``latent_path`` and ``duration``
+    fields.  When ``require_text=True`` (default), entries without a ``text``
+    field are skipped — this is required for CFM-mode training where the frozen
+    VectorFieldEstimator needs real text embeddings.
+    """
+
+    def __init__(
+        self,
+        manifest_path: str | Path,
+        min_lat_frames: int = 50,
+        require_text: bool = True,
+    ) -> None:
+        self.entries: list[dict] = []
+        n_missing_fields = 0
+        n_missing_text = 0
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                e = json.loads(line)
+                if "latent_path" not in e or "duration" not in e:
+                    n_missing_fields += 1
+                    continue
+                if require_text and not e.get("text"):
+                    n_missing_text += 1
+                    continue
+                self.entries.append(e)
+        if n_missing_fields:
+            _LOGGER.warning(
+                "LatentDataset: skipped %d entries missing latent_path/duration", n_missing_fields
+            )
+        if n_missing_text:
+            _LOGGER.warning(
+                "LatentDataset: skipped %d entries missing text (require_text=True)", n_missing_text
+            )
+        _LOGGER.info("LatentDataset: %d entries from %s", len(self.entries), manifest_path)
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def __getitem__(self, idx: int) -> dict:
+        e = self.entries[idx]
+        item: dict = {
+            "latent":   torch.load(e["latent_path"], weights_only=True),  # (compressed_dim, T_lat)
+            "duration": torch.tensor(e["duration"], dtype=torch.float32),
+            "lang":     e.get("lang", "unk"),
+        }
+        text = e.get("text")
+        if text is not None:
+            item["text"] = text
+            tokens = _get_vectorizer().tokenize_str(text, lang=item["lang"], return_tensor=False)
+            item["token_sequence"] = torch.tensor(tokens, dtype=torch.int64)
+        return item
+
+
+class LatentCollate:
+    """Collates LatentDataset items into a LatentBatch.
+
+    Pads latents along the time axis and computes masks.  Text tokens are
+    always collated; a ``ValueError`` is raised if any item in the batch is
+    missing a ``token_sequence`` (use ``LatentDataset(require_text=True)`` to
+    filter them out at load time).
+    """
+
+    def __call__(self, items: list[dict]) -> LatentBatch:
+        items = sorted(items, key=lambda x: x["latent"].size(-1), reverse=True)
+
+        B = len(items)
+        compressed_dim = items[0]["latent"].size(0)
+        max_lat_len = items[0]["latent"].size(-1)  # sorted descending
+
+        latents  = torch.zeros(B, compressed_dim, max_lat_len)
+        lat_len  = torch.zeros(B, dtype=torch.int32)
+        duration = torch.stack([item["duration"] for item in items])
+        langs    = [item["lang"] for item in items]
+
+        for i, item in enumerate(items):
+            T = item["latent"].size(-1)
+            latents[i, :, :T] = item["latent"]
+            lat_len[i] = T
+
+        lat_msk = length_to_mask(lat_len, max_len=max_lat_len)  # (B, 1, T_lat)
+
+        if any("token_sequence" not in item for item in items):
+            raise ValueError(
+                "LatentCollate: all items must have a token_sequence. "
+                "Use LatentDataset(require_text=True) to filter items without text."
+            )
+
+        max_txt = max(item["token_sequence"].size(0) for item in items)
+        txt_ids = torch.zeros(B, max_txt, dtype=torch.int64)
+        txt_len = torch.zeros(B, dtype=torch.int32)
+        for i, item in enumerate(items):
+            tl = item["token_sequence"].size(0)
+            txt_ids[i, :tl] = item["token_sequence"]
+            txt_len[i] = tl
+        txt_msk = length_to_mask(txt_len, max_len=max_txt)
+
+        return LatentBatch(
+            latent=latents,
+            lat_len=lat_len,
+            lat_msk=lat_msk,
+            duration=duration,
+            txt_ids=txt_ids,
+            txt_msk=txt_msk,
+            langs=langs,
+        )
+
+
 class InterleavedLoader:
     """Wraps a main DataLoader and injects batches from a golden DataLoader every N steps.
 
