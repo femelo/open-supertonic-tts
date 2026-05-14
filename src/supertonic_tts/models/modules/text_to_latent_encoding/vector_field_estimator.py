@@ -702,3 +702,10 @@ class VectorFieldEstimator(nn.Module):
         if not training:
             ve.eval()
         return ve
+
+    def save(self: VectorFieldEstimator, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "VectorFieldEstimator":
+        return torch.load(path, weights_only=False, map_location=map_location)

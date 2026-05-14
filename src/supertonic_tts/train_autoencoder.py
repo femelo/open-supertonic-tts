@@ -286,9 +286,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     loss.add_argument(
         "--c-distill",
         type=float,
-        default=1.0,
+        default=0.0,
         help="Weight for the latent distillation loss on golden batches (MSE between "
-             "encoder output and ONNX-generated target latent). Set to 0 to disable.",
+             "encoder output and ONNX-generated target latent). Requires --golden-dataset. "
+             "Defaults to 0 (disabled); set > 0 together with --golden-dataset to enable.",
     )
     loss.add_argument(
         "--r1-gamma",

@@ -170,3 +170,10 @@ class TextToLatentWrapper(nn.Module):
                 )
             z *= lat_msk
         return z
+
+    def save(self: TextToLatentWrapper, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "TextToLatentWrapper":
+        return torch.load(path, weights_only=False, map_location=map_location)

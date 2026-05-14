@@ -57,6 +57,13 @@ class DPStyleEncoder(nn.Module):
             x = block(x)
         return self.style_token_layer(x)  # (B, C_y=16, T_y=8)
 
+    def save(self: DPStyleEncoder, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "DPStyleEncoder":
+        return torch.load(path, weights_only=False, map_location=map_location)
+
 
 class DPTextEncoder(nn.Module):
     def __init__(

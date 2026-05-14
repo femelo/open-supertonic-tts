@@ -3,6 +3,7 @@ import datetime
 import json
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import random
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from supertonic_tts.models.modules.duration.duration_prediction import (
 )
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
     SpeechDecoder,
+    SpeechEncoder,
+    SpeechPreprocessor,
 )
 from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import (
     TextToLatentWrapper,
@@ -143,6 +146,34 @@ class SpeechGenerator(nn.Module):
     ) -> None:
         self.style = Style.load(style_path)
 
+    def _encode_ttl_style(
+        self: SpeechGenerator,
+        compressed: torch.Tensor,
+    ) -> torch.Tensor:
+        """Partition compressed latent into crop_len segments and average TTL embeddings.
+
+        Parameters
+        ----------
+        compressed:
+            Compressed latent ``(B, latent_dim, T_lat)``.
+
+        Returns
+        -------
+        style embedding ``(B, n_style, stl_dim)``.
+        """
+        T_lat = compressed.size(-1)
+        crop_len = self.crop_len
+        chunks: list[torch.Tensor] = []
+        for start in range(0, T_lat - crop_len + 1, crop_len):
+            chunk = compressed[:, :, start : start + crop_len]
+            chunks.append(self.lat_encoder.style_encoder(chunk))
+        if chunks:
+            return torch.stack(chunks, dim=0).mean(dim=0)
+        # Latent shorter than one crop — pad to crop_len
+        pad = crop_len - T_lat
+        chunk = F.pad(compressed, (0, pad))
+        return self.lat_encoder.style_encoder(chunk)
+
     def export_voice_style(
         self: SpeechGenerator,
         lat_emb: torch.Tensor,
@@ -155,17 +186,15 @@ class SpeechGenerator(nn.Module):
         ----------
         lat_emb:
             Uncompressed latent from ``SpeechEncoder``, shape ``(B, C, T)``
-            channels-first (same input as ``forward``).  A single utterance
-            ``(1, C, T)`` is sufficient; if a batch is given the style
-            encoders average implicitly via their attention pooling.
+            channels-first.  A single utterance ``(1, C, T)`` is sufficient.
         output_path:
             Destination ``.json`` file.
         source_file:
             Optional filename to record in the metadata field.
         """
         with torch.no_grad():
-            lat_cf, _ = self.lat_compressor(lat_emb)                # (B, latent_dim, T), (B, 1, T)
-            stl_ttl_enc = self.lat_encoder.style_encoder(lat_cf)    # (B, n_style, stl_dim)
+            lat_cf, _ = self.lat_compressor(lat_emb)          # (B, latent_dim, T_lat)
+            stl_ttl_enc = self._encode_ttl_style(lat_cf)      # (B, n_style, stl_dim)
             stl_dur_prd = self.dur_predictor.style_encoder(lat_cf)  # (B, n_style, stl_dim)
 
         def _tensor_to_entry(t: torch.Tensor) -> dict:
@@ -191,6 +220,49 @@ class SpeechGenerator(nn.Module):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with output_path.open("w") as f:
             json.dump(style_dict, f)
+
+    def encode_voice_style(
+        self: SpeechGenerator,
+        audio: torch.Tensor,
+        speech_encoder: SpeechEncoder,
+        sample_rate: int = 44100,
+    ) -> Style:
+        """Extract voice style embeddings from a reference audio waveform.
+
+        The TTL style is computed by partitioning the compressed latent into
+        non-overlapping ``crop_len``-frame chunks and averaging the resulting
+        embeddings.  The DP style uses the full latent.
+
+        Parameters
+        ----------
+        audio:
+            Reference waveform, shape ``(B, T)`` or ``(T,)``, values in [-1, 1].
+        speech_encoder:
+            Trained :class:`SpeechEncoder` instance.
+        sample_rate:
+            Sample rate of ``audio`` in Hz (default 44100).
+
+        Returns
+        -------
+        :class:`~supertonic_tts.utils.style.Style` with ``ttl_enc`` and
+        ``dur_prd`` embeddings, each ``(1, n_style, stl_dim)``.
+        """
+        if audio.dim() == 1:
+            audio = audio.unsqueeze(0)  # (1, T)
+
+        device = next(self.parameters()).device
+        audio = audio.to(device)
+        speech_encoder = speech_encoder.to(device)
+
+        preprocessor = SpeechPreprocessor(sample_rate=sample_rate).to(device)
+        with torch.no_grad():
+            mel = preprocessor(audio)                                   # (B, n_mels, T_spect)
+            latent = speech_encoder(mel)                                # (B, lat_ch, T_spect)
+            compressed, _ = self.lat_compressor(latent)                # (B, latent_dim, T_lat)
+            stl_ttl = self._encode_ttl_style(compressed)               # (B, n_style, stl_dim)
+            stl_dp = self.dur_predictor.style_encoder(compressed)      # (B, n_style, stl_dim)
+
+        return Style(ttl_enc=stl_ttl, dur_prd=stl_dp)
 
     def get_latent_mask(
         self: SpeechGenerator,

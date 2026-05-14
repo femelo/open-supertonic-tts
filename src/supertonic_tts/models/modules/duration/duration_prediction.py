@@ -156,6 +156,13 @@ class DurationPredictor(nn.Module):
             dp.eval()
         return dp
 
+    def save(self: DurationPredictor, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "DurationPredictor":
+        return torch.load(path, weights_only=False, map_location=map_location)
+
 
 class DurationPredictorWrapper(nn.Module):
     DP_ONNX_FILE: str = "duration_predictor.onnx"
@@ -233,3 +240,10 @@ class DurationPredictorWrapper(nn.Module):
     ) -> torch.Tensor:
         duration = self.duration_predictor(txt_ids, stl_emb, txt_msk)
         return duration
+
+    def save(self: DurationPredictorWrapper, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "DurationPredictorWrapper":
+        return torch.load(path, weights_only=False, map_location=map_location)

@@ -61,6 +61,13 @@ class TTLStyleEncoder(nn.Module):
             x = block(x)
         return self.style_token_layer(x)  # (B, C_y=256, T_y=50)
 
+    def save(self: TTLStyleEncoder, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "TTLStyleEncoder":
+        return torch.load(path, weights_only=False, map_location=map_location)
+
 
 # ---------------------------------------------------------------------------
 # Text-to-latent Text Pre-Encoder
@@ -333,3 +340,10 @@ class TTLTextEncoder(nn.Module):
         if not training:
             te.eval()
         return te
+
+    def save(self: TTLTextEncoder, path: str) -> None:
+        torch.save(self, path)
+
+    @staticmethod
+    def load(path: str, map_location: str = "cpu") -> "TTLTextEncoder":
+        return torch.load(path, weights_only=False, map_location=map_location)

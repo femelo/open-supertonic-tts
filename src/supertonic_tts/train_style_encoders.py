@@ -377,12 +377,12 @@ class StyleEncoderModel(lightning.LightningModule):
         _LOGGER.info("Saved DP  style encoder → %s", dp_path)
 
     @staticmethod
-    def load_ttl_encoder(path: str) -> TTLStyleEncoder:
-        return torch.load(path, weights_only=False)
+    def load_ttl_encoder(path: str, map_location: str = "cpu") -> TTLStyleEncoder:
+        return torch.load(path, weights_only=False, map_location=map_location)
 
     @staticmethod
-    def load_dp_encoder(path: str) -> DPStyleEncoder:
-        return torch.load(path, weights_only=False)
+    def load_dp_encoder(path: str, map_location: str = "cpu") -> DPStyleEncoder:
+        return torch.load(path, weights_only=False, map_location=map_location)
 
 
 # ---------------------------------------------------------------------------
