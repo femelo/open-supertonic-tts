@@ -507,11 +507,13 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         compressed_dim = lat_channels * lat_n_codebooks
 
         # ---- Frozen generation head ----------------------------------------
-        lat_wrapper = TextToLatentWrapper.load(os.path.join(pt_dir, "ttl_encoder.pt"))
+        lat_wrapper = TextToLatentWrapper()
+        lat_wrapper.load_from_pt(pt_dir)
         lat_wrapper.requires_grad_(False)
         lat_wrapper.eval()
 
-        dur_wrapper = DurationPredictorWrapper.load(os.path.join(pt_dir, "dur_predictor.pt"))
+        dur_wrapper = DurationPredictorWrapper()
+        dur_wrapper.load_from_pt(pt_dir)
         dur_wrapper.requires_grad_(False)
         dur_wrapper.eval()
 
