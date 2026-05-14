@@ -538,6 +538,26 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         lat_wrapper.style_encoder = self.ttl_style_encoder
         dur_wrapper.style_encoder = self.dp_style_encoder
 
+        # Warm-start: load pre-trained style encoder weights from pt_dir if present.
+        # load_state_dict updates weights in-place, so both self.ttl_style_encoder
+        # and lat_wrapper.style_encoder (same object) see the update simultaneously.
+        ttl_se_path = os.path.join(pt_dir, "ttl-style-encoder.pt")
+        dp_se_path  = os.path.join(pt_dir, "dp-style-encoder.pt")
+        if os.path.exists(ttl_se_path) and os.path.exists(dp_se_path):
+            self.ttl_style_encoder.load_state_dict(
+                torch.load(ttl_se_path, map_location="cpu", weights_only=False).state_dict()
+            )
+            self.dp_style_encoder.load_state_dict(
+                torch.load(dp_se_path, map_location="cpu", weights_only=False).state_dict()
+            )
+            _LOGGER.info(
+                "Warm-starting style encoders from %s/{ttl,dp}-style-encoder.pt", pt_dir
+            )
+        else:
+            _LOGGER.info(
+                "No pre-trained style encoders found in %s — using random init", pt_dir
+            )
+
         self.lat_wrapper = lat_wrapper
         self.dur_wrapper = dur_wrapper
         self.crop_len = crop_len
