@@ -1,6 +1,7 @@
 from __future__ import annotations
 import datetime
 import json
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -15,6 +16,7 @@ from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import
     SpeechEncoder,
     SpeechPreprocessor,
 )
+from supertonic_tts.models.modules.text_to_latent_encoding.encoders import TTLStyleEncoder
 from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import (
     TextToLatentWrapper,
 )
@@ -149,13 +151,17 @@ class SpeechGenerator(nn.Module):
     def _encode_ttl_style(
         self: SpeechGenerator,
         compressed: torch.Tensor,
+        single_crop: bool = False,
     ) -> torch.Tensor:
-        """Partition compressed latent into crop_len segments and average TTL embeddings.
+        """Partition compressed latent into crop_len segments and compute TTL embeddings.
 
         Parameters
         ----------
         compressed:
             Compressed latent ``(B, latent_dim, T_lat)``.
+        single_crop:
+            If ``True``, use only the first ``crop_len`` segment instead of
+            averaging all segments.
 
         Returns
         -------
@@ -163,16 +169,17 @@ class SpeechGenerator(nn.Module):
         """
         T_lat = compressed.size(-1)
         crop_len = self.crop_len
-        chunks: list[torch.Tensor] = []
-        for start in range(0, T_lat - crop_len + 1, crop_len):
+        if T_lat < crop_len:
+            chunk = F.pad(compressed, (0, crop_len - T_lat))
+            return self.lat_encoder.style_encoder(chunk)
+        first_chunk = compressed[:, :, :crop_len]
+        if single_crop:
+            return self.lat_encoder.style_encoder(first_chunk)
+        chunks = [self.lat_encoder.style_encoder(first_chunk)]
+        for start in range(crop_len, T_lat - crop_len + 1, crop_len):
             chunk = compressed[:, :, start : start + crop_len]
             chunks.append(self.lat_encoder.style_encoder(chunk))
-        if chunks:
-            return torch.stack(chunks, dim=0).mean(dim=0)
-        # Latent shorter than one crop — pad to crop_len
-        pad = crop_len - T_lat
-        chunk = F.pad(compressed, (0, pad))
-        return self.lat_encoder.style_encoder(chunk)
+        return torch.stack(chunks, dim=0).mean(dim=0)
 
     def export_voice_style(
         self: SpeechGenerator,
@@ -226,12 +233,14 @@ class SpeechGenerator(nn.Module):
         audio: torch.Tensor,
         speech_encoder: SpeechEncoder,
         sample_rate: int = 44100,
+        ttl_single_crop: bool = False,
     ) -> Style:
         """Extract voice style embeddings from a reference audio waveform.
 
         The TTL style is computed by partitioning the compressed latent into
         non-overlapping ``crop_len``-frame chunks and averaging the resulting
-        embeddings.  The DP style uses the full latent.
+        embeddings (or using only the first chunk when ``ttl_single_crop=True``).
+        The DP style uses the full latent.
 
         Parameters
         ----------
@@ -241,6 +250,9 @@ class SpeechGenerator(nn.Module):
             Trained :class:`SpeechEncoder` instance.
         sample_rate:
             Sample rate of ``audio`` in Hz (default 44100).
+        ttl_single_crop:
+            If ``True``, use only the first ``crop_len`` segment of the latent
+            for the TTL style embedding instead of averaging all segments.
 
         Returns
         -------
@@ -256,11 +268,11 @@ class SpeechGenerator(nn.Module):
 
         preprocessor = SpeechPreprocessor(sample_rate=sample_rate).to(device)
         with torch.no_grad():
-            mel = preprocessor(audio)                                   # (B, n_mels, T_spect)
-            latent = speech_encoder(mel)                                # (B, lat_ch, T_spect)
-            compressed, _ = self.lat_compressor(latent)                # (B, latent_dim, T_lat)
-            stl_ttl = self._encode_ttl_style(compressed)               # (B, n_style, stl_dim)
-            stl_dp = self.dur_predictor.style_encoder(compressed)      # (B, n_style, stl_dim)
+            mel = preprocessor(audio)                                             # (B, n_mels, T_spect)
+            latent = speech_encoder(mel)                                          # (B, lat_ch, T_spect)
+            compressed, _ = self.lat_compressor(latent)                           # (B, latent_dim, T_lat)
+            stl_ttl = self._encode_ttl_style(compressed, single_crop=ttl_single_crop)  # (B, n_style, stl_dim)
+            stl_dp = self.dur_predictor.style_encoder(compressed)                 # (B, n_style, stl_dim)
 
         return Style(ttl_enc=stl_ttl, dur_prd=stl_dp)
 
@@ -293,6 +305,41 @@ class SpeechGenerator(nn.Module):
     ) -> None:
         self.dur_predictor.load_from_onnx(onnx_dir, training)
         self.lat_encoder.load_from_onnx(onnx_dir, training)
+
+    def load_from_pt(
+        self: SpeechGenerator,
+        pt_dir: str,
+        training: bool = False,
+    ) -> None:
+        """Load all inference modules from PT files in ``pt_dir``.
+
+        Loads DurationPredictor, TTLTextEncoder, VectorFieldEstimator, and
+        optionally TTLStyleEncoder and DPStyleEncoder if present.
+        """
+        self.dur_predictor.load_from_pt(pt_dir, training)
+        self.lat_encoder.load_from_pt(pt_dir, training)
+        dp_se = os.path.join(pt_dir, "dp-style-encoder.pt")
+        if os.path.exists(dp_se):
+            from supertonic_tts.models.modules.duration.encoders import DPStyleEncoder
+            self.dur_predictor.style_encoder = DPStyleEncoder.load(dp_se)
+            if not training:
+                self.dur_predictor.style_encoder.eval()
+
+    def load_style_encoders(
+        self: SpeechGenerator,
+        ttl_path: str,
+        dp_path: str,
+    ) -> None:
+        """Replace the style encoders with trained PT files.
+
+        Call this after ``load_from_onnx()`` or ``load_from_pt()`` to inject
+        the trained style encoders into the generator.
+        """
+        from supertonic_tts.models.modules.duration.encoders import DPStyleEncoder
+        self.lat_encoder.style_encoder = TTLStyleEncoder.load(ttl_path)
+        self.dur_predictor.style_encoder = DPStyleEncoder.load(dp_path)
+        self.lat_encoder.style_encoder.eval()
+        self.dur_predictor.style_encoder.eval()
 
     def forward(
         self: SpeechGenerator,

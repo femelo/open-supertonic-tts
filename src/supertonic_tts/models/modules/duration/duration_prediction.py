@@ -223,6 +223,17 @@ class DurationPredictorWrapper(nn.Module):
         except Exception as e:
             raise IOError(f"Could not load duration predictor: {e}")
 
+    def load_from_pt(
+        self: DurationPredictorWrapper,
+        pt_dir: str,
+        training: bool = False,
+    ) -> None:
+        self.duration_predictor = DurationPredictor.load(
+            os.path.join(pt_dir, "duration_predictor.pt")
+        )
+        if not training:
+            self.duration_predictor.eval()
+
     def forward(
         self: DurationPredictorWrapper,
         txt_ids: torch.Tensor,

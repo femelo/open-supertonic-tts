@@ -1,8 +1,10 @@
 from __future__ import annotations
-import torch
+import datetime
 import json
-from pathlib import Path
 from dataclasses import dataclass
+from pathlib import Path
+
+import torch
 
 
 @dataclass
@@ -45,6 +47,35 @@ class Style:
             ttl_enc=ttl_enc_data.reshape(*ttl_enc_size),
             dur_prd=dur_prd_data.reshape(*dur_prd_size),
         )
+
+    def save(
+        self,
+        path: str | Path,
+        source_file: str = "",
+        sample_rate: int = 44100,
+    ) -> None:
+        """Save style embeddings to a JSON file compatible with :meth:`load`."""
+        def _entry(t: torch.Tensor) -> dict:
+            t = t.float().cpu()
+            return {"data": t.tolist(), "dims": list(t.shape), "type": "float32"}
+
+        output_path = Path(path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with output_path.open("w") as f:
+            json.dump(
+                {
+                    "style_ttl": _entry(self.ttl_enc),
+                    "style_dp": _entry(self.dur_prd),
+                    "metadata": {
+                        "source_file": source_file,
+                        "sample_rate": sample_rate,
+                        "extracted_at": datetime.datetime.now(
+                            datetime.timezone.utc
+                        ).isoformat(),
+                    },
+                },
+                f,
+            )
 
     @staticmethod
     def load_batch(style_paths: list[str | Path]) -> Style:

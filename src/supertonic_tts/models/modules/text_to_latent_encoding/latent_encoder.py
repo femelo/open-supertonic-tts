@@ -101,6 +101,21 @@ class TextToLatentWrapper(nn.Module):
         except Exception as e:
             raise IOError(f"Could not load text-to-latent module: {e}")
 
+    def load_from_pt(
+        self: TextToLatentWrapper,
+        pt_dir: str,
+        training: bool = False,
+    ) -> None:
+        self.text_encoder = TTLTextEncoder.load(os.path.join(pt_dir, "text_encoder.pt"))
+        self.vector_field = VectorFieldEstimator.load(os.path.join(pt_dir, "vector_estimator.pt"))
+        ttl_se = os.path.join(pt_dir, "ttl-style-encoder.pt")
+        if os.path.exists(ttl_se):
+            self.style_encoder = TTLStyleEncoder.load(ttl_se)
+        if not training:
+            self.text_encoder.eval()
+            self.vector_field.eval()
+            self.style_encoder.eval()
+
     def forward(
         self: TextToLatentWrapper,
         txt_ids: torch.Tensor,
