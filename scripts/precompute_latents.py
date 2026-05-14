@@ -24,6 +24,8 @@ import logging
 from pathlib import Path
 
 import torch
+from torch.utils.data import Dataset, DataLoader
+from tqdm import tqdm
 
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechEncoder
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
@@ -46,6 +48,22 @@ def _load_encoder(path: str) -> SpeechEncoder:
     raise ValueError(f"Cannot load SpeechEncoder from {path!r}: unexpected type {type(obj).__name__}")
 
 
+class _SpecDataset(Dataset):
+    """Loads spectrograms and audio tensors from disk for parallel I/O prefetching."""
+
+    def __init__(self, items: list[dict]) -> None:
+        self.items = items
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int):
+        item = self.items[idx]
+        spect = torch.load(item["entry"]["spect_path"], weights_only=True)  # (n_mels, T)
+        audio = torch.load(item["entry"]["audio_path"], weights_only=True)  # (1, T) or (T,)
+        return spect, int(audio.numel()), idx
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Pre-compute compressed latents from a preprocessed speech dataset",
@@ -66,9 +84,11 @@ def main() -> None:
     parser.add_argument("--sample-rate",     type=int, default=44100)
     parser.add_argument("--min-lat-frames",  type=int, default=50,
                         help="Minimum compressed-latent frames; shorter utterances are skipped "
-                             "(must be >= crop_len used in training, default 50)")
+                             "(must be >= crop_len used in training)")
     parser.add_argument("--device", default=None,
                         help="Compute device (default: cuda if available, else cpu)")
+    parser.add_argument("--num-workers", type=int, default=4,
+                        help="DataLoader workers for parallel spectrogram/audio loading")
     parser.add_argument("--overwrite", action="store_true",
                         help="Recompute latents even if the output .pt file already exists")
     parser.add_argument("--debug", action="store_true")
@@ -104,65 +124,82 @@ def main() -> None:
                 entries.append(json.loads(line))
     _LOGGER.info("Loaded %d entries from %s", len(entries), args.dataset)
 
-    # -------------------------------------------------------------- processing
+    # -------------------------------------------------------------- pre-scan
+    # Validate cached latents and separate them from items that need computing.
     out_entries: list[dict] = []
+    to_compute: list[dict] = []   # each: {"entry": ..., "lat_path": Path}
     n_skipped_short = 0
-    n_cached = 0
 
-    with torch.no_grad():
-        for i, entry in enumerate(entries):
-            spect_path = Path(entry["spect_path"])
-            audio_path = Path(entry["audio_path"])
+    _LOGGER.info("Scanning for cached latents...")
+    for entry in entries:
+        spect_path = Path(entry["spect_path"])
+        lat_path = args.output_dir / (spect_path.stem + ".lat.pt")
 
-            lat_path = args.output_dir / (spect_path.stem + ".lat.pt")
-
-            if lat_path.exists() and not args.overwrite:
-                # Latent already computed — still need to validate min_lat_frames.
-                # Load latent just to check shape (cheap: it's a small tensor).
-                lat = torch.load(lat_path, weights_only=True)
-                if lat.size(-1) < args.min_lat_frames:
-                    n_skipped_short += 1
-                    continue
-                audio_tensor = torch.load(audio_path, weights_only=True)
-                duration = float(audio_tensor.size(-1)) / args.sample_rate
-                out_entry = dict(entry)
-                out_entry["latent_path"] = str(lat_path)
-                out_entry["duration"] = duration
-                out_entries.append(out_entry)
-                n_cached += 1
-                continue
-
-            # Load spectrogram (n_mels, T_spect) → (1, n_mels, T_spect)
-            spect = torch.load(spect_path, weights_only=True).unsqueeze(0).to(device)
-
-            latent = encoder(spect)                          # (1, lat_ch, T_spect)
-            compressed, _ = compressor.compress(latent)     # (1, compressed_dim, T_lat)
-            compressed = compressed.squeeze(0).cpu()        # (compressed_dim, T_lat)
-
-            if compressed.size(-1) < args.min_lat_frames:
+        if lat_path.exists() and not args.overwrite:
+            lat = torch.load(lat_path, weights_only=True)
+            if lat.size(-1) < args.min_lat_frames:
                 n_skipped_short += 1
-                if args.debug:
-                    _LOGGER.debug(
-                        "Skipping %s: T_lat=%d < min_lat_frames=%d",
-                        spect_path.name, compressed.size(-1), args.min_lat_frames,
-                    )
                 continue
-
-            torch.save(compressed, lat_path)
-
-            audio_tensor = torch.load(audio_path, weights_only=True)
-            duration = float(audio_tensor.size(-1)) / args.sample_rate
-
+            audio = torch.load(Path(entry["audio_path"]), weights_only=True)
+            duration = float(audio.numel()) / args.sample_rate
             out_entry = dict(entry)
             out_entry["latent_path"] = str(lat_path)
             out_entry["duration"] = duration
             out_entries.append(out_entry)
+        else:
+            to_compute.append({"entry": entry, "lat_path": lat_path})
 
-            if (i + 1) % 500 == 0 or (i + 1) == len(entries):
-                _LOGGER.info(
-                    "  %d / %d  written=%d  cached=%d  skipped_short=%d",
-                    i + 1, len(entries), len(out_entries) - n_cached, n_cached, n_skipped_short,
-                )
+    n_cached = len(out_entries)
+    _LOGGER.info(
+        "Cached: %d  |  To compute: %d  |  Skipped short (cached): %d",
+        n_cached, len(to_compute), n_skipped_short,
+    )
+
+    # -------------------------------------------------------------- processing
+    if to_compute:
+        dataset = _SpecDataset(to_compute)
+        loader = DataLoader(
+            dataset,
+            batch_size=1,
+            num_workers=args.num_workers,
+            pin_memory=(device.type == "cuda"),
+            prefetch_factor=2 if args.num_workers > 0 else None,
+            collate_fn=lambda batch: batch[0],  # items have variable T — skip default collation
+        )
+
+        with torch.no_grad():
+            for spect, n_audio_samples, orig_idx in tqdm(
+                loader,
+                desc="Computing latents",
+                unit="utt",
+                dynamic_ncols=True,
+            ):
+                item = to_compute[orig_idx]
+                lat_path: Path = item["lat_path"]
+                entry: dict = item["entry"]
+
+                spect = spect.unsqueeze(0).to(device)         # (1, n_mels, T)
+                latent = encoder(spect)                        # (1, lat_ch, T)
+                compressed, _ = compressor.compress(latent)   # (1, comp_dim, T_lat)
+                compressed = compressed.squeeze(0).cpu()      # (comp_dim, T_lat)
+
+                if compressed.size(-1) < args.min_lat_frames:
+                    n_skipped_short += 1
+                    if args.debug:
+                        _LOGGER.debug(
+                            "Skipping %s: T_lat=%d < min_lat_frames=%d",
+                            Path(entry["spect_path"]).name,
+                            compressed.size(-1), args.min_lat_frames,
+                        )
+                    continue
+
+                torch.save(compressed, lat_path)
+
+                duration = float(n_audio_samples) / args.sample_rate
+                out_entry = dict(entry)
+                out_entry["latent_path"] = str(lat_path)
+                out_entry["duration"] = duration
+                out_entries.append(out_entry)
 
     # ---------------------------------------------------------------- manifest
     args.manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -170,9 +207,10 @@ def main() -> None:
         for entry in out_entries:
             print(json.dumps(entry), file=f)
 
+    n_computed = len(out_entries) - n_cached
     _LOGGER.info(
-        "Done. Wrote %d entries to %s  (skipped %d short utterances)",
-        len(out_entries), args.manifest, n_skipped_short,
+        "Done. Wrote %d entries to %s  (cached=%d  computed=%d  skipped_short=%d)",
+        len(out_entries), args.manifest, n_cached, n_computed, n_skipped_short,
     )
 
 
