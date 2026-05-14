@@ -49,6 +49,7 @@ from supertonic_tts.models.modules.duration.encoders import DPStyleEncoder
 from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictorWrapper
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechEncoder
 from supertonic_tts.models.modules.text_to_latent_encoding.encoders import TTLStyleEncoder
+from supertonic_tts.models.modules.text_to_latent_encoding.batch_expander import BatchExpander
 from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import TextToLatentWrapper
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
@@ -509,6 +510,26 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         # ---- Frozen generation head ----------------------------------------
         lat_wrapper = TextToLatentWrapper()
         lat_wrapper.load_from_pt(pt_dir)
+
+        # load_from_pt replaces text_encoder/vector_field but not bat_expander, so we
+        # replace it entirely.  For style-encoder training we don't need CFG dropout or
+        # batch expansion: e_factor=1 keeps the batch size unchanged (repeat_interleave
+        # is a no-op) and zero uncond probabilities ensure the uncond embedding branches
+        # are never entered, sidestepping any dimension mismatch from the defaults.
+        _txt_emb_dim = lat_wrapper.text_encoder.text_encoder.char_embedder.embedding_dim
+        _old_ba = lat_wrapper.bat_expander
+        lat_wrapper.bat_expander = BatchExpander(
+            expansion_factor=1,
+            prob_both_uncond=0.0,
+            prob_text_uncond=0.0,
+            stl_emb_dim=_old_ba.stl_emb_dim,
+            txt_emb_dim=_txt_emb_dim,
+        )
+        _LOGGER.info(
+            "Replaced bat_expander: e_factor=1, uncond probs=0, txt_emb_dim=%d",
+            _txt_emb_dim,
+        )
+
         lat_wrapper.requires_grad_(False)
         lat_wrapper.eval()
 

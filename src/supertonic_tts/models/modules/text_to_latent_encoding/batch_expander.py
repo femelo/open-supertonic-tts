@@ -35,6 +35,12 @@ class BatchExpander(nn.Module):
     ) -> tuple[torch.Tensor, ...]:
         B = z.size(0)
         device = z.device
+
+        if self.e_factor == 1:
+            t = torch.rand(B, device=device)
+            z_0 = self.mu_0 + self.sigma_0 * torch.randn_like(z)
+            return z, z_0, t, txt_emb, stl_emb, txt_msk, lat_msk
+
         txt_emb_aug = torch.repeat_interleave(txt_emb, self.e_factor, dim=0).to(device)
         stl_emb_aug = torch.repeat_interleave(stl_emb, self.e_factor, dim=0).to(device)
         # Add unconditional samples with probability p_both_uncond
