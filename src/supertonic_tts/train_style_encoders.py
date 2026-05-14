@@ -494,6 +494,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         dp_n_cn_layers: int = 4,
         # training
         crop_len: int = 50,
+        max_lat_frames: int | None = 900,
         lambda_dur: float = 1.0,
         lambda_golden: float = 1.0,
         encoder_path: str | None = None,
@@ -584,6 +585,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         self.lat_wrapper = lat_wrapper
         self.dur_wrapper = dur_wrapper
         self.crop_len = crop_len
+        self.max_lat_frames = max_lat_frames
         self.lambda_dur = lambda_dur
         self.lambda_golden = lambda_golden
 
@@ -706,6 +708,15 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         gt_dur     = batch.duration # (B,)
         txt_ids    = batch.txt_ids
         txt_msk    = batch.txt_msk
+
+        # Window the latent if it exceeds the VFE's RoPE max_positions limit.
+        T_lat = compressed.size(-1)
+        if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
+            max_start = T_lat - self.max_lat_frames
+            start = random.randint(0, max_start)
+            end = start + self.max_lat_frames
+            compressed = compressed[:, :, start:end]
+            lat_msk    = lat_msk[:, :, start:end]
 
         # ---- CFM loss -------------------------------------------------------
         seg_msk = self._sample_crop_mask(lat_msk)   # (T_lat,) bool
@@ -962,6 +973,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Minimum compressed-latent frames; shorter items are dropped from the "
              "dataset (must be >= crop_len, cfm mode)",
     )
+    cfm.add_argument(
+        "--max-lat-frames",
+        type=int,
+        default=900,
+        help="Randomly window latents longer than this many frames before passing "
+             "to the VFE (must be < VFE max_positions=1000; set to 0 to disable; cfm mode)",
+    )
 
     # --------------------------------------------------------------- optimiser
     opt = parser.add_argument_group("optimiser")
@@ -1157,6 +1175,7 @@ def main() -> None:
             dp_stl_dim=args.dp_stl_dim,
             dp_n_cn_layers=args.dp_n_cn_layers,
             crop_len=args.crop_len,
+            max_lat_frames=args.max_lat_frames if args.max_lat_frames > 0 else None,
             lambda_dur=args.lambda_dur,
             lambda_golden=args.lambda_golden,
             encoder_path=cfm_encoder_path,
