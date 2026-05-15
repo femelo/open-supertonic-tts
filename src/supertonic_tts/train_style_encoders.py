@@ -79,6 +79,8 @@ def _load_speech_encoder(path: str) -> SpeechEncoder:
 
 def _style_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     target = target.to(pred)
+    if target.dim() != pred.dim():
+        target = target.view_as(pred)
     loss_cos = 1.0 - F.cosine_similarity(pred, target, dim=-1).mean()
     loss_mse = F.mse_loss(pred, target)
     return loss_cos + loss_mse
