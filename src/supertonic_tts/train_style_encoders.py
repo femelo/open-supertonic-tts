@@ -225,6 +225,7 @@ class StyleEncoderModel(lightning.LightningModule):
         betas: tuple[float, float] = (0.8, 0.99),
         lr_decay: float = 0.999875,
         grad_clip: float = 1.0,
+        warm_start_pt_dir: str | None = None,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -260,6 +261,27 @@ class StyleEncoderModel(lightning.LightningModule):
             stl_dim=dp_stl_dim,
             n_cn_layers=dp_n_cn_layers,
         )
+
+        if warm_start_pt_dir is not None:
+            ttl_se_path = os.path.join(warm_start_pt_dir, "ttl-style-encoder.pt")
+            dp_se_path  = os.path.join(warm_start_pt_dir, "dp-style-encoder.pt")
+            if os.path.exists(ttl_se_path) and os.path.exists(dp_se_path):
+                self.ttl_style_encoder.load_state_dict(
+                    torch.load(ttl_se_path, map_location="cpu", weights_only=False).state_dict()
+                )
+                self.dp_style_encoder.load_state_dict(
+                    torch.load(dp_se_path, map_location="cpu", weights_only=False).state_dict()
+                )
+                _LOGGER.info(
+                    "Warm-starting style encoders from %s/{ttl,dp}-style-encoder.pt",
+                    warm_start_pt_dir,
+                )
+            else:
+                _LOGGER.warning(
+                    "warm_start_pt_dir=%s but ttl-style-encoder.pt / dp-style-encoder.pt "
+                    "not found — starting from random init",
+                    warm_start_pt_dir,
+                )
 
         self.crop_len = crop_len
 
@@ -940,6 +962,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to trained SpeechEncoder .pt file (required for distill mode)",
     )
     enc.add_argument(
+        "--warm-start-pt-dir",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Directory containing ttl-style-encoder.pt and dp-style-encoder.pt to "
+             "warm-start from before distill training (optional)",
+    )
+    enc.add_argument(
         "--lat-channels",
         type=int,
         default=24,
@@ -1172,6 +1202,7 @@ def main() -> None:
             learning_rate=args.learning_rate,
             lr_decay=args.lr_decay,
             grad_clip=args.grad_clip,
+            warm_start_pt_dir=str(args.warm_start_pt_dir) if args.warm_start_pt_dir else None,
         )
         if args.compile:
             model.ttl_style_encoder = torch.compile(model.ttl_style_encoder)  # type: ignore[assignment]

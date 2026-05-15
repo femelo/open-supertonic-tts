@@ -143,6 +143,8 @@ def extract_style_pt(
     pt_dir: Path,
     crop_len: int = CROP_LEN,
     single_crop: bool = False,
+    ttl_encoder_pt: Path | None = None,
+    dp_encoder_pt: Path | None = None,
 ) -> Style:
     """Extract TTL and DP style embeddings using PyTorch PT modules."""
     speech_encoder = torch.load(
@@ -152,11 +154,11 @@ def extract_style_pt(
         speech_encoder = speech_encoder._orig_mod
     speech_encoder.eval()
 
+    ttl_path = str(ttl_encoder_pt) if ttl_encoder_pt else str(pt_dir / "ttl-style-encoder.pt")
+    dp_path  = str(dp_encoder_pt)  if dp_encoder_pt  else str(pt_dir / "dp-style-encoder.pt")
+
     generator = SpeechGenerator(lat_crop_len=crop_len)
-    generator.load_style_encoders(
-        str(pt_dir / "ttl-style-encoder.pt"),
-        str(pt_dir / "dp-style-encoder.pt"),
-    )
+    generator.load_style_encoders(ttl_path, dp_path)
     generator.eval()
 
     return generator.encode_voice_style(
@@ -228,6 +230,10 @@ def main() -> None:
         help="Use only the first crop_len-frame segment for the TTL style embedding "
              "instead of averaging all segments (default: average)",
     )
+    parser.add_argument("--ttl-encoder-pt", type=Path, default=None,
+                        help="Override path to TTL style encoder .pt (default: pt-dir/ttl-style-encoder.pt)")
+    parser.add_argument("--dp-encoder-pt",  type=Path, default=None,
+                        help="Override path to DP  style encoder .pt (default: pt-dir/dp-style-encoder.pt)")
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -272,7 +278,10 @@ def main() -> None:
         print("PT — style extraction")
         print("=" * 60)
         t0 = time.perf_counter()
-        style_pt = extract_style_pt(audio, args.pt_dir, single_crop=args.single_crop)
+        style_pt = extract_style_pt(
+            audio, args.pt_dir, single_crop=args.single_crop,
+            ttl_encoder_pt=args.ttl_encoder_pt, dp_encoder_pt=args.dp_encoder_pt,
+        )
         print(f"  ttl_enc : {style_pt.ttl_enc.shape}  ({time.perf_counter()-t0:.2f}s)")
         print(f"  dur_prd : {style_pt.dur_prd.shape}")
 
