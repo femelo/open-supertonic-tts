@@ -611,6 +611,19 @@ class StyleEncoderCFMModel(lightning.LightningModule):
             self.speech_encoder = None
 
     # ------------------------------------------------------------------
+    # Training hooks
+    # ------------------------------------------------------------------
+
+    def on_train_batch_start(self, batch, batch_idx) -> None:
+        # Lightning calls model.train() before each epoch, which would re-enable
+        # dropout in the frozen wrappers.  Re-assert eval mode here to keep
+        # the frozen VFE, text encoder, and duration predictor deterministic.
+        self.lat_wrapper.eval()
+        self.dur_wrapper.eval()
+        if self.speech_encoder is not None:
+            self.speech_encoder.eval()
+
+    # ------------------------------------------------------------------
     # Checkpoint helpers
     # ------------------------------------------------------------------
 
@@ -1008,7 +1021,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # --------------------------------------------------------------- trainer
     tr = parser.add_argument_group("trainer")
-    tr.add_argument("--max-epochs", type=int, default=200)
+    tr.add_argument("--max-epochs", type=int, default=10)
     tr.add_argument("--gpus",       type=int, default=1)
     tr.add_argument(
         "--precision",
