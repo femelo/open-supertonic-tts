@@ -495,6 +495,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         # training
         crop_len: int = 50,
         max_lat_frames: int | None = 900,
+        max_txt_tokens: int | None = 900,
         lambda_dur: float = 1.0,
         lambda_golden: float = 1.0,
         encoder_path: str | None = None,
@@ -586,6 +587,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         self.dur_wrapper = dur_wrapper
         self.crop_len = crop_len
         self.max_lat_frames = max_lat_frames
+        self.max_txt_tokens = max_txt_tokens
         self.lambda_dur = lambda_dur
         self.lambda_golden = lambda_golden
 
@@ -717,6 +719,11 @@ class StyleEncoderCFMModel(lightning.LightningModule):
             end = start + self.max_lat_frames
             compressed = compressed[:, :, start:end]
             lat_msk    = lat_msk[:, :, start:end]
+
+        # Truncate text if it exceeds the VFE's RoPE max_positions limit.
+        if self.max_txt_tokens is not None and txt_ids.size(1) > self.max_txt_tokens:
+            txt_ids = txt_ids[:, :self.max_txt_tokens]
+            txt_msk = txt_msk[:, :, :self.max_txt_tokens]
 
         # ---- CFM loss -------------------------------------------------------
         seg_msk = self._sample_crop_mask(lat_msk)   # (T_lat,) bool
@@ -980,6 +987,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Randomly window latents longer than this many frames before passing "
              "to the VFE (must be < VFE max_positions=1000; set to 0 to disable; cfm mode)",
     )
+    cfm.add_argument(
+        "--max-txt-tokens",
+        type=int,
+        default=900,
+        help="Truncate text token sequences longer than this before passing to the "
+             "VFE (must be < VFE max_positions=1000; set to 0 to disable; cfm mode)",
+    )
 
     # --------------------------------------------------------------- optimiser
     opt = parser.add_argument_group("optimiser")
@@ -1176,6 +1190,7 @@ def main() -> None:
             dp_n_cn_layers=args.dp_n_cn_layers,
             crop_len=args.crop_len,
             max_lat_frames=args.max_lat_frames if args.max_lat_frames > 0 else None,
+            max_txt_tokens=args.max_txt_tokens if args.max_txt_tokens > 0 else None,
             lambda_dur=args.lambda_dur,
             lambda_golden=args.lambda_golden,
             encoder_path=cfm_encoder_path,
