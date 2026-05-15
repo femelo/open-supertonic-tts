@@ -129,8 +129,12 @@ class TextVectorizer:
     ) -> list[int] | torch.Tensor:
         text = self._preprocess_text(text, lang)
 
-        unicode_values = [ord(char) for char in text]
-        token_lst = [self.indexer[val] for val in unicode_values]
+        n = len(self.indexer)
+        token_lst = [
+            self.indexer[v]
+            for v in (ord(c) for c in text)
+            if v < n and self.indexer[v] >= 0
+        ]
 
         if return_tensor:
             return torch.tensor(token_lst, dtype=torch.int64)
