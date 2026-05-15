@@ -712,10 +712,15 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         txt_msk    = batch.txt_msk
 
         # Window the latent if it exceeds the VFE's RoPE max_positions limit.
+        # max_start is clamped to the shortest valid length in the batch minus crop_len,
+        # so every item has at least crop_len unmasked frames inside the window
+        # (an all-zero mask row would make attention softmax output NaN).
         T_lat = compressed.size(-1)
         if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
-            max_start = T_lat - self.max_lat_frames
-            start = random.randint(0, max_start)
+            min_valid = int(lat_msk.sum(dim=-1).min().item())
+            max_start = min(T_lat - self.max_lat_frames,
+                            max(0, min_valid - self.crop_len))
+            start = random.randint(0, max_start) if max_start > 0 else 0
             end = start + self.max_lat_frames
             compressed = compressed[:, :, start:end]
             lat_msk    = lat_msk[:, :, start:end]
