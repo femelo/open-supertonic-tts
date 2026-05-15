@@ -121,12 +121,14 @@ class SupertonicModel(lightning.LightningModule):
         lr_decay: float = 0.999875,
         init_lr_ratio: float = 1.0,
         warmup_epochs: int = 0,
+        training_mode: str = "ttl",
         # audio testing
         sample_rate: int = 44100,
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
         self.automatic_optimization = False
+        self._training_mode = training_mode
 
         self.generator: SpeechGenerator = SpeechGenerator(
             vocab_size=vocab_size,
@@ -167,6 +169,7 @@ class SupertonicModel(lightning.LightningModule):
             lat_prob_both_uncond=lat_prob_both_uncond,
             lat_prob_text_uncond=lat_prob_text_uncond,
             lat_sigma_min=lat_sigma_min,
+            training_mode=training_mode,
         )
         self.duration_loss: nn.L1Loss = nn.L1Loss()
         self.flow_matching_loss: nn.L1Loss = nn.L1Loss(reduction="none")
@@ -220,12 +223,19 @@ class SupertonicModel(lightning.LightningModule):
         txt_msk = batch.token_seq_mask
         y_lat = batch.latent_sequence
         y_dur = batch.latent_seq_length / self._hp.dec_sample_rate  # type: ignore
-        v_hat, dz_t, x_dur_hat, noncrop_lat_msk = self.generator(txt_ids, y_lat, txt_msk=txt_msk)
 
         with torch.autocast(self.device.type, enabled=False):
-            loss_duration = self.duration_loss(y_dur, x_dur_hat)
-            n_valid = (noncrop_lat_msk.sum() * v_hat.size(1)).clamp(min=1)
-            loss_matching = (self.flow_matching_loss(v_hat, dz_t) * noncrop_lat_msk).sum() / n_valid
+            if self._training_mode == "ttl":
+                v_hat, dz_t, noncrop_lat_msk = self.generator.ttl_forward(
+                    txt_ids, y_lat, txt_msk=txt_msk, time_reversal_prob=0.5
+                )
+                n_valid = (noncrop_lat_msk.sum() * v_hat.size(1)).clamp(min=1)
+                loss_matching = (self.flow_matching_loss(v_hat, dz_t) * noncrop_lat_msk).sum() / n_valid
+                loss_duration = torch.zeros(1, device=self.device)
+            else:  # dp
+                x_dur_hat = self.generator.dp_forward(txt_ids, y_lat, txt_msk=txt_msk)
+                loss_duration = self.duration_loss(y_dur, x_dur_hat)
+                loss_matching = torch.zeros(1, device=self.device)
 
         self.log_dict(
             {
@@ -304,8 +314,14 @@ class SupertonicModel(lightning.LightningModule):
     def configure_optimizers(
         self: SupertonicModel,
     ) -> tuple[list[torch.optim.Optimizer], list[torch.optim.lr_scheduler.LRScheduler]]:
+        if self._training_mode == "ttl":
+            assert self.generator.lat_encoder is not None
+            params = self.generator.lat_encoder.parameters()
+        else:  # dp
+            assert self.generator.dur_predictor is not None
+            params = self.generator.dur_predictor.parameters()
         optimizer = torch.optim.AdamW(
-            self.generator.parameters(),
+            params,
             lr=self._hp.learning_rate,
             betas=self._hp.betas,
             eps=self._hp.eps,

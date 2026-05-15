@@ -479,23 +479,22 @@ class LatentDataModule(lightning.LightningDataModule):
 # CFM Lightning module
 # ---------------------------------------------------------------------------
 
-class StyleEncoderCFMModel(lightning.LightningModule):
-    """Trains TTLStyleEncoder and DPStyleEncoder with CFM + duration losses.
+class StyleEncoderTTLModel(lightning.LightningModule):
+    """Trains only TTLStyleEncoder via frozen VFE flow-matching loss.
 
-    The VectorFieldEstimator, TTLTextEncoder, and DurationPredictor are loaded
-    from ``pt_dir`` and kept frozen.  Only the two style encoders receive
-    gradient updates.
+    The VectorFieldEstimator and TTLTextEncoder are loaded from ``pt_dir`` and
+    kept frozen.  Only TTLStyleEncoder receives gradient updates.
+    DPStyleEncoder and the DurationPredictor are not involved.
 
-    Text transcriptions are **required** in every batch: the frozen
-    TTLTextEncoder encodes them into embeddings that the VFE needs for
-    conditional flow matching.  Use ``LatentDataset(require_text=True)``
-    (the default) to filter entries without text at load time.
+    Text transcriptions are **required** in every batch.
 
-    The CFM loss is the L1 norm between the velocity predicted by the frozen VFE
-    and the target velocity, computed on the non-crop latent frames (per paper
-    Section 3.2.4: L_TTL = E‖m·(v̂ − dz_t)‖₁).
-    The duration loss is a log-scale L1 between the predicted and ground-truth
-    durations.
+    To prevent phonetic leakage from the crop into the style embedding, the
+    crop is time-reversed with probability 0.5 during training.  Timbre is
+    time-invariant; phonetic sequence is not — so the frozen VFE cannot exploit
+    any phonetic shortcut through the style encoder.
+
+    The CFM loss is the masked L1 norm on non-crop frames (paper §3.2.4):
+      L_TTL = E‖m·(v̂ − dz_t)‖₁
     """
 
     def __init__(
@@ -510,17 +509,10 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         ttl_n_style: int = 50,
         ttl_stl_dim: int = 256,
         ttl_n_cn_layers: int = 6,
-        # DP style encoder architecture
-        dp_embed_dim: int = 64,
-        dp_ffnet_dim: int = 256,
-        dp_n_style: int = 8,
-        dp_stl_dim: int = 16,
-        dp_n_cn_layers: int = 4,
         # training
         crop_len: int = 50,
         max_lat_frames: int | None = 900,
         max_txt_tokens: int | None = 900,
-        lambda_dur: float = 1.0,
         lambda_golden: float = 1.0,
         encoder_path: str | None = None,
         learning_rate: float = 1e-4,
@@ -533,15 +525,10 @@ class StyleEncoderCFMModel(lightning.LightningModule):
 
         compressed_dim = lat_channels * lat_n_codebooks
 
-        # ---- Frozen generation head ----------------------------------------
+        # ---- Frozen generation head (VFE + text encoder) --------------------
         lat_wrapper = TextToLatentWrapper()
         lat_wrapper.load_from_pt(pt_dir)
 
-        # load_from_pt replaces text_encoder/vector_field but not bat_expander, so we
-        # replace it entirely.  For style-encoder training we don't need CFG dropout or
-        # batch expansion: e_factor=1 keeps the batch size unchanged (repeat_interleave
-        # is a no-op) and zero uncond probabilities ensure the uncond embedding branches
-        # are never entered, sidestepping any dimension mismatch from the defaults.
         _txt_emb_dim = lat_wrapper.text_encoder.text_encoder.char_embedder.embedding_dim
         _old_ba = lat_wrapper.bat_expander
         lat_wrapper.bat_expander = BatchExpander(
@@ -559,12 +546,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         lat_wrapper.requires_grad_(False)
         lat_wrapper.eval()
 
-        dur_wrapper = DurationPredictorWrapper()
-        dur_wrapper.load_from_pt(pt_dir)
-        dur_wrapper.requires_grad_(False)
-        dur_wrapper.eval()
-
-        # ---- Trainable style encoders --------------------------------------
+        # ---- Trainable TTL style encoder only -------------------------------
         self.ttl_style_encoder = TTLStyleEncoder(
             input_dim=compressed_dim,
             embed_dim=ttl_embed_dim,
@@ -573,49 +555,27 @@ class StyleEncoderCFMModel(lightning.LightningModule):
             stl_dim=ttl_stl_dim,
             n_cn_layers=ttl_n_cn_layers,
         )
-        self.dp_style_encoder = DPStyleEncoder(
-            input_dim=compressed_dim,
-            embed_dim=dp_embed_dim,
-            ffnet_dim=dp_ffnet_dim,
-            n_style=dp_n_style,
-            stl_dim=dp_stl_dim,
-            n_cn_layers=dp_n_cn_layers,
-        )
 
-        # Inject trainable style encoders into the frozen wrappers so that
-        # wrapper.forward() routes through our encoders automatically.
+        # Inject trainable encoder into the frozen wrapper.
         lat_wrapper.style_encoder = self.ttl_style_encoder
-        dur_wrapper.style_encoder = self.dp_style_encoder
 
-        # Warm-start: load pre-trained style encoder weights from pt_dir if present.
-        # load_state_dict updates weights in-place, so both self.ttl_style_encoder
-        # and lat_wrapper.style_encoder (same object) see the update simultaneously.
+        # Warm-start from existing ttl-style-encoder.pt if present.
         ttl_se_path = os.path.join(pt_dir, "ttl-style-encoder.pt")
-        dp_se_path  = os.path.join(pt_dir, "dp-style-encoder.pt")
-        if os.path.exists(ttl_se_path) and os.path.exists(dp_se_path):
+        if os.path.exists(ttl_se_path):
             self.ttl_style_encoder.load_state_dict(
                 torch.load(ttl_se_path, map_location="cpu", weights_only=False).state_dict()
             )
-            self.dp_style_encoder.load_state_dict(
-                torch.load(dp_se_path, map_location="cpu", weights_only=False).state_dict()
-            )
-            _LOGGER.info(
-                "Warm-starting style encoders from %s/{ttl,dp}-style-encoder.pt", pt_dir
-            )
+            _LOGGER.info("Warm-starting TTL style encoder from %s", ttl_se_path)
         else:
-            _LOGGER.info(
-                "No pre-trained style encoders found in %s — using random init", pt_dir
-            )
+            _LOGGER.info("No ttl-style-encoder.pt found in %s — using random init", pt_dir)
 
         self.lat_wrapper = lat_wrapper
-        self.dur_wrapper = dur_wrapper
         self.crop_len = crop_len
         self.max_lat_frames = max_lat_frames
         self.max_txt_tokens = max_txt_tokens
-        self.lambda_dur = lambda_dur
         self.lambda_golden = lambda_golden
 
-        # Lossless compressor — always needed (no parameters)
+        # Lossless compressor — no parameters
         self.temporal_compressor = TemporalLatentCompressor(
             input_dim=lat_channels,
             output_dim=compressed_dim,
@@ -639,11 +599,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
     # ------------------------------------------------------------------
 
     def on_train_batch_start(self, batch, batch_idx) -> None:
-        # Lightning calls model.train() before each epoch, which would re-enable
-        # dropout in the frozen wrappers.  Re-assert eval mode here to keep
-        # the frozen VFE, text encoder, and duration predictor deterministic.
         self.lat_wrapper.eval()
-        self.dur_wrapper.eval()
         if self.speech_encoder is not None:
             self.speech_encoder.eval()
 
@@ -655,20 +611,13 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         for key in list(checkpoint["state_dict"].keys()):
             if key.startswith("speech_encoder."):
                 del checkpoint["state_dict"][key]
-            elif key.startswith("lat_wrapper.") or key.startswith("dur_wrapper."):
-                # Only keep the style encoder weights (the rest are frozen duplicates)
-                if not (key.startswith("lat_wrapper.style_encoder.") or
-                        key.startswith("dur_wrapper.style_encoder.")):
+            elif key.startswith("lat_wrapper."):
+                if not key.startswith("lat_wrapper.style_encoder."):
                     del checkpoint["state_dict"][key]
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        # Re-inject frozen weights so Lightning's load_state_dict finds all keys.
         for key, val in self.lat_wrapper.state_dict().items():
             full_key = f"lat_wrapper.{key}"
-            if full_key not in checkpoint["state_dict"]:
-                checkpoint["state_dict"][full_key] = val
-        for key, val in self.dur_wrapper.state_dict().items():
-            full_key = f"dur_wrapper.{key}"
             if full_key not in checkpoint["state_dict"]:
                 checkpoint["state_dict"][full_key] = val
         if self.speech_encoder is not None:
@@ -698,7 +647,7 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         self, loader: DataLoader, golden_every: int = 10
     ) -> None:
         assert self.speech_encoder is not None, (
-            "Pass encoder_path to StyleEncoderCFMModel.__init__ to enable golden interleaving"
+            "Pass encoder_path to StyleEncoderTTLModel.__init__ to enable golden interleaving"
         )
         self._golden_loader = loader
         self._golden_every = golden_every
@@ -712,46 +661,39 @@ class StyleEncoderCFMModel(lightning.LightningModule):
             return next(self._golden_iter)  # type: ignore[arg-type]
 
     def _forward_golden(self, batch: Batch) -> torch.Tensor:
-        """Distillation loss on a golden batch — anchors encoders to known-good targets."""
-        assert batch.style_ttl is not None and batch.style_dp is not None
+        """Distillation loss on a golden batch — anchors TTL encoder to known-good targets."""
+        assert batch.style_ttl is not None
         assert self.speech_encoder is not None and self.temporal_compressor is not None
 
         x_spect    = batch.spect_sequence.to(self.device)
         target_ttl = batch.style_ttl.to(self.device)
-        target_dp  = batch.style_dp.to(self.device)
 
         with torch.no_grad():
-            latent = self.speech_encoder(x_spect)                        # (B, lat_ch, T)
+            latent = self.speech_encoder(x_spect)
             compressed, lat_msk = self.temporal_compressor.compress(latent)
 
-        seg_msk  = self._sample_crop_mask(lat_msk)
-        pred_ttl = self.ttl_style_encoder(compressed[:, :, seg_msk])
-        pred_dp  = self.dp_style_encoder(compressed)
-        return _style_loss(pred_ttl, target_ttl) + _style_loss(pred_dp, target_dp)
+        seg_msk      = self._sample_crop_mask(lat_msk)
+        latent_crop  = compressed[:, :, seg_msk]
+        if self.training and torch.rand(1).item() > 0.5:
+            latent_crop = latent_crop.flip(dims=[-1])
+        pred_ttl = self.ttl_style_encoder(latent_crop)
+        return _style_loss(pred_ttl, target_ttl)
 
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
 
-    def _forward(
-        self, batch: LatentBatch
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns (loss_cfm, loss_dur, loss_total)."""
+    def _forward(self, batch: LatentBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns (loss_cfm, loss_total)."""
         assert batch.txt_ids is not None, (
-            "CFM training requires text transcriptions in every batch. "
-            "Ensure the dataset has 'text' fields and use LatentDataset(require_text=True)."
+            "TTL training requires text transcriptions in every batch."
         )
 
-        compressed = batch.latent   # (B, compressed_dim, T_lat)
-        lat_msk    = batch.lat_msk  # (B, 1, T_lat)
-        gt_dur     = batch.duration # (B,)
+        compressed = batch.latent
+        lat_msk    = batch.lat_msk
         txt_ids    = batch.txt_ids
         txt_msk    = batch.txt_msk
 
-        # Window the latent if it exceeds the VFE's RoPE max_positions limit.
-        # max_start is clamped to the shortest valid length in the batch minus crop_len,
-        # so every item has at least crop_len unmasked frames inside the window
-        # (an all-zero mask row would make attention softmax output NaN).
         T_lat = compressed.size(-1)
         if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
             min_valid = int(lat_msk.sum(dim=-1).min().item())
@@ -762,50 +704,40 @@ class StyleEncoderCFMModel(lightning.LightningModule):
             compressed = compressed[:, :, start:end]
             lat_msk    = lat_msk[:, :, start:end]
 
-        # Truncate text if it exceeds the VFE's RoPE max_positions limit.
         if self.max_txt_tokens is not None and txt_ids.size(1) > self.max_txt_tokens:
             txt_ids = txt_ids[:, :self.max_txt_tokens]
             txt_msk = txt_msk[:, :, :self.max_txt_tokens]
 
-        # ---- CFM loss -------------------------------------------------------
-        seg_msk = self._sample_crop_mask(lat_msk)   # (T_lat,) bool
+        seg_msk     = self._sample_crop_mask(lat_msk)
+        latent_crop = compressed[:, :, seg_msk]
+        # Time-reversal blindfold: timbre is time-invariant but phonetics are not.
+        # Reversing the crop prevents the VFE from exploiting phonetic shortcuts
+        # through the style encoder, forcing it to encode only speaker timbre.
+        if self.training and torch.rand(1).item() > 0.5:
+            latent_crop = latent_crop.flip(dims=[-1])
 
-        # lat_wrapper.forward() calls self.ttl_style_encoder (our trainable one)
-        # internally, so gradients flow through it.
         v_hat, dz_t = self.lat_wrapper(
-            txt_ids, compressed, seg_msk, txt_msk, lat_msk
+            txt_ids, compressed, seg_msk, txt_msk, lat_msk,
+            latent_crop=latent_crop,
         )
-        # Restrict the CFM loss to valid (non-padding) non-crop positions.
-        # Padding positions have z_1=0 but random z_0, giving noisy dz_t targets
-        # that inflate the loss without providing useful gradient signal.
-        noncrop_msk = lat_msk[:, :, ~seg_msk]          # (B, 1, T_noncrop)
-        n_valid = noncrop_msk.sum() * v_hat.size(1)    # total valid scalars
+        noncrop_msk = lat_msk[:, :, ~seg_msk]
+        n_valid = noncrop_msk.sum() * v_hat.size(1)
         loss_cfm = (
             (v_hat - dz_t).abs() * noncrop_msk
         ).sum() / n_valid.clamp(min=1)
 
-        # ---- Duration loss --------------------------------------------------
-        # dur_wrapper.forward() calls self.dp_style_encoder internally.
-        pred_dur = self.dur_wrapper(txt_ids, compressed, txt_msk)  # (B,)
-        # Log-scale L1 is more stable than raw MSE for durations
-        loss_dur = torch.nn.functional.l1_loss(
-            pred_dur.clamp(min=1e-3).log(),
-            gt_dur.to(compressed).clamp(min=1e-3).log(),
-        )
-
-        loss_total = loss_cfm + self.lambda_dur * loss_dur
-        return loss_cfm, loss_dur, loss_total
+        return loss_cfm, loss_cfm  # loss_total == loss_cfm (no duration term)
 
     # ------------------------------------------------------------------
     # Lightning hooks
     # ------------------------------------------------------------------
 
     def training_step(self, batch: LatentBatch, _batch_idx: int) -> torch.Tensor:
-        loss_cfm, loss_dur, loss_total = self._forward(batch)
+        loss_cfm, loss_total = self._forward(batch)
         B = batch.latent.size(0)
 
         log_dict: dict[str, torch.Tensor] = {
-            "loss_cfm": loss_cfm, "loss_dur": loss_dur, "loss_total": loss_total,
+            "loss_cfm": loss_cfm, "loss_total": loss_total,
         }
         if (self._golden_loader is not None and
                 self.global_step % self._golden_every == 0):
@@ -817,29 +749,21 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         return loss_total
 
     def validation_step(self, batch: LatentBatch, _batch_idx: int) -> None:
-        loss_cfm, loss_dur, loss_total = self._forward(batch)
+        loss_cfm, loss_total = self._forward(batch)
         B = batch.latent.size(0)
         self.log_dict(
-            {
-                "val_loss_cfm":   loss_cfm,
-                "val_loss_dur":   loss_dur,
-                "val_loss_total": loss_total,
-            },
+            {"val_loss_cfm": loss_cfm, "val_loss_total": loss_total},
             batch_size=B, prog_bar=True, sync_dist=True,
         )
 
     def configure_optimizers(self):
-        params = (
-            list(self.ttl_style_encoder.parameters())
-            + list(self.dp_style_encoder.parameters())
-        )
         optimizer = torch.optim.AdamW(
-            params,
-            lr=self.hparams.learning_rate,
-            betas=self.hparams.betas,
+            self.ttl_style_encoder.parameters(),
+            lr=self.hparams["learning_rate"],
+            betas=self.hparams["betas"],
         )
         scheduler = torch.optim.lr_scheduler.ExponentialLR(
-            optimizer, gamma=self.hparams.lr_decay
+            optimizer, gamma=self.hparams["lr_decay"]
         )
         return {
             "optimizer": optimizer,
@@ -850,30 +774,165 @@ class StyleEncoderCFMModel(lightning.LightningModule):
     # Persistence
     # ------------------------------------------------------------------
 
-    def save(self, ttl_path: str, dp_path: str) -> None:
+    def save(self, ttl_path: str) -> None:
         torch.save(self.ttl_style_encoder, ttl_path)
-        torch.save(self.dp_style_encoder, dp_path)
         _LOGGER.info("Saved TTL style encoder → %s", ttl_path)
-        _LOGGER.info("Saved DP  style encoder → %s", dp_path)
 
     @staticmethod
     def load_ttl_encoder(path: str, map_location: str = "cpu") -> TTLStyleEncoder:
         return torch.load(path, weights_only=False, map_location=map_location)
+
+
+# ---------------------------------------------------------------------------
+# TTL terminal logging
+# ---------------------------------------------------------------------------
+
+class TTLTerminalMetricsCallback(TerminalMetricsCallback):
+    _KEYS = (
+        "loss_cfm", "loss_golden", "loss_total",
+        "val_loss_cfm", "val_loss_total",
+    )
+
+
+# ---------------------------------------------------------------------------
+# DP mode — trains only DPStyleEncoder via frozen DurationPredictor
+# ---------------------------------------------------------------------------
+
+class StyleEncoderDPModel(lightning.LightningModule):
+    """Trains only DPStyleEncoder via frozen DurationPredictor loss.
+
+    The DurationPredictorWrapper is loaded from ``pt_dir`` and kept frozen.
+    Only DPStyleEncoder receives gradient updates.
+    No VFE, no text-to-latent path, no crop — the full compressed latent is
+    passed directly to the style encoder and then to the duration predictor.
+    """
+
+    def __init__(
+        self,
+        pt_dir: str,
+        lat_channels: int = 24,
+        lat_n_codebooks: int = 6,
+        dp_embed_dim: int = 64,
+        dp_ffnet_dim: int = 256,
+        dp_n_style: int = 8,
+        dp_stl_dim: int = 16,
+        dp_n_cn_layers: int = 4,
+        max_lat_frames: int | None = 900,
+        max_txt_tokens: int | None = 900,
+        learning_rate: float = 1e-4,
+        betas: tuple[float, float] = (0.8, 0.99),
+        lr_decay: float = 0.999875,
+        grad_clip: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+
+        compressed_dim = lat_channels * lat_n_codebooks
+
+        dur_wrapper = DurationPredictorWrapper()
+        dur_wrapper.load_from_pt(pt_dir)
+        dur_wrapper.requires_grad_(False)
+        dur_wrapper.eval()
+
+        self.dp_style_encoder = DPStyleEncoder(
+            input_dim=compressed_dim,
+            embed_dim=dp_embed_dim,
+            ffnet_dim=dp_ffnet_dim,
+            n_style=dp_n_style,
+            stl_dim=dp_stl_dim,
+            n_cn_layers=dp_n_cn_layers,
+        )
+        dur_wrapper.style_encoder = self.dp_style_encoder
+
+        dp_se_path = os.path.join(pt_dir, "dp-style-encoder.pt")
+        if os.path.exists(dp_se_path):
+            self.dp_style_encoder.load_state_dict(
+                torch.load(dp_se_path, map_location="cpu", weights_only=False).state_dict()
+            )
+            _LOGGER.info("Warm-starting DP style encoder from %s", dp_se_path)
+        else:
+            _LOGGER.info("No dp-style-encoder.pt found in %s — using random init", pt_dir)
+
+        self.dur_wrapper = dur_wrapper
+        self.max_lat_frames = max_lat_frames
+        self.max_txt_tokens = max_txt_tokens
+
+        self.temporal_compressor = TemporalLatentCompressor(
+            input_dim=lat_channels,
+            output_dim=compressed_dim,
+        )
+
+    def on_train_batch_start(self, batch, batch_idx) -> None:
+        self.dur_wrapper.eval()
+
+    def on_save_checkpoint(self, checkpoint: dict) -> None:
+        for key in list(checkpoint["state_dict"].keys()):
+            if key.startswith("dur_wrapper.") and not key.startswith("dur_wrapper.style_encoder."):
+                del checkpoint["state_dict"][key]
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        for key, val in self.dur_wrapper.state_dict().items():
+            full_key = f"dur_wrapper.{key}"
+            if full_key not in checkpoint["state_dict"]:
+                checkpoint["state_dict"][full_key] = val
+
+    def _forward(self, batch: LatentBatch) -> torch.Tensor:
+        assert batch.txt_ids is not None, "DP training requires text transcriptions."
+        compressed = batch.latent
+        lat_msk    = batch.lat_msk
+        gt_dur     = batch.duration
+        txt_ids    = batch.txt_ids
+        txt_msk    = batch.txt_msk
+
+        T_lat = compressed.size(-1)
+        if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
+            compressed = compressed[:, :, :self.max_lat_frames]
+            lat_msk    = lat_msk[:, :, :self.max_lat_frames]
+
+        if self.max_txt_tokens is not None and txt_ids.size(1) > self.max_txt_tokens:
+            txt_ids = txt_ids[:, :self.max_txt_tokens]
+            txt_msk = txt_msk[:, :, :self.max_txt_tokens]
+
+        pred_dur = self.dur_wrapper(txt_ids, compressed, txt_msk)
+        return F.l1_loss(
+            pred_dur.clamp(min=1e-3).log(),
+            gt_dur.to(compressed).clamp(min=1e-3).log(),
+        )
+
+    def training_step(self, batch: LatentBatch, _batch_idx: int) -> torch.Tensor:
+        loss_dur = self._forward(batch)
+        self.log("loss_dur", loss_dur, batch_size=batch.latent.size(0), on_step=True, on_epoch=False)
+        return loss_dur
+
+    def validation_step(self, batch: LatentBatch, _batch_idx: int) -> None:
+        loss_dur = self._forward(batch)
+        self.log("val_loss_dur", loss_dur, batch_size=batch.latent.size(0), prog_bar=True, sync_dist=True)
+
+    def configure_optimizers(self):
+        optimizer = torch.optim.AdamW(
+            self.dp_style_encoder.parameters(),
+            lr=self.hparams["learning_rate"],
+            betas=self.hparams["betas"],
+        )
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(
+            optimizer, gamma=self.hparams["lr_decay"]
+        )
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {"scheduler": scheduler, "interval": "step"},
+        }
+
+    def save(self, dp_path: str) -> None:
+        torch.save(self.dp_style_encoder, dp_path)
+        _LOGGER.info("Saved DP style encoder → %s", dp_path)
 
     @staticmethod
     def load_dp_encoder(path: str, map_location: str = "cpu") -> DPStyleEncoder:
         return torch.load(path, weights_only=False, map_location=map_location)
 
 
-# ---------------------------------------------------------------------------
-# CFM terminal logging (same pattern as distil mode)
-# ---------------------------------------------------------------------------
-
-class CFMTerminalMetricsCallback(TerminalMetricsCallback):
-    _KEYS = (
-        "loss_cfm", "loss_dur", "loss_golden", "loss_total",
-        "val_loss_cfm", "val_loss_dur", "val_loss_total",
-    )
+class DPTerminalMetricsCallback(TerminalMetricsCallback):
+    _KEYS = ("loss_dur", "val_loss_dur")
 
 
 # ---------------------------------------------------------------------------
@@ -889,11 +948,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # ------------------------------------------------------------------ mode
     parser.add_argument(
         "--mode",
-        choices=("distill", "cfm"),
+        choices=("distill", "ttl", "dp"),
         default="distill",
-        help="Training mode: 'distill' trains against golden-dataset style targets; "
-             "'cfm' trains via frozen VectorFieldEstimator + DurationPredictor losses "
-             "on pre-computed latents",
+        help=(
+            "distill: train both style encoders against golden-dataset targets; "
+            "ttl: train only TTLStyleEncoder via frozen VFE flow-matching loss "
+            "(uses time-reversal crop blindfold, ground-truth duration is implicit); "
+            "dp: train only DPStyleEncoder via frozen DurationPredictor log-L1 loss"
+        ),
     )
 
     # ------------------------------------------------------------------ data
@@ -914,10 +976,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=10,
         metavar="N",
         help="Inject a golden batch every N training steps "
-             "(cfm mode with --golden-dataset)",
+             "(ttl mode with --golden-dataset)",
     )
 
-    cfm_data = parser.add_argument_group("data (cfm mode)")
+    cfm_data = parser.add_argument_group("data (ttl / dp mode)")
     cfm_data.add_argument(
         "--latent-dataset",
         dest="latent_dataset",
@@ -925,7 +987,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Path to latents_dataset.jsonl produced by precompute_latents.py "
-             "(required for cfm mode)",
+             "(required for ttl / dp mode)",
     )
     cfm_data.add_argument(
         "--pt-dir",
@@ -934,7 +996,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Directory with frozen PT modules: ttl_encoder.pt, dur_predictor.pt "
-             "(required for cfm mode)",
+             "(required for ttl / dp mode)",
     )
     data.add_argument(
         "--val-split",
@@ -1015,40 +1077,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "Range [0, 1]. Default 0.975 weights TTL much more heavily than DP.",
     )
 
-    # ----------------------------------------------------------- cfm-specific
-    cfm = parser.add_argument_group("cfm mode options")
-    cfm.add_argument(
-        "--lambda-dur",
-        type=float,
-        default=1.0,
-        help="Weight for the duration loss relative to the CFM loss (cfm mode)",
-    )
-    cfm.add_argument(
+    # ---------------------------------------- ttl / dp mode options
+    td = parser.add_argument_group("ttl / dp mode options")
+    td.add_argument(
         "--lambda-golden",
         type=float,
         default=1.0,
-        help="Weight for the golden distillation loss when --golden-dataset is used (cfm mode)",
+        help="Weight for the golden distillation loss when --golden-dataset is used (ttl mode)",
     )
-    cfm.add_argument(
+    td.add_argument(
         "--min-lat-frames",
         type=int,
         default=50,
-        help="Minimum compressed-latent frames; shorter items are dropped from the "
-             "dataset (must be >= crop_len, cfm mode)",
+        help="Minimum compressed-latent frames; shorter items are dropped from the dataset",
     )
-    cfm.add_argument(
+    td.add_argument(
         "--max-lat-frames",
         type=int,
         default=900,
-        help="Randomly window latents longer than this many frames before passing "
-             "to the VFE (must be < VFE max_positions=1000; set to 0 to disable; cfm mode)",
+        help="Window latents longer than this many frames (must be < VFE max_positions=1000; "
+             "set to 0 to disable)",
     )
-    cfm.add_argument(
+    td.add_argument(
         "--max-txt-tokens",
         type=int,
         default=900,
-        help="Truncate text token sequences longer than this before passing to the "
-             "VFE (must be < VFE max_positions=1000; set to 0 to disable; cfm mode)",
+        help="Truncate text token sequences longer than this (must be < VFE max_positions=1000; "
+             "set to 0 to disable)",
     )
 
     # --------------------------------------------------------------- optimiser
@@ -1183,7 +1238,7 @@ def main() -> None:
             num_workers=args.num_workers,
             segment_size=args.segment_size,
         )
-        model: StyleEncoderModel | StyleEncoderCFMModel = StyleEncoderModel(
+        model: StyleEncoderModel | StyleEncoderTTLModel | StyleEncoderDPModel = StyleEncoderModel(
             encoder_path=str(args.encoder_path),
             lat_channels=args.lat_channels,
             lat_n_codebooks=args.lat_n_codebooks,
@@ -1212,18 +1267,16 @@ def main() -> None:
         terminal_cb = TerminalMetricsCallback(log_every_n_steps=args.terminal_log_every)
         ckpt_cls = StyleEncoderModel
 
-    # ================================================================ cfm
-    else:
+    # ================================================================ ttl
+    elif args.mode == "ttl":
         if args.latent_dataset is None:
-            parser.error("--latent-dataset is required for --mode cfm")
+            parser.error("--latent-dataset is required for --mode ttl")
         if args.pt_dir is None:
-            parser.error("--pt-dir is required for --mode cfm")
+            parser.error("--pt-dir is required for --mode ttl")
 
-        # Explicit --encoder takes precedence; fall back to pt_dir/speech-encoder.pt
-        # when a golden dataset is requested (needed to process spectrogram batches).
-        cfm_encoder_path: str | None = args.encoder_path
-        if args.golden_dataset is not None and cfm_encoder_path is None:
-            cfm_encoder_path = str(args.pt_dir / "speech-encoder.pt")
+        ttl_encoder_path: str | None = args.encoder_path
+        if args.golden_dataset is not None and ttl_encoder_path is None:
+            ttl_encoder_path = str(args.pt_dir / "speech-encoder.pt")
 
         data_module = LatentDataModule(
             manifest_path=args.latent_dataset,
@@ -1232,7 +1285,7 @@ def main() -> None:
             num_workers=args.num_workers,
             min_lat_frames=args.min_lat_frames,
         )
-        model = StyleEncoderCFMModel(
+        model = StyleEncoderTTLModel(
             pt_dir=str(args.pt_dir),
             lat_channels=args.lat_channels,
             lat_n_codebooks=args.lat_n_codebooks,
@@ -1241,25 +1294,18 @@ def main() -> None:
             ttl_n_style=args.ttl_n_style,
             ttl_stl_dim=args.ttl_stl_dim,
             ttl_n_cn_layers=args.ttl_n_cn_layers,
-            dp_embed_dim=args.dp_embed_dim,
-            dp_ffnet_dim=args.dp_ffnet_dim,
-            dp_n_style=args.dp_n_style,
-            dp_stl_dim=args.dp_stl_dim,
-            dp_n_cn_layers=args.dp_n_cn_layers,
             crop_len=args.crop_len,
             max_lat_frames=args.max_lat_frames if args.max_lat_frames > 0 else None,
             max_txt_tokens=args.max_txt_tokens if args.max_txt_tokens > 0 else None,
-            lambda_dur=args.lambda_dur,
             lambda_golden=args.lambda_golden,
-            encoder_path=cfm_encoder_path,
+            encoder_path=ttl_encoder_path,
             learning_rate=args.learning_rate,
             lr_decay=args.lr_decay,
             grad_clip=args.grad_clip,
         )
         if args.compile:
             model.ttl_style_encoder = torch.compile(model.ttl_style_encoder)  # type: ignore[assignment]
-            model.dp_style_encoder  = torch.compile(model.dp_style_encoder)   # type: ignore[assignment]
-            _LOGGER.info("torch.compile applied to both style encoders")
+            _LOGGER.info("torch.compile applied to TTL style encoder")
 
         if args.golden_dataset is not None:
             golden_ds = GoldenUtteranceDataset(args.golden_dataset)
@@ -1277,8 +1323,44 @@ def main() -> None:
                 args.golden_dataset, args.golden_every, args.lambda_golden,
             )
 
-        terminal_cb = CFMTerminalMetricsCallback(log_every_n_steps=args.terminal_log_every)
-        ckpt_cls = StyleEncoderCFMModel
+        terminal_cb = TTLTerminalMetricsCallback(log_every_n_steps=args.terminal_log_every)
+        ckpt_cls = StyleEncoderTTLModel
+
+    # ================================================================ dp
+    else:
+        if args.latent_dataset is None:
+            parser.error("--latent-dataset is required for --mode dp")
+        if args.pt_dir is None:
+            parser.error("--pt-dir is required for --mode dp")
+
+        data_module = LatentDataModule(
+            manifest_path=args.latent_dataset,
+            val_split=args.val_split,
+            batch_size=args.batch_size,
+            num_workers=args.num_workers,
+            min_lat_frames=args.min_lat_frames,
+        )
+        model = StyleEncoderDPModel(
+            pt_dir=str(args.pt_dir),
+            lat_channels=args.lat_channels,
+            lat_n_codebooks=args.lat_n_codebooks,
+            dp_embed_dim=args.dp_embed_dim,
+            dp_ffnet_dim=args.dp_ffnet_dim,
+            dp_n_style=args.dp_n_style,
+            dp_stl_dim=args.dp_stl_dim,
+            dp_n_cn_layers=args.dp_n_cn_layers,
+            max_lat_frames=args.max_lat_frames if args.max_lat_frames > 0 else None,
+            max_txt_tokens=args.max_txt_tokens if args.max_txt_tokens > 0 else None,
+            learning_rate=args.learning_rate,
+            lr_decay=args.lr_decay,
+            grad_clip=args.grad_clip,
+        )
+        if args.compile:
+            model.dp_style_encoder = torch.compile(model.dp_style_encoder)  # type: ignore[assignment]
+            _LOGGER.info("torch.compile applied to DP style encoder")
+
+        terminal_cb = DPTerminalMetricsCallback(log_every_n_steps=args.terminal_log_every)
+        ckpt_cls = StyleEncoderDPModel
 
     # --------------------------------------------------------------- callbacks
     best_ckpt, periodic_ckpt = _build_checkpoints(args)
@@ -1306,10 +1388,18 @@ def main() -> None:
         _LOGGER.info("Loading best checkpoint: %s", best_ckpt.best_model_path)
         model = ckpt_cls.load_from_checkpoint(best_ckpt.best_model_path)
 
-    model.save(
-        str(args.output_dir / "ttl_style_encoder.pt"),
-        str(args.output_dir / "dp_style_encoder.pt"),
-    )
+    if args.mode == "distill":
+        assert isinstance(model, StyleEncoderModel)
+        model.save(
+            str(args.output_dir / "ttl_style_encoder.pt"),
+            str(args.output_dir / "dp_style_encoder.pt"),
+        )
+    elif args.mode == "ttl":
+        assert isinstance(model, StyleEncoderTTLModel)
+        model.save(str(args.output_dir / "ttl_style_encoder.pt"))
+    else:  # dp
+        assert isinstance(model, StyleEncoderDPModel)
+        model.save(str(args.output_dir / "dp_style_encoder.pt"))
 
 
 if __name__ == "__main__":

@@ -162,6 +162,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     opt = parser.add_argument_group("optimiser")
     opt.add_argument("--learning-rate", type=float, default=2e-4)
     opt.add_argument("--lr-decay", type=float, default=0.999875)
+    opt.add_argument(
+        "--training-mode",
+        choices=("ttl", "dp"),
+        default="ttl",
+        help=(
+            "ttl: train only the speech-generation path (TTLStyleEncoder + TextEncoder + VFE) "
+            "using GT duration with time-reversal crop blindfold; "
+            "dp: train only the duration-prediction path (DPStyleEncoder + DurationPredictor)"
+        ),
+    )
 
     # ----------------------------------------------------------- trainer
     tr = parser.add_argument_group("trainer")
@@ -283,6 +293,7 @@ def main() -> None:
         lat_sigma_min=args.lat_sigma_min,
         learning_rate=args.learning_rate,
         lr_decay=args.lr_decay,
+        training_mode=args.training_mode,
         sample_rate=args.sample_rate,
     )
 

@@ -72,53 +72,63 @@ class SpeechGenerator(nn.Module):
         lat_prob_both_uncond: float = 0.05,
         lat_prob_text_uncond: float = 0.01,
         lat_sigma_min: float = 1e-8,
+        training_mode: str | None = None,
     ) -> None:
         super().__init__()
+        self._training_mode = training_mode
         self.lat_compressor: TemporalLatentCompressor = TemporalLatentCompressor(
             input_dim=compressed_dim,
             output_dim=latent_dim,
         )
-        self.dur_predictor: DurationPredictorWrapper = DurationPredictorWrapper(
-            stl_enc_input_dim=latent_dim,
-            stl_enc_embed_dim=dur_prd_hidden_dim,
-            stl_enc_ffnet_dim=dur_prd_interm_dim,
-            stl_enc_n_style=dur_prd_stl_n_style,
-            stl_enc_dim=dur_prd_stl_enc_dim,
-            stl_enc_cn_layers=dur_prd_stl_cn_layers,
-            dur_prd_txt_vocab_size=vocab_size,
-            dur_prd_txt_hidden_dim=dur_prd_hidden_dim,
-            dur_prd_txt_interm_dim=dur_prd_interm_dim,
-            dur_prd_attn_layers=dur_prd_attn_layers,
-            dur_prd_attn_heads=dur_prd_attn_heads,
-            dur_prd_window_size=dur_prd_window_size,
-            dur_prd_cn_layers=dur_prd_cn_layers,
-            dur_prd_stl_emb_dim=dur_prd_stl_emb_dim,  # Output dim of DPReferenceEncoder (8 * 16)
-            dur_prd_utt_emb_dim=dur_prd_utt_enc_hidden_dim,  # Output dim of DPTextEncoder
-            dur_prd_out_hidden_dim=dur_prd_out_hidden_dim,  # Hidden dim of output head
+        self.dur_predictor: DurationPredictorWrapper | None = (
+            DurationPredictorWrapper(
+                stl_enc_input_dim=latent_dim,
+                stl_enc_embed_dim=dur_prd_hidden_dim,
+                stl_enc_ffnet_dim=dur_prd_interm_dim,
+                stl_enc_n_style=dur_prd_stl_n_style,
+                stl_enc_dim=dur_prd_stl_enc_dim,
+                stl_enc_cn_layers=dur_prd_stl_cn_layers,
+                dur_prd_txt_vocab_size=vocab_size,
+                dur_prd_txt_hidden_dim=dur_prd_hidden_dim,
+                dur_prd_txt_interm_dim=dur_prd_interm_dim,
+                dur_prd_attn_layers=dur_prd_attn_layers,
+                dur_prd_attn_heads=dur_prd_attn_heads,
+                dur_prd_window_size=dur_prd_window_size,
+                dur_prd_cn_layers=dur_prd_cn_layers,
+                dur_prd_stl_emb_dim=dur_prd_stl_emb_dim,
+                dur_prd_utt_emb_dim=dur_prd_utt_enc_hidden_dim,
+                dur_prd_out_hidden_dim=dur_prd_out_hidden_dim,
+            )
+            if training_mode != "ttl"
+            else None
         )
-        self.lat_encoder: TextToLatentWrapper = TextToLatentWrapper(
-            latent_dim=latent_dim,
-            stl_enc_hidden_dim=ttl_stl_enc_hidden_dim,
-            stl_enc_interm_dim=ttl_stl_enc_interm_dim,
-            stl_enc_n_style=ttl_stl_n_style,
-            stl_enc_stl_dim=ttl_stl_enc_dim,
-            stl_enc_cn_layers=ttl_stl_enc_cn_layers,
-            txt_enc_vocab_size=vocab_size,
-            txt_enc_hidden_dim=ttl_txt_enc_hidden_dim,
-            txt_enc_interm_dim=ttl_txt_enc_interm_dim,
-            txt_enc_cn_layers=ttl_txt_enc_cn_layers,
-            txt_enc_attn_layers=ttl_txt_enc_attn_layers,
-            txt_enc_attn_heads=ttl_txt_enc_attn_heads,
-            txt_enc_window_size=ttl_txt_enc_window_size,
-            vf_est_hidden_dim=ttl_vf_est_hidden_dim,
-            vf_est_interm_dim=ttl_vf_est_interm_dim,
-            vf_est_blocks=ttl_vf_est_blocks,
-            vf_est_cn_layers=ttl_vf_est_cn_layers,
-            vf_time_emb_dim=ttl_vf_est_time_emb_dim,
-            batch_exp_factor=lat_batch_exp_factor,
-            prob_both_uncond=lat_prob_both_uncond,
-            prob_text_uncond=lat_prob_text_uncond,
-            sigma_min=lat_sigma_min,
+        self.lat_encoder: TextToLatentWrapper | None = (
+            TextToLatentWrapper(
+                latent_dim=latent_dim,
+                stl_enc_hidden_dim=ttl_stl_enc_hidden_dim,
+                stl_enc_interm_dim=ttl_stl_enc_interm_dim,
+                stl_enc_n_style=ttl_stl_n_style,
+                stl_enc_stl_dim=ttl_stl_enc_dim,
+                stl_enc_cn_layers=ttl_stl_enc_cn_layers,
+                txt_enc_vocab_size=vocab_size,
+                txt_enc_hidden_dim=ttl_txt_enc_hidden_dim,
+                txt_enc_interm_dim=ttl_txt_enc_interm_dim,
+                txt_enc_cn_layers=ttl_txt_enc_cn_layers,
+                txt_enc_attn_layers=ttl_txt_enc_attn_layers,
+                txt_enc_attn_heads=ttl_txt_enc_attn_heads,
+                txt_enc_window_size=ttl_txt_enc_window_size,
+                vf_est_hidden_dim=ttl_vf_est_hidden_dim,
+                vf_est_interm_dim=ttl_vf_est_interm_dim,
+                vf_est_blocks=ttl_vf_est_blocks,
+                vf_est_cn_layers=ttl_vf_est_cn_layers,
+                vf_time_emb_dim=ttl_vf_est_time_emb_dim,
+                batch_exp_factor=lat_batch_exp_factor,
+                prob_both_uncond=lat_prob_both_uncond,
+                prob_text_uncond=lat_prob_text_uncond,
+                sigma_min=lat_sigma_min,
+            )
+            if training_mode != "dp"
+            else None
         )
         self.crop_len: int = lat_crop_len
         self.style: Style = Style(ttl_enc=torch.empty(0), dur_prd=torch.empty(0))
@@ -341,30 +351,43 @@ class SpeechGenerator(nn.Module):
         self.lat_encoder.style_encoder.eval()
         self.dur_predictor.style_encoder.eval()
 
+    def ttl_forward(
+        self: SpeechGenerator,
+        txt_ids: torch.Tensor,
+        lat_emb: torch.Tensor,
+        txt_msk: torch.Tensor | None = None,
+        time_reversal_prob: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        assert self.lat_encoder is not None, "lat_encoder not loaded (training_mode='dp'?)"
+        lat_emb, lat_msk = self.lat_compressor(lat_emb)
+        seg_msk = self.sample_crop_mask(lat_msk)
+        v_hat, dz_t = self.lat_encoder(
+            txt_ids, lat_emb, seg_msk, txt_msk, lat_msk,
+            time_reversal_prob=time_reversal_prob,
+        )
+        return v_hat, dz_t, lat_msk[:, :, ~seg_msk]  # (B, 1, T_noncrop)
+
+    def dp_forward(
+        self: SpeechGenerator,
+        txt_ids: torch.Tensor,
+        lat_emb: torch.Tensor,
+        txt_msk: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        assert self.dur_predictor is not None, "dur_predictor not loaded (training_mode='ttl'?)"
+        lat_emb, _ = self.lat_compressor(lat_emb)
+        return self.dur_predictor(txt_ids, lat_emb, txt_msk=txt_msk)
+
     def forward(
         self: SpeechGenerator,
         txt_ids: torch.Tensor,
         lat_emb: torch.Tensor,
         txt_msk: torch.Tensor | None = None,
+        time_reversal_prob: float = 0.0,
     ) -> tuple[torch.Tensor, ...]:
-        lat_emb, lat_msk = self.lat_compressor(lat_emb)  # (B, C, T), (B, 1, T)
-        seg_msk = self.sample_crop_mask(lat_msk)
-        duration = self.dur_predictor(
-            txt_ids,
-            lat_emb,  # no need to crop for the duration prediction
-            txt_msk=txt_msk,
-        )
-        v_hat, dz_t = self.lat_encoder(
-            txt_ids,
-            lat_emb,
-            seg_msk,
-            txt_msk,
-            lat_msk,
-        )
-        # Non-crop validity mask: which of the T_noncrop positions are not padding.
-        # Needed by the caller to compute the CFM loss only on real (non-padding) frames.
-        noncrop_lat_msk = lat_msk[:, :, ~seg_msk]  # (B, 1, T_noncrop)
-        return v_hat, dz_t, duration, noncrop_lat_msk
+        if self._training_mode != "dp":
+            return self.ttl_forward(txt_ids, lat_emb, txt_msk, time_reversal_prob)
+        else:
+            return (self.dp_forward(txt_ids, lat_emb, txt_msk),)
 
     def predict(
         self: SpeechGenerator,

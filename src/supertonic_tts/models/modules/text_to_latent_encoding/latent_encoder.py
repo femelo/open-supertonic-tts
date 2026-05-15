@@ -123,10 +123,18 @@ class TextToLatentWrapper(nn.Module):
         seg_msk: torch.Tensor,
         txt_msk: torch.Tensor,
         lat_msk: torch.Tensor,
+        latent_crop: torch.Tensor | None = None,
+        time_reversal_prob: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # latent: (B, C, T) channels-first
         # Encode conditions
-        stl_emb = self.style_encoder(latent[:, :, seg_msk])  # (B, n_style, stl_dim) time-first
+        if latent_crop is not None:
+            crop = latent_crop
+        else:
+            crop = latent[:, :, seg_msk]
+            if self.training and time_reversal_prob > 0.0 and torch.rand(1).item() < time_reversal_prob:
+                crop = crop.flip(dims=[-1])
+        stl_emb = self.style_encoder(crop)  # (B, n_style, stl_dim) time-first
         txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)  # (B, C, T) ch-first
 
         # All tensors are channels-first (B, C, T); BatchExpander and VFE share this convention.
