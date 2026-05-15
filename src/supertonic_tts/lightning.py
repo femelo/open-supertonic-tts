@@ -169,7 +169,7 @@ class SupertonicModel(lightning.LightningModule):
             lat_sigma_min=lat_sigma_min,
         )
         self.duration_loss: nn.L1Loss = nn.L1Loss()
-        self.flow_matching_loss: nn.L1Loss = nn.L1Loss()
+        self.flow_matching_loss: nn.L1Loss = nn.L1Loss(reduction="none")
 
         self.speech_encoder: SpeechEncoder | None = None
         self.speech_decoder: SpeechDecoder | None = None
@@ -220,11 +220,12 @@ class SupertonicModel(lightning.LightningModule):
         txt_msk = batch.token_seq_mask
         y_lat = batch.latent_sequence
         y_dur = batch.latent_seq_length / self._hp.dec_sample_rate  # type: ignore
-        v_hat, dz_t, x_dur_hat = self.generator(txt_ids, y_lat, txt_msk=txt_msk)
+        v_hat, dz_t, x_dur_hat, noncrop_lat_msk = self.generator(txt_ids, y_lat, txt_msk=txt_msk)
 
         with torch.autocast(self.device.type, enabled=False):
             loss_duration = self.duration_loss(y_dur, x_dur_hat)
-            loss_matching = self.flow_matching_loss(v_hat, dz_t)
+            n_valid = (noncrop_lat_msk.sum() * v_hat.size(1)).clamp(min=1)
+            loss_matching = (self.flow_matching_loss(v_hat, dz_t) * noncrop_lat_msk).sum() / n_valid
 
         self.log_dict(
             {

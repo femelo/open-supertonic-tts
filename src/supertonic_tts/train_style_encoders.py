@@ -373,7 +373,6 @@ class StyleEncoderModel(lightning.LightningModule):
         return {
             "optimizer": optimizer,
             "lr_scheduler": {"scheduler": scheduler, "interval": "step"},
-            "gradient_clip_val": self.hparams.grad_clip,
         }
 
     # ------------------------------------------------------------------
@@ -470,8 +469,9 @@ class StyleEncoderCFMModel(lightning.LightningModule):
     conditional flow matching.  Use ``LatentDataset(require_text=True)``
     (the default) to filter entries without text at load time.
 
-    The CFM loss is the MSE between the velocity predicted by the frozen VFE
-    and the target velocity, computed on the non-crop latent frames.
+    The CFM loss is the L1 norm between the velocity predicted by the frozen VFE
+    and the target velocity, computed on the non-crop latent frames (per paper
+    Section 3.2.4: L_TTL = E‖m·(v̂ − dz_t)‖₁).
     The duration loss is a log-scale L1 between the predicted and ground-truth
     durations.
     """
@@ -753,7 +753,14 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         v_hat, dz_t = self.lat_wrapper(
             txt_ids, compressed, seg_msk, txt_msk, lat_msk
         )
-        loss_cfm = torch.nn.functional.mse_loss(v_hat, dz_t)
+        # Restrict the CFM loss to valid (non-padding) non-crop positions.
+        # Padding positions have z_1=0 but random z_0, giving noisy dz_t targets
+        # that inflate the loss without providing useful gradient signal.
+        noncrop_msk = lat_msk[:, :, ~seg_msk]          # (B, 1, T_noncrop)
+        n_valid = noncrop_msk.sum() * v_hat.size(1)    # total valid scalars
+        loss_cfm = (
+            (v_hat - dz_t).abs() * noncrop_msk
+        ).sum() / n_valid.clamp(min=1)
 
         # ---- Duration loss --------------------------------------------------
         # dur_wrapper.forward() calls self.dp_style_encoder internally.
@@ -815,7 +822,6 @@ class StyleEncoderCFMModel(lightning.LightningModule):
         return {
             "optimizer": optimizer,
             "lr_scheduler": {"scheduler": scheduler, "interval": "step"},
-            "gradient_clip_val": self.hparams.grad_clip,
         }
 
     # ------------------------------------------------------------------
@@ -1095,6 +1101,7 @@ def _build_trainer(args: argparse.Namespace, callbacks: list) -> lightning.Train
         devices=args.gpus if args.gpus > 0 else 1,
         precision=args.precision,
         accumulate_grad_batches=args.accumulate_grad_batches,
+        gradient_clip_val=args.grad_clip,
         val_check_interval=args.val_check_interval,
         callbacks=callbacks,
         logger=logger,

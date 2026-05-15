@@ -361,7 +361,10 @@ class SpeechGenerator(nn.Module):
             txt_msk,
             lat_msk,
         )
-        return v_hat, dz_t, duration
+        # Non-crop validity mask: which of the T_noncrop positions are not padding.
+        # Needed by the caller to compute the CFM loss only on real (non-padding) frames.
+        noncrop_lat_msk = lat_msk[:, :, ~seg_msk]  # (B, 1, T_noncrop)
+        return v_hat, dz_t, duration, noncrop_lat_msk
 
     def predict(
         self: SpeechGenerator,
