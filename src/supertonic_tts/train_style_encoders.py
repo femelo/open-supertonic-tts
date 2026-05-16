@@ -431,6 +431,7 @@ class LatentDataModule(lightning.LightningDataModule):
         batch_size: int = 16,
         num_workers: int = 4,
         min_lat_frames: int = 50,
+        cross_utterance: bool = False,
     ) -> None:
         super().__init__()
         self.manifest_path = Path(manifest_path)
@@ -438,12 +439,13 @@ class LatentDataModule(lightning.LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.min_lat_frames = min_lat_frames
+        self.cross_utterance = cross_utterance
         self._train_ds: torch.utils.data.Dataset | None = None
         self._val_ds:   torch.utils.data.Dataset | None = None
 
     def setup(self, stage: str | None = None) -> None:
         from torch.utils.data import random_split
-        full_ds = LatentDataset(self.manifest_path, min_lat_frames=self.min_lat_frames)
+        full_ds = LatentDataset(self.manifest_path, min_lat_frames=self.min_lat_frames, cross_utterance=self.cross_utterance)
         n_val   = max(1, int(len(full_ds) * self.val_split))
         n_train = len(full_ds) - n_val
         self._train_ds, self._val_ds = random_split(
@@ -513,7 +515,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         crop_len: int = 50,
         max_lat_frames: int | None = 900,
         max_txt_tokens: int | None = 900,
-        lambda_golden: float = 1.0,
+        lambda_golden: float = 100.0,
         encoder_path: str | None = None,
         learning_rate: float = 1e-4,
         betas: tuple[float, float] = (0.8, 0.99),
@@ -584,7 +586,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         # Optional frozen speech encoder for golden-batch interleaving
         self._golden_loader: DataLoader | None = None
         self._golden_iter = None
-        self._golden_every: int = 10
+        self._golden_every: int = 3
 
         if encoder_path is not None:
             speech_encoder = _load_speech_encoder(encoder_path)
@@ -644,7 +646,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
     # ------------------------------------------------------------------
 
     def set_golden_loader(
-        self, loader: DataLoader, golden_every: int = 10
+        self, loader: DataLoader, golden_every: int = 3
     ) -> None:
         assert self.speech_encoder is not None, (
             "Pass encoder_path to StyleEncoderTTLModel.__init__ to enable golden interleaving"
@@ -703,24 +705,38 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             end = start + self.max_lat_frames
             compressed = compressed[:, :, start:end]
             lat_msk    = lat_msk[:, :, start:end]
+            T_lat      = compressed.size(-1)
 
         if self.max_txt_tokens is not None and txt_ids.size(1) > self.max_txt_tokens:
             txt_ids = txt_ids[:, :self.max_txt_tokens]
             txt_msk = txt_msk[:, :, :self.max_txt_tokens]
 
-        seg_msk     = self._sample_crop_mask(lat_msk)
-        latent_crop = compressed[:, :, seg_msk]
-        # Time-reversal blindfold: timbre is time-invariant but phonetics are not.
-        # Reversing the crop prevents the VFE from exploiting phonetic shortcuts
-        # through the style encoder, forcing it to encode only speaker timbre.
-        if self.training and torch.rand(1).item() > 0.5:
-            latent_crop = latent_crop.flip(dims=[-1])
+        if batch.style_latent is not None:
+            # Cross-utterance: style comes from a different utterance of the same speaker.
+            # Crop the reference latent for TTLStyleEncoder; use the full primary latent
+            # for the VFE so the CFM loss covers every frame.
+            style_compressed = batch.style_latent.to(compressed)
+            style_lat_msk    = batch.style_lat_msk.to(compressed.device)
+            style_seg_msk    = self._sample_crop_mask(style_lat_msk)
+            latent_crop      = style_compressed[:, :, style_seg_msk]
+            if self.training and torch.rand(1).item() > 0.5:
+                latent_crop = latent_crop.flip(dims=[-1])
+            # All-False seg_msk tells the VFE to process all T_lat frames and return them all.
+            seg_msk     = torch.zeros(T_lat, dtype=torch.bool, device=compressed.device)
+            noncrop_msk = lat_msk  # all valid frames participate in the loss
+        else:
+            # Same-utterance: crop from primary latent, exclude crop from VFE loss.
+            seg_msk     = self._sample_crop_mask(lat_msk)
+            latent_crop = compressed[:, :, seg_msk]
+            # Time-reversal blindfold: timbre is time-invariant but phonetics are not.
+            if self.training and torch.rand(1).item() > 0.5:
+                latent_crop = latent_crop.flip(dims=[-1])
+            noncrop_msk = lat_msk[:, :, ~seg_msk]
 
         v_hat, dz_t = self.lat_wrapper(
             txt_ids, compressed, seg_msk, txt_msk, lat_msk,
             latent_crop=latent_crop,
         )
-        noncrop_msk = lat_msk[:, :, ~seg_msk]
         n_valid = noncrop_msk.sum() * v_hat.size(1)
         loss_cfm = (
             (v_hat - dz_t).abs() * noncrop_msk
@@ -973,7 +989,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     data.add_argument(
         "--golden-every",
         type=int,
-        default=10,
+        default=3,
         metavar="N",
         help="Inject a golden batch every N training steps "
              "(ttl mode with --golden-dataset)",
@@ -1082,8 +1098,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     td.add_argument(
         "--lambda-golden",
         type=float,
-        default=1.0,
+        default=100.0,
         help="Weight for the golden distillation loss when --golden-dataset is used (ttl mode)",
+    )
+    td.add_argument(
+        "--cross-utterance",
+        action="store_true",
+        default=False,
+        help=(
+            "ttl mode: feed a second latent from the same speaker into TTLStyleEncoder "
+            "instead of a crop from the primary latent, allowing the VFE to use all frames "
+            "(requires speaker_id in the latent dataset)"
+        ),
     )
     td.add_argument(
         "--min-lat-frames",
@@ -1284,6 +1310,7 @@ def main() -> None:
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             min_lat_frames=args.min_lat_frames,
+            cross_utterance=args.cross_utterance,
         )
         model = StyleEncoderTTLModel(
             pt_dir=str(args.pt_dir),
@@ -1370,6 +1397,15 @@ def main() -> None:
         LearningRateMonitor(logging_interval="step"),
         terminal_cb,
     ]
+
+    data_module.setup("fit")
+    n_train_batches = len(data_module.train_dataloader())
+    if args.val_check_interval > n_train_batches:
+        _LOGGER.warning(
+            "val_check_interval=%d exceeds training batches per epoch (%d) — clamping",
+            args.val_check_interval, n_train_batches,
+        )
+        args.val_check_interval = n_train_batches
 
     trainer = _build_trainer(args, callbacks)
 

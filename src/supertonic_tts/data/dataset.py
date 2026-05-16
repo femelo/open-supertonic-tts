@@ -1,8 +1,9 @@
 from __future__ import annotations
 import json
 import logging
+import random
 import lightning
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -400,13 +401,15 @@ class GoldenUtteranceDataset(Dataset):
 
 @dataclass
 class LatentBatch:
-    latent: Tensor          # (B, compressed_dim, T_lat) padded
-    lat_len: Tensor         # (B,) int32 — unpadded frame counts
-    lat_msk: Tensor         # (B, 1, T_lat) float
-    duration: Tensor        # (B,) float32 — ground truth durations in seconds
-    txt_ids: Tensor | None  # (B, T_txt) int64 — None when dataset has no text
-    txt_msk: Tensor | None  # (B, 1, T_txt) float — None when dataset has no text
+    latent: Tensor               # (B, compressed_dim, T_lat) padded
+    lat_len: Tensor              # (B,) int32 — unpadded frame counts
+    lat_msk: Tensor              # (B, 1, T_lat) float
+    duration: Tensor             # (B,) float32 — ground truth durations in seconds
+    txt_ids: Tensor | None       # (B, T_txt) int64 — None when dataset has no text
+    txt_msk: Tensor | None       # (B, 1, T_txt) float — None when dataset has no text
     langs: list[str]
+    style_latent: Tensor | None = None      # (B, compressed_dim, T_style) — cross-utterance ref
+    style_lat_msk: Tensor | None = None     # (B, 1, T_style)
 
 
 class LatentDataset(Dataset):
@@ -423,8 +426,10 @@ class LatentDataset(Dataset):
         manifest_path: str | Path,
         min_lat_frames: int = 50,
         require_text: bool = True,
+        cross_utterance: bool = False,
     ) -> None:
         self.entries: list[dict] = []
+        self.cross_utterance = cross_utterance
         n_missing_fields = 0
         n_missing_text = 0
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -450,6 +455,19 @@ class LatentDataset(Dataset):
             )
         _LOGGER.info("LatentDataset: %d entries from %s", len(self.entries), manifest_path)
 
+        # Build speaker → indices index for cross-utterance sampling.
+        self._speaker_index: dict[str, list[int]] = {}
+        if cross_utterance:
+            for i, e in enumerate(self.entries):
+                sid = e.get("speaker_id")
+                if sid is not None:
+                    self._speaker_index.setdefault(str(sid), []).append(i)
+            n_with_speaker = sum(len(v) for v in self._speaker_index.values())
+            _LOGGER.info(
+                "LatentDataset cross-utterance: %d speakers, %d/%d items with speaker_id",
+                len(self._speaker_index), n_with_speaker, len(self.entries),
+            )
+
     def __len__(self) -> int:
         return len(self.entries)
 
@@ -465,6 +483,20 @@ class LatentDataset(Dataset):
             item["text"] = text
             tokens = _get_vectorizer().tokenize_str(text, lang=item["lang"], return_tensor=False)
             item["token_sequence"] = torch.tensor(tokens, dtype=torch.int64)
+
+        if self.cross_utterance:
+            ref_e: dict | None = None
+            sid = e.get("speaker_id")
+            if sid is not None:
+                candidates = self._speaker_index.get(str(sid), [])
+                others = [c for c in candidates if c != idx]
+                ref_idx = random.choice(others if others else candidates)
+                ref_e = self.entries[ref_idx]
+            if ref_e is None:
+                # No speaker_id — fall back to a random item in the dataset.
+                ref_e = self.entries[random.randrange(len(self.entries))]
+            item["style_latent"] = torch.load(ref_e["latent_path"], weights_only=True)
+
         return item
 
 
@@ -511,6 +543,20 @@ class LatentCollate:
             txt_len[i] = tl
         txt_msk = length_to_mask(txt_len, max_len=max_txt)
 
+        style_latents: Tensor | None = None
+        style_lat_msk: Tensor | None = None
+        if "style_latent" in items[0]:
+            style_lens = [item["style_latent"].size(-1) for item in items]
+            max_style_len = max(style_lens)
+            sl_tensors = torch.zeros(B, compressed_dim, max_style_len)
+            sl_len = torch.zeros(B, dtype=torch.int32)
+            for i, item in enumerate(items):
+                T = item["style_latent"].size(-1)
+                sl_tensors[i, :, :T] = item["style_latent"]
+                sl_len[i] = T
+            style_latents = sl_tensors
+            style_lat_msk = length_to_mask(sl_len, max_len=max_style_len)
+
         return LatentBatch(
             latent=latents,
             lat_len=lat_len,
@@ -519,6 +565,8 @@ class LatentCollate:
             txt_ids=txt_ids,
             txt_msk=txt_msk,
             langs=langs,
+            style_latent=style_latents,
+            style_lat_msk=style_lat_msk,
         )
 
 
