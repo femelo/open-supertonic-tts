@@ -47,9 +47,12 @@ import logging
 import os
 import pathlib
 import random
+from collections import Counter
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+import math
 
 import torch
 import torch.nn as nn
@@ -63,6 +66,7 @@ from tqdm import tqdm
 import lightning
 from lightning.pytorch.callbacks import LearningRateMonitor, ModelCheckpoint
 from lightning.pytorch.loggers import WandbLogger
+from torch.optim.lr_scheduler import LinearLR, SequentialLR
 from rich.logging import RichHandler
 from transformers import AutoModel
 
@@ -72,6 +76,7 @@ from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import
     TextToLatentWrapper,
 )
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
+from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictor
 
 _LOGGER = logging.getLogger("supertonic_tts.train_golden_style_embeddings")
 
@@ -111,20 +116,39 @@ class StyleOptimDataset(Dataset):
         self,
         manifest_path: str | Path,
         base_dir: str | Path | None = None,
+        subset_item_ids: list[int] | None = None,
     ) -> None:
         self.entries: list[dict] = []
         base = Path(base_dir) if base_dir else None
+        _synthetic_id = -1  # unique negative IDs for items without speaker_id
         with open(manifest_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
                 e = json.loads(line)
-                if not e.get("text") or e.get("speaker_id") is None:
+                if not e.get("text") or not e.get("latent_path") or not e.get("audio_path"):
                     continue
+                if e.get("speaker_id") is None:
+                    e = dict(e)
+                    e["speaker_id"] = _synthetic_id
+                    _synthetic_id -= 1
                 self.entries.append(_resolve_entry(e, base))
+        if not self.entries:
+            raise ValueError(
+                f"StyleOptimDataset: no usable entries found in {manifest_path}. "
+                "Every entry must have 'text', 'audio_path', and 'latent_path' fields. "
+                "Run latent precomputation on your dataset first."
+            )
+        if subset_item_ids is not None:
+            n_before = len(self.entries)
+            self.entries = [self.entries[i] for i in subset_item_ids if i < n_before]
+            _LOGGER.info(
+                "StyleOptimDataset: subset to %d/%d items (--debug-item-ids)",
+                len(self.entries), n_before,
+            )
         _LOGGER.info(
-            "StyleOptimDataset: %d items (text + speaker_id)", len(self.entries)
+            "StyleOptimDataset: %d items (text + latent_path + audio_path)", len(self.entries)
         )
 
     def __len__(self) -> int:
@@ -142,8 +166,9 @@ class StyleOptimDataset(Dataset):
             "item_id":        idx,
             "speaker_id":     int(e["speaker_id"]),
             "token_sequence": torch.tensor(tokens, dtype=torch.int64),
-            "lat_gt":         lat,    # (144, T_lat) — GT compressed latent
-            "audio":          audio,  # (1, T_audio)
+            "lat_gt":         lat,               # (144, T_lat) — GT compressed latent
+            "audio":          audio,             # (1, T_audio)
+            "audio_len":      audio.size(-1),    # actual samples before batch padding
             "lang":           lang,
         }
 
@@ -163,6 +188,7 @@ class StyleOptimBatch:
     lat_gt:      Tensor   # (B, 144, T_lat) ground-truth latent, padded
     lat_msk:     Tensor   # (B, 1, T_lat)   valid-frame mask from GT lengths
     audio:       Tensor   # (B, 1, T_audio_padded)
+    audio_lens:  Tensor   # (B,) int64 — actual audio length in samples (pre-padding)
 
 
 class StyleOptimCollate:
@@ -204,6 +230,7 @@ class StyleOptimCollate:
             lat_gt=lat_gt,
             lat_msk=lat_msk,
             audio=audio,
+            audio_lens=torch.tensor([it["audio_len"] for it in items], dtype=torch.int64),
         )
 
 
@@ -220,6 +247,8 @@ class StyleOptimDataModule(lightning.LightningDataModule):
         batch_size: int = 4,
         num_workers: int = 4,
         base_dir: str | Path | None = None,
+        subset_item_ids: list[int] | None = None,
+        seed: int = 42,
     ) -> None:
         super().__init__()
         self.manifest_path = Path(manifest_path)
@@ -228,13 +257,19 @@ class StyleOptimDataModule(lightning.LightningDataModule):
         self.batch_size = batch_size
         self.num_workers = num_workers
         self.base_dir = base_dir
+        self.subset_item_ids = subset_item_ids
+        self.seed = seed
         self._full_ds: StyleOptimDataset | None = None
         self._train_ds = None
         self._val_ds = None
 
     def setup(self, stage: str | None = None) -> None:
         if self._full_ds is None:
-            self._full_ds = StyleOptimDataset(self.manifest_path, base_dir=self.base_dir)
+            self._full_ds = StyleOptimDataset(
+                self.manifest_path,
+                base_dir=self.base_dir,
+                subset_item_ids=self.subset_item_ids,
+            )
 
         if self.val_split > 0:
             # Classic held-out split (not recommended: held-out embeddings never get
@@ -261,13 +296,15 @@ class StyleOptimDataModule(lightning.LightningDataModule):
             )
 
     def train_dataloader(self) -> DataLoader:
+        n = len(self._train_ds)
         return DataLoader(
             self._train_ds,
             batch_size=self.batch_size,
             shuffle=True,
             collate_fn=StyleOptimCollate(),
             num_workers=self.num_workers,
-            drop_last=True,
+            drop_last=n > self.batch_size,
+            generator=torch.Generator().manual_seed(self.seed),
         )
 
     def val_dataloader(self) -> DataLoader:
@@ -308,9 +345,191 @@ def _wavlm_speaker_features(
     return torch.cat([h.mean(1), h.std(1)], dim=-1)          # (B, H*2)
 
 
-def _wavlm_speaker_loss(feat_gen: Tensor, feat_tgt: Tensor) -> Tensor:
-    H = feat_gen.size(-1) // 2
-    return F.mse_loss(feat_gen[:, :H], feat_tgt[:, :H]) + F.mse_loss(feat_gen[:, H:], feat_tgt[:, H:])
+def _autocorrelation_pitch_loss(
+    gen_audio: Tensor,
+    tgt_audio: Tensor,
+    sample_rate: int = 16000,
+    min_pitch_hz: int = 60,
+    max_pitch_hz: int = 500,
+) -> Tensor:
+    """Differentiable periodicity loss via Wiener-Khinchin autocorrelation.
+
+    Isolates the physical rhythm of the vocal cords (F0) from volume and formants.
+    The autocorrelation function of a perfectly-pitched voice shows an unmistakable
+    spike at the lag corresponding to the glottal cycle period, regardless of vocal
+    quality (metallic, breathy, fry, etc.).
+
+    Steps:
+      1. Zero-pad to the next power of 2 to prevent circular convolution.
+      2. rfft → power spectrum (|FFT|²) → irfft = time-domain autocorrelation.
+      3. Energy-normalise by lag-0 (total power) so the function lives in [−1, 1]
+         and is completely independent of loudness.
+      4. Slice the lag range corresponding to human F0 (default 60–500 Hz ≈ lags
+         32–266 samples at 16 kHz) and apply L1 loss on that slice.
+
+    Because PyTorch FFT is fully differentiable, gradients flow back through the
+    power spectrum into the generated waveform.
+
+    audio inputs: (B, T) at `sample_rate` Hz (16 kHz after WavLM resampling)
+    """
+    if gen_audio.dim() == 3:
+        gen_audio = gen_audio.squeeze(1)
+        tgt_audio = tgt_audio.squeeze(1)
+
+    n = gen_audio.size(-1)
+    n_fft = 2 ** math.ceil(math.log2(2 * n - 1))
+
+    gen_fft = torch.fft.rfft(gen_audio.float(), n=n_fft)
+    tgt_fft = torch.fft.rfft(tgt_audio.float(), n=n_fft)
+
+    gen_power = torch.abs(gen_fft) ** 2
+    tgt_power = torch.abs(tgt_fft) ** 2
+
+    gen_autocorr = torch.fft.irfft(gen_power, n=n_fft)[..., :n]
+    tgt_autocorr = torch.fft.irfft(tgt_power, n=n_fft)[..., :n]
+
+    # Normalise by lag-0 (total energy) → bounded in [−1, 1], volume-invariant
+    gen_autocorr = gen_autocorr / (gen_autocorr[..., 0:1] + 1e-7)
+    tgt_autocorr = tgt_autocorr / (tgt_autocorr[..., 0:1] + 1e-7)
+
+    lag_min = int(sample_rate / max_pitch_hz)   # ~32 samples at 16 kHz / 500 Hz
+    lag_max = int(sample_rate / min_pitch_hz)   # ~266 samples at 16 kHz / 60 Hz
+
+    return F.l1_loss(gen_autocorr[..., lag_min:lag_max], tgt_autocorr[..., lag_min:lag_max])
+
+
+def _dual_band_pitch_loss(
+    gen_audio: Tensor,
+    tgt_audio: Tensor,
+    mel_transform: nn.Module,
+    n_anchor_bins: int = 10,
+    n_transition_bins: int = 40,
+) -> tuple[Tensor, Tensor]:
+    """Dual-axis DSP pitch anchor: anchor (raw L1) + transition (CDF Wasserstein).
+
+    Returns (loss_anchor, loss_transition) so each can be scaled independently.
+    Only called when at least one scale is > 0.
+    """
+    gen_mel = mel_transform(gen_audio.float())
+    tgt_mel = mel_transform(tgt_audio.float())
+    loss_anchor = F.l1_loss(gen_mel[:, :n_anchor_bins, :], tgt_mel[:, :n_anchor_bins, :])
+    gen_low = gen_mel[:, :n_transition_bins, :]
+    tgt_low = tgt_mel[:, :n_transition_bins, :]
+    gen_pmf = gen_low / (gen_low.sum(dim=1, keepdim=True) + 1e-7)
+    tgt_pmf = tgt_low / (tgt_low.sum(dim=1, keepdim=True) + 1e-7)
+    gen_cdf = torch.cumsum(gen_pmf, dim=1)
+    tgt_cdf = torch.cumsum(tgt_pmf, dim=1)
+    loss_transition = F.l1_loss(gen_cdf, tgt_cdf)
+    return loss_anchor, loss_transition
+
+
+def _wavlm_speaker_loss(
+    feat_gen_l3: Tensor,
+    feat_tgt_l3: Tensor,
+    feat_gen_l6: Tensor,
+    feat_tgt_l6: Tensor,
+    energy_threshold: float = 0.025,
+    window_size: int = 16,
+    step_size: int = 4,
+    texture_magnitude_weight: float = 0.5,
+    texture_weight: float = 1.2,
+) -> Tensor:
+    """Dual-layer sliding-window angular distance (identity + texture).
+
+    Layer 3 → static identity / throat shape (mean per window).
+    Layer 6 → dynamic texture / vocal fry (std per window).
+
+    Pitch anchoring is handled externally by `_autocorrelation_pitch_loss` on raw
+    audio (Wiener-Khinchin autocorrelation, physically exact) rather than by a neural proxy layer.
+
+    VAD mask is derived from Layer-3 target energy and applied identically to
+    all four tensors so both layers share the exact same temporal support.
+
+    Sliding windows (unfold) give (T_active − window_size) // step_size + 1
+    overlapping windows of `window_size` frames (~320 ms at WavLM's ~50 Hz).
+    Utterances shorter than `window_size` active frames are skipped.
+
+    Texture has two axes:
+      • Shape — angular distance on L6 std vectors (direction of fry).
+      • Depth — L1 penalty on the L2 norms of those vectors (amount of fry).
+
+    Total per item = identity + texture_weight × (texture_angle + texture_magnitude_weight × texture_magnitude).
+    """
+    B, T_gen, H = feat_gen_l3.shape
+    T = min(T_gen, feat_tgt_l3.size(1))
+
+    feat_gen_l3 = feat_gen_l3[:, :T, :]
+    feat_tgt_l3 = feat_tgt_l3[:, :T, :]
+    feat_gen_l6 = feat_gen_l6[:, :T, :]
+    feat_tgt_l6 = feat_tgt_l6[:, :T, :]
+
+    energy_tgt = torch.norm(feat_tgt_l3, dim=-1)   # (B, T) — VAD from L3
+
+    loss_identity_total     = feat_gen_l3.new_zeros(1).squeeze()
+    loss_texture_cos_total  = feat_gen_l6.new_zeros(1).squeeze()
+    loss_texture_mag_total  = feat_gen_l6.new_zeros(1).squeeze()
+    valid_batches = 0
+
+    for b in range(B):
+        max_e = energy_tgt[b].max()
+        vad   = energy_tgt[b] > (max_e * energy_threshold)   # (T,)
+
+        act_gen_l3 = feat_gen_l3[b][vad]
+        act_tgt_l3 = feat_tgt_l3[b][vad]
+        act_gen_l6 = feat_gen_l6[b][vad]
+        act_tgt_l6 = feat_tgt_l6[b][vad]
+
+        T_active = act_gen_l3.size(0)
+        if T_active < window_size:
+            continue
+
+        # Sliding windows: (T_active, H).unfold(0, W, S) → (n_win, H, W).transpose → (n_win, W, H)
+        gen_blocks_l3 = act_gen_l3.unfold(0, window_size, step_size).transpose(1, 2)
+        tgt_blocks_l3 = act_tgt_l3.unfold(0, window_size, step_size).transpose(1, 2)
+        gen_blocks_l6 = act_gen_l6.unfold(0, window_size, step_size).transpose(1, 2)
+        tgt_blocks_l6 = act_tgt_l6.unfold(0, window_size, step_size).transpose(1, 2)
+        # shapes: (n_win, window_size, H)
+
+        # Layer 3 — identity / throat shape (mean per window)
+        gen_mean_l3 = gen_blocks_l3.mean(dim=1)   # (n_win, H)
+        tgt_mean_l3 = tgt_blocks_l3.mean(dim=1)
+        sim_l3 = torch.clamp(F.cosine_similarity(gen_mean_l3, tgt_mean_l3, dim=-1), -0.99999, 0.99999)
+        loss_identity_total = loss_identity_total + torch.arccos(sim_l3).mean() / math.pi
+
+        # Layer 6 — texture / vocal fry (std per window)
+        gen_std_l6 = gen_blocks_l6.std(dim=1)     # (n_win, H)
+        tgt_std_l6 = tgt_blocks_l6.std(dim=1)
+        sim_l6 = torch.clamp(F.cosine_similarity(gen_std_l6, tgt_std_l6, dim=-1), -0.99999, 0.99999)
+        loss_texture_cos_total = loss_texture_cos_total + torch.arccos(sim_l6).mean() / math.pi
+
+        gen_std_norm = torch.norm(gen_std_l6, p=2, dim=-1)   # (n_win,)
+        tgt_std_norm = torch.norm(tgt_std_l6, p=2, dim=-1)
+        loss_texture_mag_total = loss_texture_mag_total + F.l1_loss(gen_std_norm, tgt_std_norm)
+
+        valid_batches += 1
+
+    if valid_batches == 0:
+        z = feat_gen_l3.sum() * 0.0 + feat_gen_l6.sum() * 0.0
+        return z, z, z, z
+
+    timbre      = loss_identity_total / valid_batches
+    tex_cos     = loss_texture_cos_total / valid_batches
+    tex_mag     = loss_texture_mag_total / valid_batches
+    combined    = timbre + texture_weight * (tex_cos + texture_magnitude_weight * tex_mag)
+    return combined, timbre, tex_cos, tex_mag
+
+
+def _wavlm_rhythm_loss(feat_gen: Tensor, feat_tgt: Tensor) -> Tensor:
+    """Frame-by-frame cosine distance on Layer-12 (lexical/phonetic) sequences.
+
+    Layer 12 encodes phoneme identity at each WavLM frame (~50 Hz), so a
+    frame-level cosine loss forces the ODE solver to place each phoneme at the
+    correct time position.  Truncates to the shorter sequence to handle the
+    ≤2-frame boundary mismatch between generated and target audio.
+    """
+    T = min(feat_gen.size(1), feat_tgt.size(1))
+    sim = F.cosine_similarity(feat_gen[:, :T], feat_tgt[:, :T], dim=-1)  # (B, T)
+    return 1.0 - sim.mean()
 
 
 # ---------------------------------------------------------------------------
@@ -366,6 +585,23 @@ def _compute_latent_stats(
 # ---------------------------------------------------------------------------
 # Golden preset selection
 # ---------------------------------------------------------------------------
+
+def _vad_pool(h: Tensor, energy_threshold: float = 0.05) -> Tensor:
+    """VAD-masked mean+std pooling on a single (T, H) hidden-state slice.
+
+    Drops frames whose L2 norm is below `energy_threshold × max` (silence),
+    then returns L2-normalised mean and std concatenated → (H*2,).
+    Falls back to global pool if fewer than 2 active frames survive.
+    """
+    energy = torch.norm(h, dim=-1)          # (T,)
+    vad    = energy > (energy.max() * energy_threshold)
+    act    = h[vad]                          # (T_active, H)
+    if act.size(0) < 2:
+        act = h                              # fallback: use all frames
+    mean = F.normalize(act.mean(0), p=2, dim=0)
+    std  = F.normalize(act.std(0),  p=2, dim=0)
+    return torch.cat([mean, std])            # (H*2,)
+
 
 def _precompute_golden_features(
     wavlm: nn.Module,
@@ -424,9 +660,7 @@ def _precompute_golden_features(
         for j in range(len(clips)):
             fl  = int(feat_lens[j].item())
             h_j = h[j, :fl]                 # (T_valid, H) — excludes padding
-            feats.append(
-                torch.cat([h_j.mean(0), h_j.std(0)], dim=-1).cpu()
-            )
+            feats.append(_vad_pool(h_j).cpu())
 
     result = torch.stack(feats, dim=0)   # (N_golden, feat_dim)
 
@@ -490,8 +724,13 @@ def _precompute_dataset_features(
         for j in range(len(clips)):
             fl  = int(feat_lens[j].item())
             h_j = h[j, :fl]
-            feats.append(torch.cat([h_j.mean(0), h_j.std(0)], dim=-1).cpu())
+            feats.append(_vad_pool(h_j).cpu())
 
+    if not feats:
+        raise RuntimeError(
+            "_precompute_dataset_features: no features were computed. "
+            f"entries={len(entries)} — check that audio_path files exist and are readable."
+        )
     result = torch.stack(feats, dim=0)
     if cache_dir is not None:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
@@ -532,6 +771,12 @@ def _select_closest_golden(
     return golden_entries[best_idx]
 
 
+def _speaker_lang(entries: list[dict], item_idxs: list[int]) -> str:
+    """Return the most common 'lang' value among a speaker's items."""
+    langs = [entries[i].get("lang", "unk") for i in item_idxs]
+    return Counter(langs).most_common(1)[0][0]
+
+
 # ---------------------------------------------------------------------------
 # Lightning module
 # ---------------------------------------------------------------------------
@@ -568,6 +813,30 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
         golden_feats_cache_dir: str | Path | None = None,
         # sequence length
         max_lat_len: int = 900,
+        # lr warmup
+        warmup_steps: int = 500,
+        # style mode
+        style_mode: str = "ttl",   # "ttl" | "dp" | "both"
+        n_style_dp: int = 8,
+        stl_dim_dp: int = 16,
+        lambda_dp:  float = 1.0,
+        lambda_elastic: float = 0.0,
+        lambda_rhythm: float = 0.0,
+        wavlm_rhythm_layer: int = 12,
+        rhythm_pool_size: int = 5,
+        wavlm_texture_layer: int = 6,
+        timbre_window_size: int = 16,
+        timbre_step_size: int = 4,
+        timbre_energy_threshold: float = 0.025,
+        texture_magnitude_weight: float = 0.5,
+        texture_weight: float = 1.2,
+        autocorr_pitch_scale: float = 2.0,
+        spectral_anchor_bins: int = 10,
+        spectral_anchor_scale: float = 0.0,
+        spectral_transition_bins: int = 40,
+        spectral_transition_scale: float = 0.0,
+        clamp_hypersphere: bool = True,
+        val_audio_log_every: int = 10,
     ) -> None:
         super().__init__()
         self.save_hyperparameters(ignore=["dataset", "golden_entries"])
@@ -576,7 +845,15 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
         flat_ttl = n_style_ttl * stl_dim_ttl
 
         # ── Learnable per-utterance style_ttl ─────────────────────────────
-        self.style_ttl_emb = nn.Embedding(n_items, flat_ttl)
+        self.style_ttl_emb = nn.Embedding(n_items, flat_ttl, sparse=True)
+
+        # ── Learnable per-utterance style_dp (Duration Predictor style) ───
+        _train_dp = style_mode in ("dp", "both")
+        if _train_dp:
+            flat_dp = n_style_dp * stl_dim_dp
+            self.style_dp_emb = nn.Embedding(n_items, flat_dp, sparse=True)
+        else:
+            self.style_dp_emb = None
 
         # ── Frozen TTS modules ─────────────────────────────────────────────
         lat_wrapper = TextToLatentWrapper()
@@ -590,6 +867,14 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
         speech_decoder.eval()
         self.speech_decoder = speech_decoder
 
+        if _train_dp:
+            dur_predictor = DurationPredictor.load(os.path.join(pt_dir, "duration_predictor.pt"))
+            dur_predictor.requires_grad_(False)
+            dur_predictor.eval()
+            self.dur_predictor = dur_predictor
+        else:
+            self.dur_predictor = None
+
         # ── WavLM (frozen weights, gradients flow through activations) ─────
         # Always loaded so checkpoints are structurally identical regardless of
         # lambda_wavlm.  When lambda_wavlm=0, on_fit_start offloads it to CPU so
@@ -600,6 +885,9 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
         wavlm.eval()
         self.wavlm = wavlm
         self.resample = torchaudio.transforms.Resample(audio_sr, 16000)
+        self.mel_transform = torchaudio.transforms.MelSpectrogram(
+            sample_rate=16000, n_fft=1024, hop_length=256, n_mels=80,
+        )
 
         # ── Initialise embeddings from closest golden preset ───────────────
         _LOGGER.info("Selecting closest golden preset per speaker (WavLM)…")
@@ -611,39 +899,146 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
 
         init_device = "cuda" if torch.cuda.is_available() else "cpu"
         self.resample = self.resample.to(init_device)
+
         golden_feats = _precompute_golden_features(
             self.wavlm, self.resample, golden_entries, wavlm_layer,
             device=init_device,
             cache_dir=golden_feats_cache_dir,
         )
 
-        ttl_init = torch.zeros(n_items, flat_ttl)
-        for sid, item_idxs in tqdm(
-            spk_to_items.items(),
-            desc="Selecting golden preset per speaker",
-            total=len(spk_to_items),
-        ):
-            closest = _select_closest_golden(
-                self.wavlm,
-                self.resample,
-                golden_entries,
-                golden_feats,
-                speaker_audio[sid],
-                wavlm_layer,
-                n_probe=n_probe,
-                device=init_device,
-            )
-            stl_ttl = torch.load(closest["style_ttl_path"], weights_only=True).float()
-            for i in item_idxs:
-                ttl_init[i] = stl_ttl.view(flat_ttl)
+        # ── Per-utterance WavLM features (cached) — reused for both matching and loss ──
+        _LOGGER.info("Pre-computing per-utterance WavLM target features…")
+        dataset_feats = _precompute_dataset_features(
+            self.wavlm, self.resample, dataset.entries, wavlm_layer,
+            device=init_device,
+            cache_dir=golden_feats_cache_dir,
+            audio_sr=audio_sr,
+        ).cpu()   # (n_items, feat_dim), kept on CPU
+        self._wavlm_feats_tgt = dataset_feats
+
+        # ── Speaker → golden mapping (batched cosine similarity, computed once) ─
+        # For each speaker, average the pre-computed WavLM features of all their
+        # items, then find the closest golden entry in one matrix multiply.
+        # This replaces the old per-speaker WavLM re-inference loop (was ~1h30).
+        # spk_ids / best_idx are reused for both TTL and DP initialisation.
+        _LOGGER.info("Computing speaker → golden mapping via batched cosine similarity…")
+        spk_ids = sorted(spk_to_items.keys())
+        spk_feats = torch.stack([
+            dataset_feats[spk_to_items[sid]].mean(0) for sid in spk_ids
+        ])
+        spk_norm    = F.normalize(spk_feats.float(), dim=-1)
+        golden_norm = F.normalize(golden_feats.float().cpu(), dim=-1)
+        sims     = spk_norm @ golden_norm.T       # (n_speakers, n_golden)
+
+        # English-only warm start: all speakers are initialised from the closest English
+        # golden entry.  Using a single language anchor avoids baking cross-language
+        # phonotactic grids into the initial cross-attention rhythm, and English has the
+        # most golden coverage.  Fall back to the full golden pool if no English entry exists.
+        golden_langs = [e.get("lang", "unk") for e in golden_entries]
+        en_mask = torch.tensor([gl == "en" for gl in golden_langs], dtype=torch.bool)
+        if en_mask.any():
+            sims = sims.masked_fill(~en_mask.unsqueeze(0), -1e9)
             _LOGGER.info(
-                "  speaker %d (%d utts) → closest golden: %s",
-                sid, len(item_idxs), closest.get("text", "?")[:60],
+                "Warm-start: restricting golden pool to %d English entries (out of %d)",
+                int(en_mask.sum().item()), len(golden_entries),
             )
+        else:
+            _LOGGER.warning("No English golden entries found — using full golden pool for warm start")
+
+        best_idx = sims.argmax(dim=-1).tolist()   # (n_speakers,)
+
+        # ── TTL initialisation ────────────────────────────────────────────
+        ttl_init_cache = (
+            Path(golden_feats_cache_dir) / "ttl_init_lang.pt"
+            if golden_feats_cache_dir is not None else None
+        )
+
+        if ttl_init_cache is not None and ttl_init_cache.exists():
+            _LOGGER.info("Loading cached ttl_init from %s", ttl_init_cache)
+            ttl_init = torch.load(ttl_init_cache, weights_only=True)
+            if ttl_init.shape != (n_items, flat_ttl):
+                _LOGGER.warning(
+                    "Cached ttl_init shape %s doesn't match expected (%d, %d) — recomputing",
+                    tuple(ttl_init.shape), n_items, flat_ttl,
+                )
+                ttl_init = None
+        else:
+            ttl_init = None
+
+        if ttl_init is None:
+            ttl_init = torch.zeros(n_items, flat_ttl)
+            for j, sid in enumerate(tqdm(spk_ids, desc="Loading golden style_ttl")):
+                closest = golden_entries[best_idx[j]]
+                stl_ttl = torch.load(closest["style_ttl_path"], weights_only=True).float()
+                for i in spk_to_items[sid]:
+                    ttl_init[i] = stl_ttl.view(flat_ttl)
+            if ttl_init_cache is not None:
+                ttl_init_cache.parent.mkdir(parents=True, exist_ok=True)
+                torch.save(ttl_init, ttl_init_cache)
+                _LOGGER.info("Saved ttl_init cache → %s", ttl_init_cache)
 
         self.style_ttl_emb.weight.data.copy_(ttl_init)
         self._n_style_ttl = n_style_ttl
         self._stl_dim_ttl = stl_dim_ttl
+
+        # Hypersphere constraint: mean per-token L2 norm of the golden initialisation.
+        # _loss projects each embedding token onto this radius so norm inflation can't
+        # corrupt the cross-attention temperature in the vector field.
+        with torch.no_grad():
+            _ttl_view  = ttl_init.view(n_items, n_style_ttl, stl_dim_ttl)
+            _init_norm = _ttl_view.norm(p=2, dim=-1).mean()
+        self.register_buffer("initial_ttl_norm", _init_norm)
+        _LOGGER.info("TTL hypersphere radius (initial_ttl_norm): %.4f", _init_norm.item())
+        # Elastic band anchor: frozen snapshot of the golden-initialised weights.
+        self.register_buffer(
+            "initial_ttl_emb",
+            self.style_ttl_emb.weight.data.clone().detach(),
+        )
+
+        # ── DP embedding initialisation (same speaker→golden mapping) ─────
+        if _train_dp:
+            flat_dp = n_style_dp * stl_dim_dp
+            dp_init_cache = (
+                Path(golden_feats_cache_dir) / "dp_init_lang.pt"
+                if golden_feats_cache_dir is not None else None
+            )
+            dp_init = None
+            if dp_init_cache is not None and dp_init_cache.exists():
+                _LOGGER.info("Loading cached dp_init from %s", dp_init_cache)
+                dp_init = torch.load(dp_init_cache, weights_only=True)
+                if dp_init.shape != (n_items, flat_dp):
+                    _LOGGER.warning(
+                        "Cached dp_init shape %s doesn't match expected (%d, %d) — recomputing",
+                        tuple(dp_init.shape), n_items, flat_dp,
+                    )
+                    dp_init = None
+
+            if dp_init is None:
+                _LOGGER.info("Initialising style_dp_emb from golden presets…")
+                dp_init = torch.zeros(n_items, flat_dp)
+                for j, sid in enumerate(tqdm(spk_ids, desc="Loading golden style_dp")):
+                    closest = golden_entries[best_idx[j]]
+                    stl_dp = torch.load(closest["style_dp_path"], weights_only=True).float()
+                    for i in spk_to_items[sid]:
+                        dp_init[i] = stl_dp.view(flat_dp)
+                if dp_init_cache is not None:
+                    dp_init_cache.parent.mkdir(parents=True, exist_ok=True)
+                    torch.save(dp_init, dp_init_cache)
+                    _LOGGER.info("Saved dp_init cache → %s", dp_init_cache)
+
+            self.style_dp_emb.weight.data.copy_(dp_init)
+            self._n_style_dp = n_style_dp
+            self._stl_dim_dp = stl_dim_dp
+
+            with torch.no_grad():
+                _dp_view      = dp_init.view(n_items, n_style_dp, stl_dim_dp)
+                _init_dp_norm = _dp_view.norm(p=2, dim=-1).mean()
+            self.register_buffer("initial_dp_norm", _init_dp_norm)
+            _LOGGER.info("DP  hypersphere radius (initial_dp_norm):  %.4f", _init_dp_norm.item())
+            self.register_buffer(
+                "initial_dp_emb",
+                self.style_dp_emb.weight.data.clone().detach(),
+            )
 
         # ── Channel-wise latent normalization stats ────────────────────────────
         _LOGGER.info("Computing latent channel-wise normalization stats…")
@@ -653,19 +1048,15 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
         self.register_buffer("lat_ch_mean", ch_mean)   # (C,)
         self.register_buffer("lat_ch_std",  ch_std)    # (C,)
 
-        # ── Pre-compute per-utterance WavLM targets (CPU, looked up in _loss) ──
-        _LOGGER.info("Pre-computing per-utterance WavLM target features…")
-        self._wavlm_feats_tgt = _precompute_dataset_features(
-            self.wavlm, self.resample, dataset.entries, wavlm_layer,
-            device=init_device,
-            cache_dir=golden_feats_cache_dir,
-            audio_sr=audio_sr,
-        ).cpu()  # keep on CPU; indexed + moved to device in _loss
-
         # Offload WavLM and resample to CPU now that init is done.
         # on_fit_start will keep them there when lambda_wavlm=0.
         self.wavlm.cpu()
         self.resample.cpu()
+
+        # Buffer for validation audio pairs, flushed to W&B at epoch end.
+        self._val_audio_buffer: list[dict] = []
+        self._val_audio_last_logged_step: int = -1  # global_step when GT+gen were last uploaded
+        self._val_audio_gt_logged: bool = False      # GT clips are uploaded only once per run
 
     # ------------------------------------------------------------------
     # Hooks — keep frozen modules in eval mode
@@ -674,32 +1065,44 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
     def on_fit_start(self) -> None:
         # Lightning's model.to(device) moves everything to GPU.  Offload modules that
         # are unused during training to CPU to free GPU memory for larger batches.
-        if self.hparams["lambda_wavlm"] == 0:
-            # speech_decoder and WavLM are only used in the WavLM loss branch.
+        if self.hparams["lambda_wavlm"] == 0 and self.hparams.get("lambda_rhythm", 0) == 0:
             self.speech_decoder.cpu()
             self.wavlm.cpu()
             self.resample.cpu()
+        if self.dur_predictor is not None and self.hparams.get("lambda_dp", 0) == 0:
+            self.dur_predictor.cpu()
 
     def on_train_batch_start(self, batch, batch_idx) -> None:
         self.lat_wrapper.eval()
         self.speech_decoder.eval()
         self.wavlm.eval()
+        if self.dur_predictor is not None:
+            self.dur_predictor.eval()
 
     def on_after_backward(self) -> None:
-        g = self.style_ttl_emb.weight.grad
-        if g is None:
-            _LOGGER.warning(
-                "on_after_backward: style_ttl_emb.weight.grad is None — "
-                "gradient is not reaching the embedding table!"
-            )
-            return
-        gnorm = g.norm().item()
-        if gnorm != gnorm:  # isnan without import
-            _LOGGER.warning(
-                "on_after_backward: gradient norm is NaN — "
-                "likely a NaN in the forward/backward pass"
-            )
-        self.log("grad_norm_style_emb", gnorm, on_step=True, prog_bar=True)
+        style_mode = self.hparams.get("style_mode", "ttl")
+        for name, emb in [("ttl", self.style_ttl_emb),
+                          ("dp",  self.style_dp_emb)]:
+            if emb is None:
+                continue
+            # Skip grad check for embeddings not active in current mode
+            if name == "ttl" and style_mode == "dp":
+                continue
+            if name == "dp" and style_mode == "ttl":
+                continue
+            g = emb.weight.grad
+            if g is None:
+                _LOGGER.warning(
+                    "on_after_backward: style_%s_emb.weight.grad is None — "
+                    "gradient is not reaching the embedding table!", name,
+                )
+                continue
+            gnorm = g.norm().item()
+            if gnorm != gnorm:
+                _LOGGER.warning(
+                    "on_after_backward: style_%s_emb gradient norm is NaN", name,
+                )
+            self.log(f"grad_norm_style_{name}_emb", gnorm, on_step=True, prog_bar=True)
 
     # ------------------------------------------------------------------
     # Latent normalization helpers
@@ -796,17 +1199,95 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
         return loss.to(stl_emb.dtype)
 
     # ------------------------------------------------------------------
+    # Validation audio generation (W&B logging)
+    # ------------------------------------------------------------------
+
+    def _generate_val_audio(self, batch: StyleOptimBatch) -> list[dict]:
+        """ODE-decode one validation batch (inference-only, no grad checkpointing).
+
+        Returns a list of dicts — one per item in the batch — each containing:
+          item_id  : int
+          gen_wav  : 1-D float32 CPU tensor  (generated)
+          tgt_wav  : 1-D float32 CPU tensor  (reference, trimmed to actual length)
+        """
+        B        = batch.txt_ids.size(0)
+        item_ids = batch.item_ids.to(self.device)
+        dev      = self.device
+
+        lat_msk = batch.lat_msk.to(dev)
+        txt_ids = batch.txt_ids.to(dev)
+        txt_msk = batch.txt_msk.to(dev)
+
+        max_lat_len = self.hparams.get("max_lat_len", 900)
+        if lat_msk.size(-1) > max_lat_len:
+            lat_msk = lat_msk[:, :, :max_lat_len]
+        if txt_ids.size(1) > 950:
+            txt_ids = txt_ids[:, :950]
+            txt_msk = txt_msk[:, :, :950]
+
+        stl_flat = self.style_ttl_emb(item_ids)
+        stl_emb  = stl_flat.view(B, self._n_style_ttl, self._stl_dim_ttl)
+        if self.hparams.get("clamp_hypersphere", True):
+            stl_emb = F.normalize(stl_emb, p=2, dim=-1) * self.initial_ttl_norm
+
+        T_lat   = lat_msk.size(-1)
+        z = torch.stack([
+            torch.randn(
+                self.lat_wrapper.latent_dim,
+                self.hparams.get("max_lat_len", 900),
+                generator=torch.Generator().manual_seed(int(iid.item())),
+            )[:, :T_lat]
+            for iid in item_ids.cpu()
+        ]).to(device=dev, dtype=torch.float32)
+
+        # Plain Euler ODE — no grad_checkpoint so this is safe under no_grad.
+        n_steps  = self.hparams["n_ode_steps"]
+        with torch.autocast(device_type=dev.type, enabled=False):
+            stl_f32  = stl_emb.float()
+            msk_f32  = lat_msk.float()
+            tmsk_f32 = txt_msk.float()
+            txt_emb  = self.lat_wrapper.text_encoder(
+                txt_ids, stl_emb=stl_f32, txt_msk=tmsk_f32
+            )
+            dt = torch.full((B,), 1.0 / n_steps, device=dev)
+            vf = self.lat_wrapper.vector_field
+            for step in range(n_steps):
+                t = torch.full((B,), step / n_steps, device=dev)
+                z = vf.solve(z, txt_emb, stl_f32, msk_f32, tmsk_f32, t, dt)
+        lat_gen = (z * msk_f32).to(stl_emb.dtype)
+
+        # speech_decoder may be on CPU (when wavlm/rhythm losses are disabled)
+        dec        = self.speech_decoder
+        dec_device = next(dec.parameters()).device
+        audio_gen  = dec(lat_gen.to(dec_device)).cpu()   # (B, T_gen)
+
+        results = []
+        for i in range(B):
+            tgt_len = int(batch.audio_lens[i].item())
+            # Trim trailing vocoder noise: the decoder processes all T_lat frames,
+            # including zero-padded ones past the actual utterance end, producing
+            # artefact noise.  Clamping to the reference duration removes it.
+            gen_wav = audio_gen[i].float()[:tgt_len]
+            results.append({
+                "item_id": int(item_ids[i].item()),
+                "gen_wav": gen_wav,
+                "tgt_wav": batch.audio[i, 0, :tgt_len].float().cpu(),
+            })
+        return results
+
+    # ------------------------------------------------------------------
     # Loss
     # ------------------------------------------------------------------
 
     def _loss(
         self, batch: StyleOptimBatch
-    ) -> tuple[Tensor, Tensor, Tensor]:
-        """Returns (loss_lat, loss_wavlm, loss_total)."""
+    ) -> dict[str, Tensor]:
+        """Returns a dict of all scalar losses (raw and total)."""
         B        = batch.txt_ids.size(0)
         item_ids = batch.item_ids.to(self.device)
-        txt_ids  = batch.txt_ids.to(self.device)
-        txt_msk  = batch.txt_msk.to(self.device)
+        # Full-length ids/mask used by DP (DPTextEncoder has no RoPE limit)
+        txt_ids_full = batch.txt_ids.to(self.device)
+        txt_msk_full = batch.txt_msk.to(self.device)
         lat_gt   = batch.lat_gt.to(self.device)   # (B, 144, T_lat)
         lat_msk  = batch.lat_msk.to(self.device)  # (B, 1,   T_lat)
 
@@ -819,30 +1300,40 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
             lat_msk = lat_msk[:, :, :max_lat_len]
 
         max_txt_len = 950   # VFE text-key RoPE table is also 1000
-        if txt_ids.size(1) > max_txt_len:
-            txt_ids = txt_ids[:, :max_txt_len]
-            txt_msk = txt_msk[:, :, :max_txt_len]
+        if txt_ids_full.size(1) > max_txt_len:
+            txt_ids = txt_ids_full[:, :max_txt_len]
+            txt_msk = txt_msk_full[:, :, :max_txt_len]
+        else:
+            txt_ids = txt_ids_full
+            txt_msk = txt_msk_full
 
-        # Learnable style embedding
         stl_flat = self.style_ttl_emb(item_ids)
         stl_emb  = stl_flat.view(B, self._n_style_ttl, self._stl_dim_ttl)
+        if self.hparams.get("clamp_hypersphere", True):
+            stl_emb = F.normalize(stl_emb, p=2, dim=-1) * self.initial_ttl_norm
 
         ll   = self.hparams["lambda_lat"]
         lw   = self.hparams["lambda_wavlm"]
+        le   = self.hparams.get("lambda_elastic", 0.0)
         mode = self.hparams.get("loss_lat_mode", "velocity")
+
+        lr = self.hparams.get("lambda_rhythm", 0.0)
 
         # Fixed z per utterance (seeded by item_id) for consistent ODE trajectories.
         # Generated upfront so both the latent-loss and WavLM paths share the same z.
-        needs_ode = (ll > 0 and mode == "ode") or lw > 0
+        needs_ode = (ll > 0 and mode == "ode") or lw > 0 or lr > 0
         if needs_ode:
             max_T = self.hparams.get("max_lat_len", 900)
             T_lat = lat_msk.size(-1)
+            base_seed = self.hparams.get("seed", 42)
             z_fixed = torch.stack([
                 torch.randn(
                     self.lat_wrapper.latent_dim, max_T,
-                    generator=torch.Generator().manual_seed(int(iid.item())),
+                    generator=torch.Generator().manual_seed(
+                        base_seed + self.global_step * len(item_ids) + i
+                    ),
                 )[:, :T_lat]
-                for iid in item_ids.cpu()
+                for i, _ in enumerate(item_ids.cpu())
             ])
         else:
             z_fixed = None
@@ -875,91 +1366,294 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
             loss_lat = zero
             lat_gen  = None
 
-        # ── WavLM speaker-identity loss ────────────────────────────────────
-        if lw > 0:
+        # ── WavLM speaker-identity and rhythm losses ──────────────────────
+        # Single WavLM forward pass on generated audio extracts both Layer-3
+        # (timbre) and Layer-12 (rhythm) in one shot to avoid redundant inference.
+        if lw > 0 or lr > 0:
             if lat_gen is None:
                 lat_gen = self._differentiable_predict(
                     txt_ids, stl_emb, txt_msk, lat_msk,
                     n_steps=self.hparams["n_ode_steps"], z=z_fixed,
                 )
             audio_gen = self.speech_decoder(lat_gen).unsqueeze(1)   # (B, 1, T_gen)
+            # Zero out samples beyond each item's actual audio length so the generated
+            # audio has the same silence-padding as batch.audio (the reference).
+            # Without this, zero-padded latent frames decode into artefact noise that
+            # corrupts WavLM features asymmetrically vs the silent-padded reference.
+            T_gen  = audio_gen.size(-1)
+            alen   = batch.audio_lens.to(self.device)
+            amask  = (torch.arange(T_gen, device=self.device).unsqueeze(0) < alen.unsqueeze(1)).unsqueeze(1)
+            audio_gen = audio_gen * amask.to(audio_gen.dtype)
             wavlm_layer = self.hparams["wavlm_layer"]
             _max_wav = self.hparams["audio_sr"] * 5
-            feat_gen = _wavlm_speaker_features(
-                self.wavlm, self.resample, audio_gen[:, :, :_max_wav], wavlm_layer
-            )
-            feat_tgt = self._wavlm_feats_tgt[item_ids.cpu()].to(
-                device=feat_gen.device, dtype=feat_gen.dtype
-            )
-            loss_wavlm = _wavlm_speaker_loss(feat_gen, feat_tgt)
+            x_gen = self.resample(audio_gen[:, :, :_max_wav]).squeeze(1)
+            wavlm_out_gen = self.wavlm(input_values=x_gen, output_hidden_states=True)
+
+            # Single target WavLM pass — hidden states shared by both timbre and
+            # rhythm losses, avoiding a redundant forward when both are active.
+            with torch.no_grad():
+                x_tgt = self.resample(
+                    batch.audio.to(self.device)[:, :, :_max_wav]
+                ).squeeze(1)
+                wavlm_out_tgt = self.wavlm(input_values=x_tgt, output_hidden_states=True)
+
+            if lw > 0:
+                texture_layer = self.hparams.get("wavlm_texture_layer", 6)
+                h3_gen = wavlm_out_gen.hidden_states[wavlm_layer].float()
+                h3_tgt = wavlm_out_tgt.hidden_states[wavlm_layer].float()
+                h6_gen = wavlm_out_gen.hidden_states[texture_layer].float()
+                h6_tgt = wavlm_out_tgt.hidden_states[texture_layer].float()
+                loss_speaker, loss_timbre, loss_texture_cos, loss_texture_mag = _wavlm_speaker_loss(
+                    h3_gen, h3_tgt,
+                    h6_gen, h6_tgt,
+                    energy_threshold=self.hparams.get("timbre_energy_threshold", 0.025),
+                    window_size=self.hparams.get("timbre_window_size", 16),
+                    step_size=self.hparams.get("timbre_step_size", 4),
+                    texture_magnitude_weight=self.hparams.get("texture_magnitude_weight", 0.5),
+                    texture_weight=self.hparams.get("texture_weight", 1.2),
+                )
+                loss_autocorr = _autocorrelation_pitch_loss(x_gen, x_tgt)
+                loss_wavlm = (
+                    self.hparams.get("autocorr_pitch_scale", 2.0) * loss_autocorr
+                    + loss_speaker
+                )
+                anchor_scale     = self.hparams.get("spectral_anchor_scale", 0.0)
+                transition_scale = self.hparams.get("spectral_transition_scale", 0.0)
+                if anchor_scale > 0 or transition_scale > 0:
+                    loss_anchor, loss_transition = _dual_band_pitch_loss(
+                        x_gen, x_tgt,
+                        self.mel_transform,
+                        n_anchor_bins=self.hparams.get("spectral_anchor_bins", 10),
+                        n_transition_bins=self.hparams.get("spectral_transition_bins", 40),
+                    )
+                    loss_wavlm = (
+                        loss_wavlm
+                        + anchor_scale * loss_anchor
+                        + transition_scale * loss_transition
+                    )
+                else:
+                    loss_anchor     = zero
+                    loss_transition = zero
+            else:
+                loss_wavlm      = zero
+                loss_timbre     = zero
+                loss_texture_cos = zero
+                loss_texture_mag = zero
+                loss_autocorr   = zero
+                loss_anchor     = zero
+                loss_transition = zero
+
+            if lr > 0:
+                rhythm_layer = self.hparams.get("wavlm_rhythm_layer", 12)
+                rhythm_pool  = self.hparams.get("rhythm_pool_size", 5)
+                h12_gen = wavlm_out_gen.hidden_states[rhythm_layer]          # (B, T, H)
+                h12_tgt = wavlm_out_tgt.hidden_states[rhythm_layer].to(h12_gen.dtype)
+                if rhythm_pool > 1:
+                    pad = rhythm_pool // 2
+                    h12_gen = F.avg_pool1d(
+                        h12_gen.transpose(1, 2), kernel_size=rhythm_pool, stride=1, padding=pad
+                    ).transpose(1, 2)
+                    h12_tgt = F.avg_pool1d(
+                        h12_tgt.transpose(1, 2), kernel_size=rhythm_pool, stride=1, padding=pad
+                    ).transpose(1, 2)
+                loss_rhythm = _wavlm_rhythm_loss(h12_gen, h12_tgt)
+            else:
+                loss_rhythm = zero
         else:
             loss_wavlm = zero
+            loss_rhythm = zero
+
+        # ── DP duration loss ───────────────────────────────────────────────
+        ld = self.hparams.get("lambda_dp", 0.0)
+        if ld > 0 and self.dur_predictor is not None:
+            stl_dp_flat = self.style_dp_emb(item_ids)   # (B, n_style_dp * stl_dim_dp)
+            stl_dp = stl_dp_flat.view(B, self._n_style_dp, self._stl_dim_dp).float()
+            if self.hparams.get("clamp_hypersphere", True):
+                stl_dp = F.normalize(stl_dp, p=2, dim=-1) * self.initial_dp_norm.float()
+            with torch.autocast(device_type=self.device.type, enabled=False):
+                dur_pred = self.dur_predictor(
+                    txt_ids_full, stl_dp, txt_msk_full.float()
+                )  # (B,) seconds
+            # Exclude truncated items from the DP loss entirely.
+            # A truncated latent means the full text corresponds to a longer
+            # duration than the portion we trained on, so (full_text, scaled_dur)
+            # is an inconsistent pair that causes a residual ~5 s loss the
+            # optimizer cannot resolve.
+            actual_dur = batch.audio_lens.float().to(self.device) / self.hparams["audio_sr"]
+            lat_full_lens = batch.lat_msk.to(self.device).sum(-1).squeeze(1).float()  # (B,)
+            lat_crop_lens = lat_msk.sum(-1).squeeze(1).float()                         # (B,)
+            not_truncated = lat_crop_lens >= lat_full_lens   # (B,) bool
+            if not_truncated.any():
+                loss_dp = F.l1_loss(dur_pred[not_truncated], actual_dur[not_truncated])
+            else:
+                loss_dp = zero
+        else:
+            loss_dp = zero
+
+        # ── Elastic band L2 regularization ────────────────────────────────────
+        if le > 0:
+            init_ttl     = self.initial_ttl_emb[item_ids]
+            loss_elastic = F.mse_loss(stl_flat.float(), init_ttl.float())
+            # if self.style_dp_emb is not None:
+            #     stl_dp_e = self.style_dp_emb(item_ids)
+            #     init_dp  = self.initial_dp_emb[item_ids]
+            #     loss_elastic = loss_elastic + F.mse_loss(stl_dp_e.float(), init_dp.float())
+        else:
+            loss_elastic = zero
 
         loss_total = zero.clone()
         if ll > 0:
             loss_total = loss_total + ll * loss_lat
         if lw > 0:
             loss_total = loss_total + lw * loss_wavlm
-        return loss_lat, loss_wavlm, loss_total
+        if lr > 0:
+            loss_total = loss_total + lr * loss_rhythm
+        if ld > 0:
+            loss_total = loss_total + ld * loss_dp
+        if le > 0:
+            loss_total = loss_total + le * loss_elastic
+        return {
+            "loss_lat":          loss_lat,
+            "loss_wavlm":        loss_wavlm,
+            "loss_timbre":       loss_timbre,
+            "loss_texture_cos":  loss_texture_cos,
+            "loss_texture_mag":  loss_texture_mag,
+            "loss_autocorr":     loss_autocorr,
+            "loss_anchor":       loss_anchor,
+            "loss_transition":   loss_transition,
+            "loss_rhythm":       loss_rhythm,
+            "loss_dp":           loss_dp,
+            "loss_elastic":      loss_elastic,
+            "loss_total":        loss_total,
+        }
 
     # ------------------------------------------------------------------
     # Lightning hooks
     # ------------------------------------------------------------------
 
     def training_step(self, batch: StyleOptimBatch, _batch_idx: int) -> Tensor:
-        loss_lat, loss_wavlm, loss_total = self._loss(batch)
+        losses = self._loss(batch)
         B = batch.txt_ids.size(0)
-        self.log_dict(
-            {"loss_lat": loss_lat, "loss_wavlm": loss_wavlm, "loss_total": loss_total},
-            batch_size=B, on_step=True, on_epoch=False,
-        )
+        self.log_dict(losses, batch_size=B, on_step=True, on_epoch=False)
         self.log(
             "emb_weight_norm",
             self.style_ttl_emb.weight.data.norm().item(),
             on_step=True, prog_bar=False,
         )
-        return loss_total
+        return losses["loss_total"]
 
     def validation_step(self, batch: StyleOptimBatch, _batch_idx: int) -> None:
         with torch.no_grad():
-            loss_lat, loss_wavlm, loss_total = self._loss(batch)
+            losses = self._loss(batch)
         B = batch.txt_ids.size(0)
-        self.log_dict(
-            {
-                "val_loss_lat":   loss_lat,
-                "val_loss_wavlm": loss_wavlm,
-                "val_loss_total": loss_total,
-            },
-            batch_size=B, prog_bar=True, sync_dist=True,
-        )
+        val_losses = {f"val_{k}": v for k, v in losses.items()}
+        self.log_dict(val_losses, batch_size=B, prog_bar=True, sync_dist=True)
+        import wandb as _wandb
+        if _wandb.run is not None:
+            try:
+                with torch.no_grad():
+                    self._val_audio_buffer.extend(self._generate_val_audio(batch))
+            except Exception as exc:
+                _LOGGER.warning("val audio generation failed (batch %d): %s", _batch_idx, exc, exc_info=True)
+
+    def on_validation_epoch_end(self) -> None:
+        log_every = self.hparams.get("val_audio_log_every", 10)
+        # Always clear the buffer; only upload on the throttled steps.
+        buf = self._val_audio_buffer[:]
+        self._val_audio_buffer.clear()
+
+        import wandb as _wandb
+        if _wandb.run is None or not buf:
+            return
+        step = self.global_step
+        if self._val_audio_last_logged_step >= 0 and step - self._val_audio_last_logged_step < log_every:
+            return
+
+        _LOGGER.info("Logging %d val audio clips to W&B (global_step %d)", len(buf), step)
+        src_sr  = self.hparams["audio_sr"]
+        log_sr  = 16000   # resample to 16 kHz for W&B — reduces file size ~2.75×
+        resamp  = torchaudio.transforms.Resample(src_sr, log_sr)
+        buf.sort(key=lambda e: e["item_id"])
+        gen_clips: list = []
+        tgt_clips: list = []
+        for entry in buf:
+            iid = entry["item_id"]
+            gen = entry["gen_wav"]
+            tgt = entry["tgt_wav"]
+            # Peak-normalise for fair volume comparison — does not affect losses.
+            gen = gen / gen.abs().max().clamp(min=1e-6)
+            tgt = tgt / tgt.abs().max().clamp(min=1e-6)
+            gen16 = resamp(gen.unsqueeze(0)).squeeze(0)
+            tgt16 = resamp(tgt.unsqueeze(0)).squeeze(0)
+            gen_clips.append(_wandb.Audio(gen16.numpy(), sample_rate=log_sr, caption=str(iid)))
+            tgt_clips.append(_wandb.Audio(tgt16.numpy(), sample_rate=log_sr, caption=str(iid)))
+
+        payload: dict = {"val_audio/generated": gen_clips}
+        if not self._val_audio_gt_logged:
+            payload["val_audio/target"] = tgt_clips
+            self._val_audio_gt_logged = True
+            _LOGGER.info("Logging ground-truth audio (once per run)")
+        _wandb.log(payload, step=step)
+        self._val_audio_last_logged_step = step
+
+    def configure_gradient_clipping(self, optimizer, gradient_clip_val=None, gradient_clip_algorithm=None):
+        # SparseAdam requires sparse grads; clip_grad_norm_ doesn't support SparseCUDA.
+        # Hypersphere clamping in _loss provides an implicit norm constraint instead.
+        pass
 
     def configure_optimizers(self):
-        optimizer = torch.optim.AdamW(
-            self.style_ttl_emb.parameters(),
-            lr=self.hparams["learning_rate"],
+        lr           = self.hparams["learning_rate"]
+        learnable_params = list(self.style_ttl_emb.parameters())
+        if self.style_dp_emb is not None:
+            learnable_params += list(self.style_dp_emb.parameters())
+        optimizer = torch.optim.SparseAdam(
+            learnable_params,
+            lr=lr,
             betas=self.hparams["betas"],
         )
         schedule      = self.hparams["lr_schedule"]
         total_steps   = self.trainer.estimated_stepping_batches
         step_size     = self.hparams["lr_step_size"]
         step_gamma    = self.hparams["lr_step_gamma"]
+        warmup_steps  = self.hparams.get("warmup_steps", 0)
 
+        # Linear warmup: 1e-6 → lr over warmup_steps steps
+        _WARMUP_START = 1e-6
+        if warmup_steps > 0 and lr > _WARMUP_START:
+            warmup_sched = LinearLR(
+                optimizer,
+                start_factor=_WARMUP_START / lr,
+                end_factor=1.0,
+                total_iters=warmup_steps,
+            )
+        else:
+            warmup_sched = None
+
+        main_steps = max(1, total_steps - warmup_steps)
         if schedule == "cosine":
-            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-                optimizer, T_max=total_steps, eta_min=0
+            main_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=main_steps, eta_min=0
             )
         elif schedule == "step":
-            scheduler = torch.optim.lr_scheduler.StepLR(
+            main_sched = torch.optim.lr_scheduler.StepLR(
                 optimizer, step_size=step_size, gamma=step_gamma
             )
         elif schedule == "exponential":
-            scheduler = torch.optim.lr_scheduler.ExponentialLR(
+            main_sched = torch.optim.lr_scheduler.ExponentialLR(
                 optimizer, gamma=step_gamma
             )
         else:  # "constant"
-            scheduler = torch.optim.lr_scheduler.LambdaLR(
+            main_sched = torch.optim.lr_scheduler.LambdaLR(
                 optimizer, lr_lambda=lambda _: 1.0
             )
+
+        if warmup_sched is not None:
+            scheduler = SequentialLR(
+                optimizer, schedulers=[warmup_sched, main_sched],
+                milestones=[warmup_steps],
+            )
+        else:
+            scheduler = main_sched
 
         return {
             "optimizer": optimizer,
@@ -971,16 +1665,20 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
     # ------------------------------------------------------------------
 
     def on_save_checkpoint(self, checkpoint: dict) -> None:
+        frozen_prefixes = ("lat_wrapper.", "speech_decoder.", "wavlm.", "dur_predictor.")
         for key in list(checkpoint["state_dict"].keys()):
-            if key.startswith(("lat_wrapper.", "speech_decoder.", "wavlm.")):
+            if key.startswith(frozen_prefixes):
                 del checkpoint["state_dict"][key]
 
     def on_load_checkpoint(self, checkpoint: dict) -> None:
-        for prefix, module in [
+        frozen_modules = [
             ("lat_wrapper.", self.lat_wrapper),
             ("speech_decoder.", self.speech_decoder),
             ("wavlm.", self.wavlm),
-        ]:
+        ]
+        if self.dur_predictor is not None:
+            frozen_modules.append(("dur_predictor.", self.dur_predictor))
+        for prefix, module in frozen_modules:
             for k, v in module.state_dict().items():
                 full_key = prefix + k
                 if full_key not in checkpoint["state_dict"]:
@@ -1044,6 +1742,74 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
 
         _LOGGER.info("Wrote %d entries to %s", written, out_jsonl)
 
+    def save_results_per_item(
+        self,
+        output_dir: Path,
+        full_manifest_path: Path,
+        data_module: StyleOptimDataModule,
+    ) -> None:
+        """Save one style_ttl tensor per utterance (no speaker averaging)."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        dataset = data_module.full_dataset
+
+        # latent_path → item_id (index into embedding table)
+        lat_to_item: dict[str, int] = {
+            e["latent_path"]: i for i, e in enumerate(dataset.entries)
+        }
+
+        all_ttl_embs = self.style_ttl_emb.weight.detach().cpu()   # (n_items, flat_ttl)
+        all_dp_embs  = (self.style_dp_emb.weight.detach().cpu()
+                        if self.style_dp_emb is not None else None)
+
+        out_jsonl = output_dir / "golden_dataset_real_data.jsonl"
+        written = skipped = 0
+        base_dir = getattr(data_module, "base_dir", None)
+        with open(full_manifest_path, "r", encoding="utf-8") as fin, \
+             open(out_jsonl, "w", encoding="utf-8") as fout:
+            for line in fin:
+                line = line.strip()
+                if not line:
+                    continue
+                e = json.loads(line)
+                # lat_to_item keys are resolved absolute paths (from _resolve_entry).
+                # The raw manifest may use relative paths, so resolve before lookup.
+                e_res    = _resolve_entry(e, base_dir)
+                lat_key  = e_res.get("latent_path", "")   # resolved — for dict lookup
+                lat_path = e.get("latent_path", "")       # raw     — for JSONL output
+                item_id  = lat_to_item.get(lat_key)
+                if item_id is None:
+                    skipped += 1
+                    continue
+                stem = Path(lat_key).stem   # e.g. "<hash>.spec.lat" — unique per utt
+
+                ttl_path = str(output_dir / f"{stem}_style_ttl.pt")
+                emb_ttl = all_ttl_embs[item_id].view(1, self._n_style_ttl, self._stl_dim_ttl)
+                torch.save(emb_ttl, ttl_path)
+
+                entry = {
+                    "audio_path":     e["audio_path"],
+                    "spect_path":     e.get("spect_path", ""),
+                    "latent_path":    lat_path,
+                    "style_ttl_path": ttl_path,
+                    "lang":           e.get("lang", "unk"),
+                    "text":           e.get("text", ""),
+                    "speaker_id":     e.get("speaker_id"),
+                    "speaker":        e.get("speaker", ""),
+                }
+
+                if all_dp_embs is not None:
+                    dp_path = str(output_dir / f"{stem}_style_dp.pt")
+                    emb_dp = all_dp_embs[item_id].view(1, self._n_style_dp, self._stl_dim_dp)
+                    torch.save(emb_dp, dp_path)
+                    entry["style_dp_path"] = dp_path
+
+                fout.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                written += 1
+
+        if skipped:
+            _LOGGER.warning("%d manifest entries had no matching item in dataset", skipped)
+        _LOGGER.info("Wrote %d per-item entries to %s", written, out_jsonl)
+
 
 # ---------------------------------------------------------------------------
 # Terminal logging callback
@@ -1051,8 +1817,8 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
 
 class GoldenTerminalMetricsCallback(lightning.Callback):
     _KEYS = (
-        "loss_lat", "loss_wavlm", "loss_total",
-        "val_loss_lat", "val_loss_wavlm", "val_loss_total",
+        "loss_lat", "loss_wavlm", "loss_rhythm", "loss_dp", "loss_elastic", "loss_total",
+        "val_loss_lat", "val_loss_wavlm", "val_loss_rhythm", "val_loss_dp", "val_loss_elastic", "val_loss_total",
     )
 
     def __init__(self, log_every_n_steps: int = 50) -> None:
@@ -1123,11 +1889,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     d.add_argument("--batch-size",  type=int,   default=4,
                    help="Keep small — full ODE+vocoder+WavLM graph per step")
     d.add_argument("--num-workers", type=int,   default=4)
+    d.add_argument("--debug-item-ids", nargs="+", type=int, default=None, metavar="IDX",
+                   help="Restrict training to these item indexes (positions in the filtered dataset). "
+                        "Creates a tiny embedding table — useful for validating script changes fast. "
+                        "Example: --debug-item-ids 0 1 2 3")
+
+    # ─── style mode ──────────────────────────────────────────────────────
+    parser.add_argument(
+        "--style-mode", choices=("ttl", "dp", "both"), default="ttl",
+        help="Which style embeddings to train: TTL only, DP only, or both simultaneously",
+    )
 
     # ─── style architecture ───────────────────────────────────────────────
     arch = parser.add_argument_group("style_ttl architecture")
     arch.add_argument("--n-style-ttl", type=int, default=50)
     arch.add_argument("--stl-dim-ttl", type=int, default=256)
+
+    arch_dp = parser.add_argument_group("style_dp architecture")
+    arch_dp.add_argument("--n-style-dp", type=int, default=8)
+    arch_dp.add_argument("--stl-dim-dp", type=int, default=16)
 
     # ─── synthesis ───────────────────────────────────────────────────────
     syn = parser.add_argument_group("synthesis")
@@ -1142,6 +1922,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
                       help="Weight for masked L1 latent-space guiding loss")
     loss.add_argument("--lambda-wavlm", type=float, default=1.0,
                       help="Weight for WavLM speaker-identity cosine loss")
+    loss.add_argument("--lambda-dp",    type=float, default=1.0,
+                      help="Weight for duration predictor L1 loss (style_dp mode)")
+    loss.add_argument("--lambda-elastic", type=float, default=0.0,
+                      help="Weight for L2 elastic-band penalty anchoring embeddings to their "
+                           "golden warm-start initialisation (prevents catastrophic drift)")
+    loss.add_argument("--lambda-rhythm", type=float, default=0.0,
+                      help="Weight for WavLM Layer-12 frame-by-frame cosine loss (temporal rhythm lock). "
+                           "Enforces phoneme timing alignment between generated and target audio. "
+                           "Suggested starting value: 0.5")
+    loss.add_argument("--no-hypersphere", dest="clamp_hypersphere", action="store_false", default=True,
+                      help="Disable the L2 hypersphere radius clamp so embedding norms can vary freely. "
+                           "Default: on (norms are projected onto the golden initialisation radius).")
     loss.add_argument("--loss-lat-mode", choices=("velocity", "ode", "regression"), default="velocity",
                       help="'velocity': flow-matching L1 (one VFE pass); "
                            "'ode': L1 on ODE output; "
@@ -1151,7 +1943,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
     wv = parser.add_argument_group("WavLM")
     wv.add_argument("--wavlm-model", default="microsoft/wavlm-base-plus")
     wv.add_argument("--wavlm-layer", type=int, default=3,
-                    help="hidden_states index for speaker identity")
+                    help="hidden_states index for speaker identity (timbre)")
+    wv.add_argument("--wavlm-rhythm-layer", type=int, default=12,
+                    help="hidden_states index for frame-level rhythm lock (default: 12, top lexical layer)")
+    wv.add_argument("--wavlm-texture-layer", type=int, default=6,
+                    help="WavLM hidden-state index for vocal texture/fry (std term). "
+                         "Layer 6 captures prosody and texture. Default 6.")
+    wv.add_argument("--timbre-window-size", type=int, default=16,
+                    help="Sliding-window size in WavLM frames for the timbre loss. "
+                         "At ~50 Hz: 16 frames ≈ 320 ms — long enough to capture a full fry cycle. "
+                         "Default 16.")
+    wv.add_argument("--timbre-step-size", type=int, default=4,
+                    help="Sliding-window stride in WavLM frames. "
+                         "At ~50 Hz: 4 frames ≈ 80 ms overlap. Default 4.")
+    wv.add_argument("--timbre-energy-threshold", type=float, default=0.025,
+                    help="VAD threshold: WavLM L3 frames below this fraction of per-utterance "
+                         "max L2 energy are treated as silence and excluded. Default 0.025.")
+    wv.add_argument("--texture-magnitude-weight", type=float, default=0.5,
+                    help="Weight of the L1 magnitude penalty on L6 std norms (texture depth). "
+                         "loss_texture = loss_texture_angle + w * loss_texture_magnitude. Default 0.5.")
+    wv.add_argument("--texture-weight", type=float, default=1.2,
+                    help="Weight of the texture loss term relative to identity. Default 1.2.")
+    wv.add_argument("--autocorr-pitch-scale", type=float, default=2.0,
+                    help="Multiplier on the autocorrelation periodicity loss. The loss is "
+                         "bounded in [0, 2] (normalised autocorrelation), so 2.0 keeps it "
+                         "on the same numerical scale as the WavLM angular-distance terms "
+                         "(~0.3). Default 2.0.")
+    wv.add_argument("--spectral-anchor-bins", type=int, default=10,
+                    help="Bottom mel bins for the raw L1 F0 anchor (~0–200 Hz). Default 10.")
+    wv.add_argument("--spectral-anchor-scale", type=float, default=0.0,
+                    help="Multiplier on the raw mel L1 anchor loss. Set > 0 to enable "
+                         "(e.g. 10.0). Default 0.0 (disabled; autocorr loss is used instead).")
+    wv.add_argument("--spectral-transition-bins", type=int, default=40,
+                    help="Bottom mel bins for the CDF transition loss (~0–1000 Hz). Default 40.")
+    wv.add_argument("--spectral-transition-scale", type=float, default=0.0,
+                    help="Multiplier on the CDF Wasserstein transition loss. Set > 0 to enable "
+                         "(e.g. 2.0). Default 0.0 (disabled; autocorr loss is used instead).")
+    wv.add_argument("--rhythm-pool-size", type=int, default=5,
+                    help="Temporal smoothing window (avg_pool1d kernel) applied to Layer-12 features "
+                         "before the rhythm cosine loss. Each WavLM frame is ~20ms, so the default "
+                         "window of 5 frames = ~100ms tolerance for phoneme timing. Set to 1 to disable.")
     wv.add_argument("--audio-sr",    type=int, default=44100)
     wv.add_argument("--n-probe",     type=int, default=5,
                     help="Utterances per speaker sampled for golden preset selection")
@@ -1172,6 +2003,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                      help="Steps between LR multiplications (step and exponential schedules)")
     opt.add_argument("--lr-step-gamma", type=float, default=0.5,
                      help="Multiplicative factor applied at each step (step and exponential schedules)")
+    opt.add_argument("--warmup-steps", type=int, default=500, metavar="N",
+                     help="Linear LR warmup from 1e-6 to --learning-rate over this many steps")
     opt.add_argument("--reset-optimizer", action="store_true", default=False,
                      help="When resuming, discard saved optimizer and LR scheduler state "
                           "and restart the LR schedule from --learning-rate")
@@ -1194,7 +2027,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     out.add_argument("--wandb-project",      default=None)
     out.add_argument("--wandb-run-name",     default=None)
     out.add_argument("--terminal-log-every", type=int, default=50, metavar="N")
+    out.add_argument("--val-audio-log-every", type=int, default=500, metavar="N",
+                     help="Log generated val audio to W&B every N global training steps. "
+                          "Ground-truth audio is uploaded once at the first log. Default 500.")
     out.add_argument("--debug", action="store_true")
+    out.add_argument("--seed", type=int, default=42,
+                     help="Global random seed for Python, PyTorch, CUDA, and DataLoader shuffle. "
+                          "Combined with CUDA deterministic mode this makes runs fully reproducible "
+                          "at the cost of ~10–30%% throughput. Default 42.")
 
     return parser
 
@@ -1266,6 +2106,15 @@ def main() -> None:
         format="%(name)s: %(message)s",
         handlers=[RichHandler(rich_tracebacks=True, show_time=False)],
     )
+
+    # Deterministic mode: seed Python, NumPy, PyTorch CPU+CUDA, and Lightning workers.
+    # cudnn.deterministic disables non-deterministic cuDNN algorithms (attention, conv).
+    # cudnn.benchmark must be off or it selects algorithms based on input shapes at runtime.
+    lightning.seed_everything(args.seed, workers=True)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+    _LOGGER.info("Global seed: %d  |  CUDA deterministic: on", args.seed)
+
     torch.set_float32_matmul_precision("high")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1277,6 +2126,12 @@ def main() -> None:
                 golden_entries.append(json.loads(line))
     _LOGGER.info("Loaded %d golden preset entries", len(golden_entries))
 
+    if args.debug_item_ids:
+        _LOGGER.info(
+            "DEBUG MODE: restricting to %d items: %s",
+            len(args.debug_item_ids), args.debug_item_ids,
+        )
+
     data_module = StyleOptimDataModule(
         manifest_path=args.latent_dataset,
         val_split=args.val_split,
@@ -1284,6 +2139,8 @@ def main() -> None:
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         base_dir=args.base_dir,
+        subset_item_ids=args.debug_item_ids,
+        seed=args.seed,
     )
     data_module.setup("fit")
 
@@ -1307,6 +2164,28 @@ def main() -> None:
         n_probe=args.n_probe,
         golden_feats_cache_dir=args.golden_feats_cache_dir,
         max_lat_len=args.max_lat_len,
+        warmup_steps=args.warmup_steps,
+        style_mode=args.style_mode,
+        n_style_dp=args.n_style_dp,
+        stl_dim_dp=args.stl_dim_dp,
+        lambda_dp=args.lambda_dp,
+        lambda_elastic=args.lambda_elastic,
+        lambda_rhythm=args.lambda_rhythm,
+        wavlm_rhythm_layer=args.wavlm_rhythm_layer,
+        rhythm_pool_size=args.rhythm_pool_size,
+        wavlm_texture_layer=args.wavlm_texture_layer,
+        timbre_window_size=args.timbre_window_size,
+        timbre_step_size=args.timbre_step_size,
+        timbre_energy_threshold=args.timbre_energy_threshold,
+        texture_magnitude_weight=args.texture_magnitude_weight,
+        texture_weight=args.texture_weight,
+        autocorr_pitch_scale=args.autocorr_pitch_scale,
+        spectral_anchor_bins=args.spectral_anchor_bins,
+        spectral_anchor_scale=args.spectral_anchor_scale,
+        spectral_transition_bins=args.spectral_transition_bins,
+        spectral_transition_scale=args.spectral_transition_scale,
+        clamp_hypersphere=args.clamp_hypersphere,
+        val_audio_log_every=args.val_audio_log_every,
     )
 
     # Clamp val_check_interval to actual training set size
@@ -1363,7 +2242,7 @@ def main() -> None:
             golden_entries=golden_entries,
         )
 
-    model.save_results(
+    model.save_results_per_item(
         output_dir=args.output_dir / "golden_real_data",
         full_manifest_path=args.latent_dataset,
         data_module=data_module,

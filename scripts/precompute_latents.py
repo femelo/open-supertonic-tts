@@ -59,8 +59,11 @@ class _SpecDataset(Dataset):
 
     def __getitem__(self, idx: int):
         item = self.items[idx]
-        spect = torch.load(item["entry"]["spect_path"], weights_only=True)  # (n_mels, T)
-        audio = torch.load(item["entry"]["audio_path"], weights_only=True)  # (1, T) or (T,)
+        try:
+            spect = torch.load(item["entry"]["spect_path"], weights_only=True)  # (n_mels, T)
+            audio = torch.load(item["entry"]["audio_path"], weights_only=True)  # (1, T) or (T,)
+        except Exception:
+            return None, 0, idx
         return spect, int(audio.numel()), idx
 
 
@@ -177,6 +180,10 @@ def main() -> None:
                 item = to_compute[orig_idx]
                 lat_path: Path = item["lat_path"]
                 entry: dict = item["entry"]
+
+                if spect is None:
+                    _LOGGER.warning("Skipping corrupt file: %s", entry.get("audio_path", "?"))
+                    continue
 
                 spect = spect.unsqueeze(0).to(device)         # (1, n_mels, T)
                 latent = encoder(spect)                        # (1, lat_ch, T)
