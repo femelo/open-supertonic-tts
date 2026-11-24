@@ -17,6 +17,7 @@ from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import
 )
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 from supertonic_tts.models.modules.helpers import length_to_mask
+from supertonic_tts.data.speakers import speaker_key
 
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
@@ -410,6 +411,8 @@ class LatentBatch:
     langs: list[str]
     style_latent: Tensor | None = None      # (B, compressed_dim, T_style) — cross-utterance ref
     style_lat_msk: Tensor | None = None     # (B, 1, T_style)
+    style_same: Tensor | None = None        # (B,) bool — True: crop the reference from the
+                                            # item itself (style_latent is then unused)
 
 
 class LatentDataset(Dataset):
@@ -427,9 +430,17 @@ class LatentDataset(Dataset):
         min_lat_frames: int = 50,
         require_text: bool = True,
         cross_utterance: bool = False,
+        same_utterance_prob: float = 0.0,
     ) -> None:
+        """``cross_utterance``: each item also gets a reference from another
+        utterance of the same speaker (global "<corpus>/<speaker>" key).  With
+        probability ``same_utterance_prob``, or when the speaker has no other
+        utterance, the item is flagged ``style_same`` and the reference is
+        cropped from the item itself instead.
+        """
         self.entries: list[dict] = []
         self.cross_utterance = cross_utterance
+        self.same_utterance_prob = same_utterance_prob
         n_missing_fields = 0
         n_missing_text = 0
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -456,16 +467,21 @@ class LatentDataset(Dataset):
         _LOGGER.info("LatentDataset: %d entries from %s", len(self.entries), manifest_path)
 
         # Build speaker → indices index for cross-utterance sampling.
+        # Keyed on "<corpus>/<speaker>": bare speaker_id integers from older
+        # manifests are per-corpus and name different people.
         self._speaker_index: dict[str, list[int]] = {}
+        self._entry_speaker: list[str | None] = []
         if cross_utterance:
             for i, e in enumerate(self.entries):
-                sid = e.get("speaker_id")
-                if sid is not None:
-                    self._speaker_index.setdefault(str(sid), []).append(i)
-            n_with_speaker = sum(len(v) for v in self._speaker_index.values())
+                key = speaker_key(e)
+                self._entry_speaker.append(key)
+                if key is not None:
+                    self._speaker_index.setdefault(key, []).append(i)
+            n_paired = sum(len(v) for v in self._speaker_index.values() if len(v) > 1)
             _LOGGER.info(
-                "LatentDataset cross-utterance: %d speakers, %d/%d items with speaker_id",
-                len(self._speaker_index), n_with_speaker, len(self.entries),
+                "LatentDataset cross-utterance: %d speakers; %d/%d items have another "
+                "utterance of their speaker (the rest use same-utterance crops)",
+                len(self._speaker_index), n_paired, len(self.entries),
             )
 
     def __len__(self) -> int:
@@ -485,17 +501,17 @@ class LatentDataset(Dataset):
             item["token_sequence"] = torch.tensor(tokens, dtype=torch.int64)
 
         if self.cross_utterance:
-            ref_e: dict | None = None
-            sid = e.get("speaker_id")
-            if sid is not None:
-                candidates = self._speaker_index.get(str(sid), [])
-                others = [c for c in candidates if c != idx]
-                ref_idx = random.choice(others if others else candidates)
-                ref_e = self.entries[ref_idx]
-            if ref_e is None:
-                # No speaker_id — fall back to a random item in the dataset.
-                ref_e = self.entries[random.randrange(len(self.entries))]
-            item["style_latent"] = torch.load(ref_e["latent_path"], weights_only=True)
+            key = self._entry_speaker[idx]
+            others = [c for c in self._speaker_index.get(key, []) if c != idx] if key else []
+            if others and random.random() >= self.same_utterance_prob:
+                ref_e = self.entries[random.choice(others)]
+                item["style_latent"] = torch.load(ref_e["latent_path"], weights_only=True)
+                item["style_same"] = False
+            else:
+                # No other utterance of this speaker (or same-utterance draw):
+                # never borrow another speaker's voice — crop from the item itself.
+                item["style_latent"] = item["latent"]
+                item["style_same"] = True
 
         return item
 
@@ -545,7 +561,9 @@ class LatentCollate:
 
         style_latents: Tensor | None = None
         style_lat_msk: Tensor | None = None
+        style_same: Tensor | None = None
         if "style_latent" in items[0]:
+            style_same = torch.tensor([bool(item.get("style_same", False)) for item in items])
             style_lens = [item["style_latent"].size(-1) for item in items]
             max_style_len = max(style_lens)
             sl_tensors = torch.zeros(B, compressed_dim, max_style_len)
@@ -567,6 +585,7 @@ class LatentCollate:
             langs=langs,
             style_latent=style_latents,
             style_lat_msk=style_lat_msk,
+            style_same=style_same,
         )
 
 

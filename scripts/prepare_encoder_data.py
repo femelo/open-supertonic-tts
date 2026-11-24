@@ -36,6 +36,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
+from supertonic_tts.data.speakers import (
+    build_speaker_index,
+    derive_speaker,
+    label_entry,
+    speaker_key,
+)
+
 _LOG = logging.getLogger("prepare_encoder_data")
 
 SAMPLE_RATE = 44100
@@ -470,7 +477,9 @@ def convert_openslr_tts(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> 
                     dest = wavs_out / wav.name
                     if not dest.exists():
                         shutil.copy2(wav, dest)
-                    meta_writer.writerow([stem_clean, text])
+                    # "<dialect+gender>_<speaker>_<utt>" → speaker "<dialect+gender>_<speaker>"
+                    speaker = derive_speaker(spec.name, wav.name)
+                    meta_writer.writerow([stem_clean, speaker, text] if speaker else [stem_clean, text])
                     written += 1
 
     if written == 0:
@@ -515,7 +524,8 @@ def convert_libriTTS(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Con
 
     for speaker_dir in staging_dir.iterdir():
         if (speaker_dir / "metadata.csv").exists():
-            results.append((speaker_dir, "ljspeech", ["--single-speaker"]))
+            results.append((speaker_dir, "ljspeech",
+                            ["--single-speaker", "--speaker-name", speaker_dir.name]))
 
     _LOG.info("  %d speaker dirs staged for libriTTS", len(results))
     return results
@@ -753,7 +763,8 @@ def convert_hifi_tts(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Con
                 written += 1
 
         if written:
-            results.append((speaker_dir, "ljspeech", ["--single-speaker"]))
+            results.append((speaker_dir, "ljspeech",
+                            ["--single-speaker", "--speaker-name", speaker_id]))
             _LOG.info("  %d utterances staged for Hi-Fi TTS speaker %s", written, speaker_id)
 
     return results
@@ -830,7 +841,8 @@ def convert_aishell3(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> Con
 
 def convert_audio(raw_dir: Path, staging_dir: Path, spec: DatasetSpec) -> ConvertResult:
     """Pass the raw dir straight through as an audio-only dataset."""
-    return [(raw_dir, "audio", ["--single-speaker"] if spec.single_speaker else [])]
+    extra = ["--single-speaker", "--speaker-name", spec.name] if spec.single_speaker else []
+    return [(raw_dir, "audio", extra)]
 
 
 # ── Dispatch table ─────────────────────────────────────────────────────────────
@@ -954,20 +966,36 @@ def process_dataset(
 
 
 def merge_jsonl(jsonl_files: list[Path], output_path: Path) -> None:
-    """Concatenate all dataset.jsonl files into a single merged file."""
+    """Concatenate all dataset.jsonl files into a single merged file.
+
+    Entries get ``corpus``, recovered ``speaker`` and corrected ``lang``
+    (supertonic_tts.data.speakers), and ``speaker_id`` is replaced by one
+    global id per "<corpus>/<speaker>": preprocess.py numbers speakers per
+    run, so its ids collide across corpora.  The index is written to
+    ``speakers.json`` next to the output.
+    """
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    total = 0
-    with open(output_path, "w", encoding="utf-8") as out:
-        for jl in jsonl_files:
-            if not jl.exists():
-                continue
+    files = [jl for jl in jsonl_files if jl.exists()]
+
+    def _entries():
+        for jl in files:
             with open(jl, encoding="utf-8") as fh:
                 for line in fh:
                     line = line.strip()
                     if line:
-                        out.write(line + "\n")
-                        total += 1
-    _LOG.info("Merged %d utterances into %s", total, output_path)
+                        yield label_entry(json.loads(line))
+
+    index = build_speaker_index(_entries())
+    total = 0
+    with open(output_path, "w", encoding="utf-8") as out:
+        for e in _entries():
+            key = speaker_key(e)
+            e["speaker_id"] = index.get(key) if key is not None else None
+            out.write(json.dumps(e, ensure_ascii=False) + "\n")
+            total += 1
+    with open(output_path.parent / "speakers.json", "w", encoding="utf-8") as f:
+        json.dump({k: {"speaker_id": i} for k, i in index.items()}, f, ensure_ascii=False, indent=1)
+    _LOG.info("Merged %d utterances from %d speakers into %s", total, len(index), output_path)
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

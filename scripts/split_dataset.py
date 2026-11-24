@@ -33,20 +33,24 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from supertonic_tts.data.speakers import speaker_key
+
 _LOG = logging.getLogger("split_dataset")
 
 
 # ── Pass 1: collect statistics ────────────────────────────────────────────────
 
 def _speaker_key(obj: dict) -> str | None:
-    """Return a stable string key for the speaker, or None if unknown."""
-    spk = obj.get("speaker")
+    """Return a stable string key for the speaker, or None if unknown.
+
+    Speaker names are only unique within a corpus, so the key is
+    "<corpus>/<speaker>" (see supertonic_tts.data.speakers).
+    """
+    key = speaker_key(obj)
+    if key is not None:
+        return key
     sid = obj.get("speaker_id")
-    if spk is not None:
-        return str(spk)
-    if sid is not None:
-        return str(sid)
-    return None
+    return None if sid is None else f"id/{sid}"
 
 
 def collect_stats(

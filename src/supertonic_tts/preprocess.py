@@ -206,6 +206,7 @@ def audio_only_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
       treated as one speaker; audio files are discovered recursively within it.
     """
     dataset_dir = args.input_dir
+    lang = args.language
     is_single_speaker = args.single_speaker
     skip_audio = args.skip_audio
 
@@ -217,14 +218,14 @@ def audio_only_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
     if is_single_speaker:
         for audio_path in sorted(dataset_dir.rglob("*")):
             if _is_valid(audio_path):
-                yield DatasetItem(input_wave_path=audio_path)
+                yield DatasetItem(input_wave_path=audio_path, lang=lang)
     else:
         speaker_dirs = sorted(p for p in dataset_dir.iterdir() if p.is_dir())
         if not speaker_dirs:
             # Flat directory with no sub-dirs — fall back to single-speaker
             for audio_path in sorted(dataset_dir.rglob("*")):
                 if _is_valid(audio_path):
-                    yield DatasetItem(input_wave_path=audio_path)
+                    yield DatasetItem(input_wave_path=audio_path, lang=lang)
         else:
             for speaker_id, speaker_dir in enumerate(speaker_dirs):
                 speaker = speaker_dir.name
@@ -232,6 +233,7 @@ def audio_only_dataset(args: argparse.Namespace) -> Iterable[DatasetItem]:
                     if _is_valid(audio_path):
                         yield DatasetItem(
                             input_wave_path=audio_path,
+                            lang=lang,
                             speaker=speaker,
                             speaker_id=speaker_id,
                         )
@@ -278,6 +280,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--speaker-id", type=int, help="Add speaker id to single speaker dataset"
+    )
+    parser.add_argument(
+        "--speaker-name",
+        help="Speaker name written to every item (for a single speaker processed on its "
+             "own, e.g. one LibriTTS speaker directory); otherwise it is lost",
     )
     parser.add_argument(
         "--text-casing",
@@ -335,6 +342,9 @@ def main() -> None:
     # Collect dataset items (single pass — reused below for processing)
     _LOGGER.debug("Counting number of speakers/items in the dataset")
     all_items = list(make_dataset(args))
+    if args.speaker_name:
+        for item in all_items:
+            item.speaker = args.speaker_name
     num_items = len(all_items)
     assert num_items > 0, "No items found"
 
@@ -409,8 +419,10 @@ def main() -> None:
         for _ in range(num_items):
             item = queue_out.get()
             if item is not None:
+                # Per-run ids: only unique within this run.  Merged manifests
+                # get global ids from supertonic_tts.data.speakers.
                 if item.speaker is not None:
-                    item.speaker_id = speaker_ids[item.speaker]
+                    item.speaker_id = speaker_ids.get(item.speaker, item.speaker_id)
 
                 item_dict = dataclasses.asdict(item)
 
