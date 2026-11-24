@@ -431,18 +431,23 @@ class LatentDataset(Dataset):
         require_text: bool = True,
         cross_utterance: bool = False,
         same_utterance_prob: float = 0.0,
+        exclude_speakers: set[str] | None = None,
     ) -> None:
         """``cross_utterance``: each item also gets a reference from another
         utterance of the same speaker (global "<corpus>/<speaker>" key).  With
         probability ``same_utterance_prob``, or when the speaker has no other
         utterance, the item is flagged ``style_same`` and the reference is
         cropped from the item itself instead.
+
+        ``exclude_speakers``: "<corpus>/<speaker>" keys left out entirely
+        (held-out evaluation speakers).
         """
         self.entries: list[dict] = []
         self.cross_utterance = cross_utterance
         self.same_utterance_prob = same_utterance_prob
         n_missing_fields = 0
         n_missing_text = 0
+        n_excluded = 0
         with open(manifest_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -455,10 +460,18 @@ class LatentDataset(Dataset):
                 if require_text and not e.get("text"):
                     n_missing_text += 1
                     continue
+                if exclude_speakers and speaker_key(e) in exclude_speakers:
+                    n_excluded += 1
+                    continue
                 self.entries.append(e)
         if n_missing_fields:
             _LOGGER.warning(
                 "LatentDataset: skipped %d entries missing latent_path/duration", n_missing_fields
+            )
+        if n_excluded:
+            _LOGGER.info(
+                "LatentDataset: excluded %d entries of %d held-out speakers",
+                n_excluded, len(exclude_speakers or ()),
             )
         if n_missing_text:
             _LOGGER.warning(

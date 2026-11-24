@@ -113,6 +113,17 @@ def _load_matching(module: torch.nn.Module, source: str, label: str) -> None:
                         label, len(skipped), ", ".join(skipped))
 
 
+def _load_speaker_set(path: Path | None) -> set[str] | None:
+    """Speaker keys from a JSON list or {"speakers": [...]} file."""
+    if path is None:
+        return None
+    import json
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    keys = set(data["speakers"] if isinstance(data, dict) else data)
+    _LOGGER.info("Excluding %d held-out speakers listed in %s", len(keys), path)
+    return keys
+
+
 def _spect_to_latent_mask(
     spect_lengths: torch.Tensor, n_codebooks: int, T_lat: int
 ) -> torch.Tensor:
@@ -483,9 +494,11 @@ class LatentDataModule(lightning.LightningDataModule):
         min_lat_frames: int = 50,
         cross_utterance: bool = False,
         same_utterance_prob: float = 0.0,
+        exclude_speakers: set[str] | None = None,
     ) -> None:
         super().__init__()
         self.same_utterance_prob = same_utterance_prob
+        self.exclude_speakers = exclude_speakers
         self.manifest_path = Path(manifest_path)
         self.val_split = val_split
         self.batch_size = batch_size
@@ -502,6 +515,7 @@ class LatentDataModule(lightning.LightningDataModule):
             min_lat_frames=self.min_lat_frames,
             cross_utterance=self.cross_utterance,
             same_utterance_prob=self.same_utterance_prob,
+            exclude_speakers=self.exclude_speakers,
         )
         n_val   = max(1, int(len(full_ds) * self.val_split))
         n_train = len(full_ds) - n_val
@@ -1216,6 +1230,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     td.add_argument(
+        "--exclude-speakers",
+        type=Path,
+        default=None,
+        metavar="JSON",
+        help="Held-out speakers to leave out of training (heldout_speakers.json from "
+             "scripts/build_style_eval_set.py)",
+    )
+    td.add_argument(
         "--same-utterance-prob",
         type=float,
         default=0.3,
@@ -1444,6 +1466,7 @@ def main() -> None:
             min_lat_frames=args.min_lat_frames,
             cross_utterance=args.cross_utterance,
             same_utterance_prob=args.same_utterance_prob,
+            exclude_speakers=_load_speaker_set(args.exclude_speakers),
         )
         model = StyleEncoderTTLModel(
             pt_dir=str(args.pt_dir),
@@ -1502,6 +1525,7 @@ def main() -> None:
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             min_lat_frames=args.min_lat_frames,
+            exclude_speakers=_load_speaker_set(args.exclude_speakers),
         )
         model = StyleEncoderDPModel(
             pt_dir=str(args.pt_dir),
