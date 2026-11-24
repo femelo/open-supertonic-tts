@@ -204,8 +204,12 @@ class ConvNextBlock(nn.Module):
         dilation: int = 1,
         scale: float = 1.0,
         causal: bool = False,
+        per_item_edge: bool = False,
     ) -> None:
         super().__init__()
+        # With a mask, pad each item past its own end with its last valid frame
+        # (like the replicate pad it gets when run alone) instead of zeros.
+        self.per_item_edge = per_item_edge
         self.dwconv = nn.Conv1d(
             dim,
             dim,
@@ -240,6 +244,14 @@ class ConvNextBlock(nn.Module):
         if msk is not None:
             x = x * msk
         residual = x
+        # getattr: modules pickled before this flag existed keep zero padding
+        if msk is not None and getattr(self, "per_item_edge", False):
+            # Prefix masks: valid frames are 0 .. len-1.  Filling every padded
+            # frame with frame len-1 reproduces, for the valid outputs, the
+            # replicate edge the item gets when encoded unpadded.
+            last = (msk.sum(dim=-1, keepdim=True).long() - 1).clamp(min=0)   # (B, 1, 1)
+            x_last = x.gather(-1, last.expand(-1, x.size(1), 1))             # (B, C, 1)
+            x = x + x_last * (1 - msk)
         # Edge (replicate) padding before depthwise conv
         x = nn.functional.pad(
             x,
@@ -390,9 +402,17 @@ class MultiHeadRelativeAttention(nn.Module):
 
 class StyleCrossAttention(nn.Module):
     """
-    Text queries attend over style keys/values (2-head split-concat mechanism).
-    Keys are derived via tanh from a learnable parameter (learnable_query).
-    Values come from style.
+    Style-token queries attend over latent frames (2-head split-concat mechanism).
+
+    Queries are tanh(W_query · q), the same "prototype → linear → tanh" pattern
+    Supertone uses for the style keys in the text encoder and VF estimator.
+    In the first layer of a style encoder ``q`` is a learnable prototype table
+    (``query``); keys and values come from the latent frames.
+
+    Sizes follow tts.json ``style_token_layer``: ``query_dim`` (prototype_dim)
+    is the query input size, ``n_units`` the attention width split over heads,
+    and ``stl_dim`` the output size.  ``query_dim`` and ``n_units`` default to
+    ``stl_dim``.
     """
 
     def __init__(
@@ -402,32 +422,40 @@ class StyleCrossAttention(nn.Module):
         n_style: int = 50,
         n_heads: int = 2,
         use_learnable_query: bool = False,
+        query_dim: int | None = None,
+        n_units: int | None = None,
     ) -> None:
         super().__init__()
-        self.Dh = stl_dim // n_heads  # head dim derived from stl_dim so splits are exact
+        query_dim = query_dim or stl_dim
+        n_units = n_units or stl_dim
+        self.Dh = n_units // n_heads  # head dim derived from n_units so splits are exact
         self.scale = torch.sqrt(torch.tensor(dim, dtype=torch.float32))
 
         # Learnable projections (loaded from unnamed ONNX weights)
-        self.W_key = nn.Linear(dim, stl_dim)
-        self.W_value = nn.Linear(dim, stl_dim)
-        self.W_query = nn.Linear(stl_dim, stl_dim)
-        self.out_fc = nn.Linear(stl_dim, stl_dim)
+        self.W_key = nn.Linear(dim, n_units)
+        self.W_value = nn.Linear(dim, n_units)
+        self.W_query = nn.Linear(query_dim, n_units)
+        self.out_fc = nn.Linear(n_units, stl_dim)
 
-        # Learnable query (pre-tanh), shape (1, n_style, stl_dim).
-        # The effective keys are tanh(query).
+        # Learnable prototypes (pre-projection), shape (1, n_style, query_dim).
+        # Effective queries are tanh(W_query · query).
         self.use_learnable_key = use_learnable_query
         self.query: nn.Parameter | None = None
         if use_learnable_query:
-            self.query = nn.Parameter(torch.zeros(1, n_style, stl_dim))
+            # Random, not zero: identical prototypes would start every slot equal.
+            # 0.3 ≈ the spread of Supertone's own TTL prototypes P (std 0.29).
+            self.query = nn.Parameter(0.3 * torch.randn(1, n_style, query_dim))
 
     def compute_delta(
         self: StyleCrossAttention,
         kv: torch.Tensor,
         q: torch.Tensor | None = None,
+        kv_msk: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Compute attention output delta (without residual add).
-        x:       (B, T, dim)
+        kv:      (B, T, dim)
+        kv_msk:  (B, 1, T) valid-frame mask; padded frames get no attention
         returns: (B, 50, dim)  — attention projection
         """
         Dh = self.Dh
@@ -459,7 +487,12 @@ class StyleCrossAttention(nn.Module):
         # Attention scores: (2, 1, 50, 128) @ (2, B, 128, T) → (2, B, 50, T)
         scores = torch.matmul(q_stack, k_stack) / self.scale
 
-        # Softmax over style frames
+        if kv_msk is not None:
+            # (B, 1, T) → (1, B, 1, T); finite fill keeps an all-padded row NaN-free
+            pad = (kv_msk <= 0).unsqueeze(0)
+            scores = scores.masked_fill(pad, torch.finfo(scores.dtype).min)
+
+        # Softmax over latent frames
         attn_w = nn.functional.softmax(scores, dim=-1)  # (2, B, 50, T)
 
         # Weighted sum over style: (2, B, 50, T) @ (2, B, T, 128) → (2, B, 50, 128)
@@ -476,8 +509,9 @@ class StyleCrossAttention(nn.Module):
     def forward(
         self: StyleCrossAttention,
         x: torch.Tensor,
+        kv_msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x, q = self.compute_delta(x)
+        x, q = self.compute_delta(x, kv_msk=kv_msk)
         return x + q
 
 
@@ -487,32 +521,53 @@ class StyleCrossAttention(nn.Module):
 
 
 class StyleEncoderCrossAttention(nn.Module):
+    """Two style-token attention layers + LayerNorm (tts.json ``style_token_layer``).
+
+    Layer 1 queries with the learnable prototypes (``prototype_dim``) and keeps
+    that size so it can add the prototypes back as a residual; layer 2 queries
+    with layer 1's output and projects to the style size ``stl_dim``
+    (``style_value_dim``).  Both attend at width ``n_units``.  With
+    ``prototype_dim`` / ``n_units`` left as None every size equals ``stl_dim``.
+    """
+
     def __init__(
         self: StyleEncoderCrossAttention,
         dim: int = 64,
         stl_dim: int = 16,
         n_style: int = 8,
         n_heads: int = 2,
+        prototype_dim: int | None = None,
+        n_units: int | None = None,
     ) -> None:
         super().__init__()
+        prototype_dim = prototype_dim or stl_dim
         self.attention1 = StyleCrossAttention(
             dim=dim,
-            stl_dim=stl_dim,
+            stl_dim=prototype_dim,
             n_heads=n_heads,
             n_style=n_style,
             use_learnable_query=True,
+            query_dim=prototype_dim,
+            n_units=n_units,
         )
         self.attention2 = StyleCrossAttention(
             dim=dim,
             stl_dim=stl_dim,
             n_heads=n_heads,
             n_style=n_style,
+            query_dim=prototype_dim,
+            n_units=n_units,
         )
         self.norm = nn.LayerNorm(stl_dim, eps=1e-6)
 
-    def forward(self: StyleEncoderCrossAttention, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self: StyleEncoderCrossAttention,
+        x: torch.Tensor,
+        msk: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """
         x:         (B, 64, T)   — latent encoder hidden layer (channel-first)
+        msk:       (B, 1, T)    — valid-frame mask (None: every frame is valid)
         returns:   (B, 16, 8)
 
         ONNX structure: both attention blocks add to the ORIGINAL text encoder output.
@@ -523,10 +578,10 @@ class StyleEncoderCrossAttention(nn.Module):
         x_0 = x.transpose(1, 2)  # (B, T, 64) — original
 
         # attention1: key/value from x_0
-        x = self.attention1(x_0)
+        x = self.attention1(x_0, kv_msk=msk)
 
         # attention2: key/value from x_1
-        x_t, _ = self.attention2.compute_delta(x_0, q=x)
+        x_t, _ = self.attention2.compute_delta(x_0, q=x, kv_msk=msk)
 
         x_t = self.norm(x_t)
 

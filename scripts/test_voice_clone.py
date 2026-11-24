@@ -27,7 +27,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torchaudio
 import onnxruntime as ort
 
@@ -40,11 +39,16 @@ from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
 )
+from supertonic_tts.models.modules.text_to_latent_encoding.reference_crop import (
+    encode_reference,
+    seconds_to_latent_frames,
+)
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 from supertonic_tts.utils.style import Style
 
 TARGET_SAMPLE_RATE = 44100
-CROP_LEN = 50
+# Longest TTL reference seen in training (9 s); longer clips are chunked and averaged
+REF_MAX_FRAMES = seconds_to_latent_frames(9.0)
 
 
 # ---------------------------------------------------------------------------
@@ -98,7 +102,6 @@ class _OnnxSession:
 def extract_style_onnx(
     audio: torch.Tensor,
     onnx_dir: Path,
-    crop_len: int = CROP_LEN,
     single_crop: bool = False,
 ) -> Style:
     """Extract TTL and DP style embeddings using ONNX runtime sessions."""
@@ -117,19 +120,12 @@ def extract_style_onnx(
     # DP style — full compressed latent
     stl_dp = dp_sess.run(compressed)                        # (1, 8, 16)
 
-    # TTL style
-    T_lat = compressed.size(-1)
-    if T_lat < crop_len:
-        chunk = F.pad(compressed, (0, crop_len - T_lat))
-        stl_ttl = ttl_sess.run(chunk)
-    elif single_crop:
-        stl_ttl = ttl_sess.run(compressed[:, :, :crop_len])
-    else:
-        chunks = []
-        for start in range(0, T_lat - crop_len + 1, crop_len):
-            chunk = compressed[:, :, start : start + crop_len]
-            chunks.append(ttl_sess.run(chunk))              # (1, 50, 256)
-        stl_ttl = torch.stack(chunks, dim=0).mean(dim=0)
+    # TTL style — same chunking as SpeechGenerator._encode_ttl_style.  A single
+    # unpadded reference needs no mask, which the ONNX graph does not take.
+    stl_ttl = encode_reference(
+        lambda x, _msk: ttl_sess.run(x), compressed, None,
+        max_frames=REF_MAX_FRAMES, single_crop=single_crop,
+    )                                                       # (1, 50, 256)
 
     return Style(ttl_enc=stl_ttl, dur_prd=stl_dp)
 
@@ -141,7 +137,6 @@ def extract_style_onnx(
 def extract_style_pt(
     audio: torch.Tensor,
     pt_dir: Path,
-    crop_len: int = CROP_LEN,
     single_crop: bool = False,
     ttl_encoder_pt: Path | None = None,
     dp_encoder_pt: Path | None = None,
@@ -157,7 +152,7 @@ def extract_style_pt(
     ttl_path = str(ttl_encoder_pt) if ttl_encoder_pt else str(pt_dir / "ttl-style-encoder.pt")
     dp_path  = str(dp_encoder_pt)  if dp_encoder_pt  else str(pt_dir / "dp-style-encoder.pt")
 
-    generator = SpeechGenerator(lat_crop_len=crop_len)
+    generator = SpeechGenerator()
     generator.load_style_encoders(ttl_path, dp_path)
     generator.eval()
 
@@ -227,8 +222,8 @@ def main() -> None:
     parser.add_argument("--skip-pt",      action="store_true")
     parser.add_argument(
         "--single-crop", action="store_true",
-        help="Use only the first crop_len-frame segment for the TTL style embedding "
-             "instead of averaging all segments (default: average)",
+        help="Use only the first 9 s of the reference for the TTL style embedding "
+             "instead of averaging 9 s chunks of longer clips (default: average)",
     )
     parser.add_argument("--ttl-encoder-pt", type=Path, default=None,
                         help="Override path to TTL style encoder .pt (default: pt-dir/ttl-style-encoder.pt)")

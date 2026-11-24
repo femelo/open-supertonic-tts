@@ -23,12 +23,14 @@ class TTLStyleEncoder(nn.Module):
         self: TTLStyleEncoder,
         input_dim: int = 144,
         embed_dim: int = 256,
-        ffnet_dim: int = 256,
+        ffnet_dim: int = 1024,
         n_style: int = 50,
         stl_dim: int = 256,
-        n_cn_layers: int = 4,
+        n_cn_layers: int = 6,
         cn_scale: float | None = None,
     ) -> None:
+        """Defaults follow tts.json ``ttl.style_encoder`` (144→256, 6 ConvNeXt
+        blocks of width 1024, 50 prototypes, all attention sizes 256)."""
         super().__init__()
         self.proj_in = nn.Linear(input_dim, embed_dim)
 
@@ -39,6 +41,7 @@ class TTLStyleEncoder(nn.Module):
                     dim=embed_dim,
                     interm_dim=ffnet_dim,
                     scale=cn_scale or 1.0,
+                    per_item_edge=True,
                 )
                 for _ in range(n_cn_layers)
             ]
@@ -51,15 +54,47 @@ class TTLStyleEncoder(nn.Module):
             n_heads=2,
         )
 
+    @property
+    def prototypes(self: TTLStyleEncoder) -> torch.Tensor:
+        """Learnable query prototypes P, shape (1, n_style, prototype_dim)."""
+        return self.style_token_layer.attention1.query
+
+    def tie_prototypes(
+        self: TTLStyleEncoder,
+        prototypes: torch.Tensor,
+        trainable: bool = False,
+    ) -> None:
+        """Use the downstream style prototypes P as this encoder's queries.
+
+        Supertone keeps one table of 50 prototypes per model: the reference
+        encoder's learnable queries, which the text encoder and VF estimator
+        also turn into their style keys (tanh(W_key·P)).  When those modules
+        are frozen, copying P here makes style slot *i* written by this
+        encoder the slot that key *i* reads downstream.  P is frozen unless
+        ``trainable``.
+        """
+        query = self.style_token_layer.attention1.query
+        if query is None or query.shape != prototypes.shape:
+            raise ValueError(
+                f"prototype shape {tuple(prototypes.shape)} does not match the "
+                f"encoder queries {None if query is None else tuple(query.shape)}"
+            )
+        with torch.no_grad():
+            query.copy_(prototypes.to(query))
+        query.requires_grad_(trainable)
+
     def forward(
         self: TTLStyleEncoder,
         x: torch.Tensor,
+        msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # x: (B, C, T) channels-first
+        # x: (B, C, T) channels-first; msk: (B, 1, T) valid-frame mask or None
+        if msk is not None:
+            msk = msk.to(x.dtype)
         x = self.proj_in(x.transpose(1, 2)).transpose(1, 2)  # (B, embed_dim, T)
         for block in self.convnext:
-            x = block(x)
-        return self.style_token_layer(x)  # (B, C_y=256, T_y=50)
+            x = block(x, msk)
+        return self.style_token_layer(x, msk)  # (B, T_y=50, C_y=256)
 
     def save(self: TTLStyleEncoder, path: str) -> None:
         torch.save(self, path)
@@ -67,6 +102,26 @@ class TTLStyleEncoder(nn.Module):
     @staticmethod
     def load(path: str, map_location: str = "cpu") -> "TTLStyleEncoder":
         return torch.load(path, weights_only=False, map_location=map_location)
+
+
+def load_ttl_prototypes(source: str | nn.Module) -> torch.Tensor:
+    """Style prototypes P (1, n_style, stl_dim) of a VectorFieldEstimator.
+
+    ``source`` is a VectorFieldEstimator, a ``vector_estimator.pt`` file, or a
+    directory containing one.  P is the constant (``/Expand_output_0`` in the
+    ONNX) that every VF style-attention block turns into its keys; the PT port
+    stores it as ``style_attn.<g>.key``.
+    """
+    import os
+
+    vf = source
+    if isinstance(source, str):
+        path = os.path.join(source, "vector_estimator.pt") if os.path.isdir(source) else source
+        vf = torch.load(path, weights_only=False, map_location="cpu")
+    keys = [blk.key.detach() for blk in vf.style_attn]
+    if any(not torch.equal(keys[0], k) for k in keys[1:]):
+        raise ValueError("VF style-attention blocks do not share one prototype table")
+    return keys[0].clone()
 
 
 # ---------------------------------------------------------------------------

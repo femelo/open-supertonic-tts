@@ -24,7 +24,13 @@ class DPStyleEncoder(nn.Module):
         stl_dim: int = 16,
         n_cn_layers: int = 4,
         cn_scale: float | None = None,
+        prototype_dim: int | None = 64,
+        n_units: int | None = 64,
     ) -> None:
+        """Sizes follow tts.json ``dp.style_encoder``: 8 prototypes of 64 dims,
+        attention width 64 (2 heads × 32), output 8 × 16 (``style_value_dim``).
+        Pass ``prototype_dim=None, n_units=None`` for the older all-16 layout.
+        """
         super().__init__()
         self.proj_in = nn.Linear(input_dim, embed_dim)
 
@@ -35,6 +41,7 @@ class DPStyleEncoder(nn.Module):
                     dim=embed_dim,
                     interm_dim=ffnet_dim,
                     scale=cn_scale or 1.0,
+                    per_item_edge=True,
                 )
                 for _ in range(n_cn_layers)
             ]
@@ -45,17 +52,22 @@ class DPStyleEncoder(nn.Module):
             stl_dim=stl_dim,
             n_style=n_style,
             n_heads=2,
+            prototype_dim=prototype_dim,
+            n_units=n_units,
         )
 
     def forward(
         self: DPStyleEncoder,
         x: torch.Tensor,
+        msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # x: (B, C, T) channels-first
+        # x: (B, C, T) channels-first; msk: (B, 1, T) valid-frame mask or None
+        if msk is not None:
+            msk = msk.to(x.dtype)
         x = self.proj_in(x.transpose(1, 2)).transpose(1, 2)  # (B, embed_dim, T)
         for block in self.convnext:
-            x = block(x)
-        return self.style_token_layer(x)  # (B, C_y=16, T_y=8)
+            x = block(x, msk)
+        return self.style_token_layer(x, msk)  # (B, T_y=8, C_y=16)
 
     def save(self: DPStyleEncoder, path: str) -> None:
         torch.save(self, path)

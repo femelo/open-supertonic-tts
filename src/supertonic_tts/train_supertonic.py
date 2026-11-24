@@ -152,9 +152,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # ------------------------------------------------------- latent settings
     lat = parser.add_argument_group("latent / flow-matching")
-    lat.add_argument("--lat-crop-len", type=int, default=50)
+    lat.add_argument("--lat-ref-min-sec", type=float, default=0.2,
+                     help="Shortest TTL reference crop in seconds (paper §4.2)")
+    lat.add_argument("--lat-ref-max-sec", type=float, default=9.0,
+                     help="Longest TTL reference crop in seconds (paper §4.2)")
+    lat.add_argument("--lat-ref-max-ratio", type=float, default=0.5,
+                     help="Reference crop may cover at most this fraction of the utterance")
     lat.add_argument("--lat-batch-exp-factor", type=int, default=4)
-    lat.add_argument("--lat-prob-both-uncond", type=float, default=0.05)
+    lat.add_argument("--lat-prob-both-uncond", type=float, default=0.04)
     lat.add_argument("--lat-prob-text-uncond", type=float, default=0.01)
     lat.add_argument("--lat-sigma-min", type=float, default=1e-8)
 
@@ -286,7 +291,9 @@ def main() -> None:
         dur_prd_out_hidden_dim=args.dur_prd_out_hidden_dim,
         dec_sample_rate=args.dec_sample_rate,
         dec_base_chunk_size=args.dec_base_chunk_size,
-        lat_crop_len=args.lat_crop_len,
+        lat_ref_min_sec=args.lat_ref_min_sec,
+        lat_ref_max_sec=args.lat_ref_max_sec,
+        lat_ref_max_ratio=args.lat_ref_max_ratio,
         lat_batch_exp_factor=args.lat_batch_exp_factor,
         lat_prob_both_uncond=args.lat_prob_both_uncond,
         lat_prob_text_uncond=args.lat_prob_text_uncond,

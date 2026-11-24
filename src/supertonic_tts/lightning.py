@@ -109,9 +109,12 @@ class SupertonicModel(lightning.LightningModule):
         dec_sample_rate: int = 44100,
         dec_base_chunk_size: int = 512,
         # latent-related params
-        lat_crop_len: int = 50,
+        lat_ref_min_sec: float = 0.2,
+        lat_ref_max_sec: float = 9.0,
+        lat_ref_max_ratio: float = 0.5,
+        lat_crop_len: int | None = None,  # deprecated, ignored (kept so old checkpoints load)
         lat_batch_exp_factor: int = 4,
-        lat_prob_both_uncond: float = 0.05,
+        lat_prob_both_uncond: float = 0.04,
         lat_prob_text_uncond: float = 0.01,
         lat_sigma_min: float = 1e-8,
         # training
@@ -164,7 +167,9 @@ class SupertonicModel(lightning.LightningModule):
             dur_prd_out_hidden_dim=dur_prd_out_hidden_dim,
             dec_sample_rate=dec_sample_rate,
             dec_base_chunk_size=dec_base_chunk_size,
-            lat_crop_len=lat_crop_len,
+            lat_ref_min_sec=lat_ref_min_sec,
+            lat_ref_max_sec=lat_ref_max_sec,
+            lat_ref_max_ratio=lat_ref_max_ratio,
             lat_batch_exp_factor=lat_batch_exp_factor,
             lat_prob_both_uncond=lat_prob_both_uncond,
             lat_prob_text_uncond=lat_prob_text_uncond,

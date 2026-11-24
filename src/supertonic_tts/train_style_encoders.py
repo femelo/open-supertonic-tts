@@ -6,9 +6,10 @@ combination of cosine-embedding loss and MSE loss.
 Pipeline per step:
   1. Pass spectrogram through frozen SpeechEncoder → latent (B, lat_ch, T)
   2. Compress with TemporalLatentCompressor → (B, lat_ch×n_cb, T_lat)
-  3. Sample a random crop mask (matching SpeechGenerator.sample_crop_mask)
-  4. TTLStyleEncoder(compressed[:, :, seg_msk]) → pred_ttl
-  5. DPStyleEncoder(compressed) → pred_dp
+  3. Sample one reference crop per item: 0.2–9 s, at most half the utterance
+     (paper §4.2, same sampler as SpeechGenerator.ttl_forward)
+  4. TTLStyleEncoder(crop, crop_msk) → pred_ttl   (padding is masked out)
+  5. DPStyleEncoder(compressed, lat_msk) → pred_dp
   6. loss = (cos + mse)(pred_ttl, target_ttl) + (cos + mse)(pred_dp, target_dp)
 
 Usage
@@ -48,12 +49,20 @@ from supertonic_tts.data.dataset import (
 from supertonic_tts.models.modules.duration.encoders import DPStyleEncoder
 from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictorWrapper
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechEncoder
-from supertonic_tts.models.modules.text_to_latent_encoding.encoders import TTLStyleEncoder
+from supertonic_tts.models.modules.text_to_latent_encoding.encoders import (
+    TTLStyleEncoder,
+    load_ttl_prototypes,
+)
 from supertonic_tts.models.modules.text_to_latent_encoding.batch_expander import BatchExpander
 from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import TextToLatentWrapper
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
 )
+from supertonic_tts.models.modules.text_to_latent_encoding.reference_crop import (
+    sample_reference_crops,
+    seconds_to_latent_frames,
+)
+from supertonic_tts.models.modules.helpers import length_to_mask
 
 
 _LOGGER = logging.getLogger("supertonic_tts.train_style_encoders")
@@ -84,6 +93,39 @@ def _style_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     loss_cos = 1.0 - F.cosine_similarity(pred, target, dim=-1).mean()
     loss_mse = F.mse_loss(pred, target)
     return loss_cos + loss_mse
+
+
+def _load_matching(module: torch.nn.Module, source: str, label: str) -> None:
+    """Warm-start ``module`` from a pickled module at ``source``.
+
+    Copies every tensor whose name and shape match; anything else (e.g. the
+    DP attention after the move to tts.json sizes) keeps its fresh init.
+    """
+    src = torch.load(source, map_location="cpu", weights_only=False)
+    src_sd = (src._orig_mod if hasattr(src, "_orig_mod") else src).state_dict()
+    own_sd = module.state_dict()
+    loaded = {k: v for k, v in src_sd.items() if k in own_sd and own_sd[k].shape == v.shape}
+    module.load_state_dict(loaded, strict=False)
+    skipped = sorted(set(own_sd) - set(loaded))
+    _LOGGER.info("Warm-started %s from %s (%d/%d tensors)", label, source, len(loaded), len(own_sd))
+    if skipped:
+        _LOGGER.warning("%s: %d tensors not in the checkpoint or reshaped, kept fresh: %s",
+                        label, len(skipped), ", ".join(skipped))
+
+
+def _spect_to_latent_mask(
+    spect_lengths: torch.Tensor, n_codebooks: int, T_lat: int
+) -> torch.Tensor:
+    """(B,) spectrogram lengths → (B, 1, T_lat) float mask of compressed-latent frames.
+
+    The speech encoder preserves length, and the compressor groups
+    ``n_codebooks`` frames (right-padding the last group), so an utterance
+    of ``n`` spectrogram frames has ``ceil(n / n_codebooks)`` latent frames.
+    The compressor's own non-zero mask cannot be used here: the encoder
+    output on padded spectrogram frames is not zero.
+    """
+    lat_len = torch.div(spect_lengths + n_codebooks - 1, n_codebooks, rounding_mode="floor")
+    return length_to_mask(lat_len.clamp(max=T_lat), T_lat).float()
 
 
 # ---------------------------------------------------------------------------
@@ -216,8 +258,17 @@ class StyleEncoderModel(lightning.LightningModule):
         dp_n_style: int = 8,
         dp_stl_dim: int = 16,
         dp_n_cn_layers: int = 4,
-        # crop length for TTL (must match SpeechGenerator.lat_crop_len)
-        crop_len: int = 50,
+        dp_prototype_dim: int | None = 64,
+        dp_n_units: int | None = 64,
+        # Query the TTL encoder with the VF estimator's prototypes P
+        # (read from prototype_pt_dir/vector_estimator.pt, else warm_start_pt_dir)
+        tie_prototypes: bool = True,
+        prototype_pt_dir: str | None = None,
+        # TTL reference crop in compressed-latent frames (0.2 s / 9 s at ≈14.36 fps)
+        ref_min_frames: int = 3,
+        ref_max_frames: int = 129,
+        ref_max_ratio: float = 0.5,
+        crop_len: int | None = None,  # deprecated, ignored (kept so old checkpoints load)
         # loss weights
         lambda_ttl: float = 0.975,
         # optimiser
@@ -260,22 +311,16 @@ class StyleEncoderModel(lightning.LightningModule):
             n_style=dp_n_style,
             stl_dim=dp_stl_dim,
             n_cn_layers=dp_n_cn_layers,
+            prototype_dim=dp_prototype_dim,
+            n_units=dp_n_units,
         )
 
         if warm_start_pt_dir is not None:
             ttl_se_path = os.path.join(warm_start_pt_dir, "ttl-style-encoder.pt")
             dp_se_path  = os.path.join(warm_start_pt_dir, "dp-style-encoder.pt")
             if os.path.exists(ttl_se_path) and os.path.exists(dp_se_path):
-                self.ttl_style_encoder.load_state_dict(
-                    torch.load(ttl_se_path, map_location="cpu", weights_only=False).state_dict()
-                )
-                self.dp_style_encoder.load_state_dict(
-                    torch.load(dp_se_path, map_location="cpu", weights_only=False).state_dict()
-                )
-                _LOGGER.info(
-                    "Warm-starting style encoders from %s/{ttl,dp}-style-encoder.pt",
-                    warm_start_pt_dir,
-                )
+                _load_matching(self.ttl_style_encoder, ttl_se_path, "TTL style encoder")
+                _load_matching(self.dp_style_encoder, dp_se_path, "DP style encoder")
             else:
                 _LOGGER.warning(
                     "warm_start_pt_dir=%s but ttl-style-encoder.pt / dp-style-encoder.pt "
@@ -283,7 +328,20 @@ class StyleEncoderModel(lightning.LightningModule):
                     warm_start_pt_dir,
                 )
 
-        self.crop_len = crop_len
+        # After the warm start, which would otherwise overwrite the queries
+        if tie_prototypes:
+            proto_dir = prototype_pt_dir or warm_start_pt_dir
+            if proto_dir is None or not os.path.exists(os.path.join(proto_dir, "vector_estimator.pt")):
+                raise ValueError(
+                    "tie_prototypes needs vector_estimator.pt in prototype_pt_dir or "
+                    "warm_start_pt_dir (pass --pt-dir), or disable it (--no-tie-prototypes)"
+                )
+            self.ttl_style_encoder.tie_prototypes(load_ttl_prototypes(proto_dir))
+            _LOGGER.info("TTL style encoder queries tied to VF prototypes from %s", proto_dir)
+
+        self.ref_min_frames = ref_min_frames
+        self.ref_max_frames = ref_max_frames
+        self.ref_max_ratio = ref_max_ratio
 
     # ------------------------------------------------------------------
     # Checkpoint helpers — exclude frozen encoder to keep checkpoints small
@@ -299,20 +357,6 @@ class StyleEncoderModel(lightning.LightningModule):
         # finds all keys and doesn't error on the missing speech_encoder entries.
         for key, val in self.speech_encoder.state_dict().items():
             checkpoint["state_dict"][f"speech_encoder.{key}"] = val
-
-    # ------------------------------------------------------------------
-    # Crop mask (mirrors SpeechGenerator.sample_crop_mask)
-    # ------------------------------------------------------------------
-
-    def _sample_crop_mask(self, lat_msk: torch.Tensor) -> torch.Tensor:
-        """(B, 1, T) → (T,) boolean mask selecting crop_len consecutive frames."""
-        T = lat_msk.size(-1)
-        min_len = int(lat_msk.sum(dim=-1).min().item())
-        min_len = max(min_len, self.crop_len)
-        idx = random.randint(0, min_len - self.crop_len)
-        mask = torch.zeros(T, dtype=torch.bool, device=lat_msk.device)
-        mask[idx : idx + self.crop_len] = True
-        return mask
 
     # ------------------------------------------------------------------
     # Loss
@@ -336,14 +380,20 @@ class StyleEncoderModel(lightning.LightningModule):
         # Encode with frozen speech encoder
         with torch.no_grad():
             latent = self.speech_encoder(x_spect)                        # (B, lat_ch, T)
-            compressed, lat_msk = self.temporal_compressor.compress(latent)  # (B, C, T_lat)
+            compressed, _ = self.temporal_compressor.compress(latent)    # (B, C, T_lat)
+            lat_msk = _spect_to_latent_mask(
+                batch.spect_seq_length.to(compressed.device),
+                self.hparams.lat_n_codebooks, compressed.size(-1),
+            )                                                            # (B, 1, T_lat)
+            # TTL: one random reference crop per item (0.2–9 s, ≤ half the utterance)
+            crop, crop_msk, _ = sample_reference_crops(
+                compressed, lat_msk,
+                self.ref_min_frames, self.ref_max_frames, self.ref_max_ratio,
+            )
+        pred_ttl = self.ttl_style_encoder(crop, crop_msk)               # (B, n_style, stl_dim)
 
-        # TTL: random-crop the latent before passing through the style encoder
-        seg_msk = self._sample_crop_mask(lat_msk)                        # (T_lat,) bool
-        pred_ttl = self.ttl_style_encoder(compressed[:, :, seg_msk])    # (B, n_style, stl_dim)
-
-        # DP: full latent (no crop)
-        pred_dp = self.dp_style_encoder(compressed)                      # (B, n_style, stl_dim)
+        # DP: full latent (no crop), padding masked
+        pred_dp = self.dp_style_encoder(compressed, lat_msk)             # (B, n_style, stl_dim)
 
         loss_ttl   = _style_loss(pred_ttl, target_ttl)
         loss_dp    = _style_loss(pred_dp,  target_dp)
@@ -432,8 +482,10 @@ class LatentDataModule(lightning.LightningDataModule):
         num_workers: int = 4,
         min_lat_frames: int = 50,
         cross_utterance: bool = False,
+        same_utterance_prob: float = 0.0,
     ) -> None:
         super().__init__()
+        self.same_utterance_prob = same_utterance_prob
         self.manifest_path = Path(manifest_path)
         self.val_split = val_split
         self.batch_size = batch_size
@@ -445,7 +497,12 @@ class LatentDataModule(lightning.LightningDataModule):
 
     def setup(self, stage: str | None = None) -> None:
         from torch.utils.data import random_split
-        full_ds = LatentDataset(self.manifest_path, min_lat_frames=self.min_lat_frames, cross_utterance=self.cross_utterance)
+        full_ds = LatentDataset(
+            self.manifest_path,
+            min_lat_frames=self.min_lat_frames,
+            cross_utterance=self.cross_utterance,
+            same_utterance_prob=self.same_utterance_prob,
+        )
         n_val   = max(1, int(len(full_ds) * self.val_split))
         n_train = len(full_ds) - n_val
         self._train_ds, self._val_ds = random_split(
@@ -511,8 +568,14 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         ttl_n_style: int = 50,
         ttl_stl_dim: int = 256,
         ttl_n_cn_layers: int = 6,
+        # Query with the frozen VF estimator's prototypes P
+        tie_prototypes: bool = True,
+        # TTL reference crop in compressed-latent frames (0.2 s / 9 s at ≈14.36 fps)
+        ref_min_frames: int = 3,
+        ref_max_frames: int = 129,
+        ref_max_ratio: float = 0.5,
+        crop_len: int | None = None,  # deprecated, ignored (kept so old checkpoints load)
         # training
-        crop_len: int = 50,
         max_lat_frames: int | None = 900,
         max_txt_tokens: int | None = 900,
         lambda_golden: float = 100.0,
@@ -564,15 +627,19 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         # Warm-start from existing ttl-style-encoder.pt if present.
         ttl_se_path = os.path.join(pt_dir, "ttl-style-encoder.pt")
         if os.path.exists(ttl_se_path):
-            self.ttl_style_encoder.load_state_dict(
-                torch.load(ttl_se_path, map_location="cpu", weights_only=False).state_dict()
-            )
-            _LOGGER.info("Warm-starting TTL style encoder from %s", ttl_se_path)
+            _load_matching(self.ttl_style_encoder, ttl_se_path, "TTL style encoder")
         else:
             _LOGGER.info("No ttl-style-encoder.pt found in %s — using random init", pt_dir)
 
+        # After the warm start, which would otherwise overwrite the queries
+        if tie_prototypes:
+            self.ttl_style_encoder.tie_prototypes(load_ttl_prototypes(lat_wrapper.vector_field))
+            _LOGGER.info("TTL style encoder queries tied to the frozen VF prototypes")
+
         self.lat_wrapper = lat_wrapper
-        self.crop_len = crop_len
+        self.ref_min_frames = ref_min_frames
+        self.ref_max_frames = ref_max_frames
+        self.ref_max_ratio = ref_max_ratio
         self.max_lat_frames = max_lat_frames
         self.max_txt_tokens = max_txt_tokens
         self.lambda_golden = lambda_golden
@@ -629,17 +696,21 @@ class StyleEncoderTTLModel(lightning.LightningModule):
                     checkpoint["state_dict"][full_key] = val
 
     # ------------------------------------------------------------------
-    # Crop mask (mirrors SpeechGenerator.sample_crop_mask)
+    # Reference crops (same sampler as SpeechGenerator.ttl_forward)
     # ------------------------------------------------------------------
 
-    def _sample_crop_mask(self, lat_msk: torch.Tensor) -> torch.Tensor:
-        T = lat_msk.size(-1)
-        min_len = int(lat_msk.sum(dim=-1).min().item())
-        min_len = max(min_len, self.crop_len)
-        idx = random.randint(0, min_len - self.crop_len)
-        mask = torch.zeros(T, dtype=torch.bool, device=lat_msk.device)
-        mask[idx : idx + self.crop_len] = True
-        return mask
+    def _sample_crops(
+        self, latent: torch.Tensor, lat_msk: torch.Tensor, max_ratio: float
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Per-item crops of 0.2–9 s; time-reversed with p=0.5 while training."""
+        with torch.no_grad():
+            return sample_reference_crops(
+                latent, lat_msk,
+                min_frames=self.ref_min_frames,
+                max_frames=self.ref_max_frames,
+                max_ratio=max_ratio,
+                reverse_prob=0.5 if self.training else 0.0,
+            )
 
     # ------------------------------------------------------------------
     # Golden-batch interleaving
@@ -672,13 +743,14 @@ class StyleEncoderTTLModel(lightning.LightningModule):
 
         with torch.no_grad():
             latent = self.speech_encoder(x_spect)
-            compressed, lat_msk = self.temporal_compressor.compress(latent)
+            compressed, _ = self.temporal_compressor.compress(latent)
+            lat_msk = _spect_to_latent_mask(
+                batch.spect_seq_length.to(compressed.device),
+                self.hparams["lat_n_codebooks"], compressed.size(-1),
+            )
 
-        seg_msk      = self._sample_crop_mask(lat_msk)
-        latent_crop  = compressed[:, :, seg_msk]
-        if self.training and torch.rand(1).item() > 0.5:
-            latent_crop = latent_crop.flip(dims=[-1])
-        pred_ttl = self.ttl_style_encoder(latent_crop)
+        crop, crop_msk, _ = self._sample_crops(compressed, lat_msk, self.ref_max_ratio)
+        pred_ttl = self.ttl_style_encoder(crop, crop_msk)
         return _style_loss(pred_ttl, target_ttl)
 
     # ------------------------------------------------------------------
@@ -699,8 +771,10 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         T_lat = compressed.size(-1)
         if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
             min_valid = int(lat_msk.sum(dim=-1).min().item())
+            # keep at least 2× the shortest crop valid in every item, so the
+            # crop (≤ half) leaves frames for the loss
             max_start = min(T_lat - self.max_lat_frames,
-                            max(0, min_valid - self.crop_len))
+                            max(0, min_valid - 2 * self.ref_min_frames))
             start = random.randint(0, max_start) if max_start > 0 else 0
             end = start + self.max_lat_frames
             compressed = compressed[:, :, start:end]
@@ -711,35 +785,40 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             txt_ids = txt_ids[:, :self.max_txt_tokens]
             txt_msk = txt_msk[:, :, :self.max_txt_tokens]
 
-        if batch.style_latent is not None:
-            # Cross-utterance: style comes from a different utterance of the same speaker.
-            # Crop the reference latent for TTLStyleEncoder; use the full primary latent
-            # for the VFE so the CFM loss covers every frame.
-            style_compressed = batch.style_latent.to(compressed)
-            style_lat_msk    = batch.style_lat_msk.to(compressed.device)
-            style_seg_msk    = self._sample_crop_mask(style_lat_msk)
-            latent_crop      = style_compressed[:, :, style_seg_msk]
-            if self.training and torch.rand(1).item() > 0.5:
-                latent_crop = latent_crop.flip(dims=[-1])
-            # All-False seg_msk tells the VFE to process all T_lat frames and return them all.
-            seg_msk     = torch.zeros(T_lat, dtype=torch.bool, device=compressed.device)
-            noncrop_msk = lat_msk  # all valid frames participate in the loss
+        # Time-reversal blindfold (p=0.5 per item): timbre is time-invariant,
+        # phonetic order is not.
+        # Same-utterance crops: at most half the utterance, excluded from the loss.
+        crop_s, msk_s, seg_s = self._sample_crops(compressed, lat_msk, self.ref_max_ratio)
+        if batch.style_latent is None:
+            latent_crop, crop_msk, seg_msk = crop_s, msk_s, seg_s
         else:
-            # Same-utterance: crop from primary latent, exclude crop from VFE loss.
-            seg_msk     = self._sample_crop_mask(lat_msk)
-            latent_crop = compressed[:, :, seg_msk]
-            # Time-reversal blindfold: timbre is time-invariant but phonetics are not.
-            if self.training and torch.rand(1).item() > 0.5:
-                latent_crop = latent_crop.flip(dims=[-1])
-            noncrop_msk = lat_msk[:, :, ~seg_msk]
+            # Cross-utterance crops: another utterance of the same speaker.  The
+            # half-utterance limit only exists to leave frames for the loss, so it
+            # does not apply, and every valid frame of the target is scored.
+            # Items flagged style_same (no other utterance of their speaker, or the
+            # same-utterance share) keep the same-utterance crop.
+            crop_x, msk_x, _ = self._sample_crops(
+                batch.style_latent.to(compressed), batch.style_lat_msk.to(compressed),
+                max_ratio=1.0,
+            )
+            B = compressed.size(0)
+            same = (
+                batch.style_same if batch.style_same is not None
+                else torch.zeros(B, dtype=torch.bool)
+            ).to(compressed.device).view(B, 1, 1)
+            T_ref = max(crop_s.size(-1), crop_x.size(-1))
+            pad = lambda t: F.pad(t, (0, T_ref - t.size(-1)))  # noqa: E731
+            latent_crop = torch.where(same, pad(crop_s), pad(crop_x))
+            crop_msk    = torch.where(same, pad(msk_s), pad(msk_x))
+            seg_msk     = seg_s * same
 
-        v_hat, dz_t = self.lat_wrapper(
+        v_hat, dz_t, loss_msk = self.lat_wrapper(
             txt_ids, compressed, seg_msk, txt_msk, lat_msk,
-            latent_crop=latent_crop,
+            latent_crop=latent_crop, crop_msk=crop_msk,
         )
-        n_valid = noncrop_msk.sum() * v_hat.size(1)
+        n_valid = loss_msk.sum() * v_hat.size(1)
         loss_cfm = (
-            (v_hat - dz_t).abs() * noncrop_msk
+            (v_hat - dz_t).abs() * loss_msk
         ).sum() / n_valid.clamp(min=1)
 
         return loss_cfm, loss_cfm  # loss_total == loss_cfm (no duration term)
@@ -833,6 +912,8 @@ class StyleEncoderDPModel(lightning.LightningModule):
         dp_n_style: int = 8,
         dp_stl_dim: int = 16,
         dp_n_cn_layers: int = 4,
+        dp_prototype_dim: int | None = 64,
+        dp_n_units: int | None = 64,
         max_lat_frames: int | None = 900,
         max_txt_tokens: int | None = 900,
         learning_rate: float = 1e-4,
@@ -857,15 +938,14 @@ class StyleEncoderDPModel(lightning.LightningModule):
             n_style=dp_n_style,
             stl_dim=dp_stl_dim,
             n_cn_layers=dp_n_cn_layers,
+            prototype_dim=dp_prototype_dim,
+            n_units=dp_n_units,
         )
         dur_wrapper.style_encoder = self.dp_style_encoder
 
         dp_se_path = os.path.join(pt_dir, "dp-style-encoder.pt")
         if os.path.exists(dp_se_path):
-            self.dp_style_encoder.load_state_dict(
-                torch.load(dp_se_path, map_location="cpu", weights_only=False).state_dict()
-            )
-            _LOGGER.info("Warm-starting DP style encoder from %s", dp_se_path)
+            _load_matching(self.dp_style_encoder, dp_se_path, "DP style encoder")
         else:
             _LOGGER.info("No dp-style-encoder.pt found in %s — using random init", pt_dir)
 
@@ -909,7 +989,7 @@ class StyleEncoderDPModel(lightning.LightningModule):
             txt_ids = txt_ids[:, :self.max_txt_tokens]
             txt_msk = txt_msk[:, :, :self.max_txt_tokens]
 
-        pred_dur = self.dur_wrapper(txt_ids, compressed, txt_msk)
+        pred_dur = self.dur_wrapper(txt_ids, compressed, txt_msk, lat_msk=lat_msk)
         return F.l1_loss(
             pred_dur.clamp(min=1e-3).log(),
             gt_dur.to(compressed).clamp(min=1e-3).log(),
@@ -1011,8 +1091,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         metavar="PATH",
-        help="Directory with frozen PT modules: ttl_encoder.pt, dur_predictor.pt "
-             "(required for ttl / dp mode)",
+        help="Directory with frozen PT modules: text_encoder.pt, vector_estimator.pt, "
+             "duration_predictor.pt (required for ttl / dp mode; in distill mode its "
+             "vector_estimator.pt supplies the TTL prototypes P)",
     )
     data.add_argument(
         "--val-split",
@@ -1068,11 +1149,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ttl.add_argument("--ttl-stl-dim",     type=int, default=256)
     ttl.add_argument("--ttl-n-cn-layers", type=int, default=6)
     ttl.add_argument(
-        "--crop-len",
-        type=int,
-        default=50,
-        help="Number of compressed latent frames used as TTL input (must match "
-             "SpeechGenerator lat_crop_len)",
+        "--no-tie-prototypes",
+        dest="tie_prototypes",
+        action="store_false",
+        help="Learn the TTL encoder's 50 query prototypes freely instead of "
+             "using the VF estimator's prototypes P (frozen) — distill/ttl modes",
+    )
+    ttl.add_argument(
+        "--ref-min-sec",
+        type=float,
+        default=0.2,
+        help="Shortest TTL reference crop in seconds (paper §4.2)",
+    )
+    ttl.add_argument(
+        "--ref-max-sec",
+        type=float,
+        default=9.0,
+        help="Longest TTL reference crop in seconds (paper §4.2)",
+    )
+    ttl.add_argument(
+        "--ref-max-ratio",
+        type=float,
+        default=0.5,
+        help="A same-utterance crop covers at most this fraction of the utterance "
+             "(cross-utterance crops may use the whole reference)",
     )
 
     # -------------------------------------------------- DP style encoder arch
@@ -1082,6 +1182,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     dp.add_argument("--dp-n-style",     type=int, default=8)
     dp.add_argument("--dp-stl-dim",     type=int, default=16)
     dp.add_argument("--dp-n-cn-layers", type=int, default=4)
+    dp.add_argument("--dp-prototype-dim", type=int, default=64,
+                    help="Size of the 8 learnable query prototypes (tts.json prototype_dim)")
+    dp.add_argument("--dp-n-units", type=int, default=64,
+                    help="Attention width, split over 2 heads (tts.json n_units)")
 
     # ------------------------------------------- distill loss weights
     dloss = parser.add_argument_group("loss weights (distill mode)")
@@ -1108,8 +1212,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "ttl mode: feed a second latent from the same speaker into TTLStyleEncoder "
             "instead of a crop from the primary latent, allowing the VFE to use all frames "
-            "(requires speaker_id in the latent dataset)"
+            "(speakers are matched on corpus + speaker; see scripts/fix_speakers_and_langs.py)"
         ),
+    )
+    td.add_argument(
+        "--same-utterance-prob",
+        type=float,
+        default=0.3,
+        help="With --cross-utterance: share of items that still use a crop of their own "
+             "utterance (excluded from the loss).  Items whose speaker has no other "
+             "utterance always do.",
     )
     td.add_argument(
         "--min-lat-frames",
@@ -1250,6 +1362,20 @@ def main() -> None:
     torch.set_float32_matmul_precision("high")
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Reference crop bounds: seconds → compressed-latent frames
+    # (44.1 kHz, hop 512, ×lat_n_codebooks temporal compression)
+    ref_min_frames = seconds_to_latent_frames(
+        args.ref_min_sec, compression_factor=args.lat_n_codebooks
+    )
+    ref_max_frames = seconds_to_latent_frames(
+        args.ref_max_sec, compression_factor=args.lat_n_codebooks
+    )
+    _LOGGER.info(
+        "TTL reference crop: %d–%d latent frames (%.2f–%.2f s), ≤ %.0f%% of the utterance",
+        ref_min_frames, ref_max_frames, args.ref_min_sec, args.ref_max_sec,
+        100 * args.ref_max_ratio,
+    )
+
     # ================================================================ distill
     if args.mode == "distill":
         if args.golden_dataset is None:
@@ -1278,7 +1404,13 @@ def main() -> None:
             dp_n_style=args.dp_n_style,
             dp_stl_dim=args.dp_stl_dim,
             dp_n_cn_layers=args.dp_n_cn_layers,
-            crop_len=args.crop_len,
+            dp_prototype_dim=args.dp_prototype_dim,
+            dp_n_units=args.dp_n_units,
+            tie_prototypes=args.tie_prototypes,
+            prototype_pt_dir=str(args.pt_dir) if args.pt_dir else None,
+            ref_min_frames=ref_min_frames,
+            ref_max_frames=ref_max_frames,
+            ref_max_ratio=args.ref_max_ratio,
             lambda_ttl=args.lambda_ttl,
             learning_rate=args.learning_rate,
             lr_decay=args.lr_decay,
@@ -1311,6 +1443,7 @@ def main() -> None:
             num_workers=args.num_workers,
             min_lat_frames=args.min_lat_frames,
             cross_utterance=args.cross_utterance,
+            same_utterance_prob=args.same_utterance_prob,
         )
         model = StyleEncoderTTLModel(
             pt_dir=str(args.pt_dir),
@@ -1321,7 +1454,10 @@ def main() -> None:
             ttl_n_style=args.ttl_n_style,
             ttl_stl_dim=args.ttl_stl_dim,
             ttl_n_cn_layers=args.ttl_n_cn_layers,
-            crop_len=args.crop_len,
+            tie_prototypes=args.tie_prototypes,
+            ref_min_frames=ref_min_frames,
+            ref_max_frames=ref_max_frames,
+            ref_max_ratio=args.ref_max_ratio,
             max_lat_frames=args.max_lat_frames if args.max_lat_frames > 0 else None,
             max_txt_tokens=args.max_txt_tokens if args.max_txt_tokens > 0 else None,
             lambda_golden=args.lambda_golden,
@@ -1376,6 +1512,8 @@ def main() -> None:
             dp_n_style=args.dp_n_style,
             dp_stl_dim=args.dp_stl_dim,
             dp_n_cn_layers=args.dp_n_cn_layers,
+            dp_prototype_dim=args.dp_prototype_dim,
+            dp_n_units=args.dp_n_units,
             max_lat_frames=args.max_lat_frames if args.max_lat_frames > 0 else None,
             max_txt_tokens=args.max_txt_tokens if args.max_txt_tokens > 0 else None,
             learning_rate=args.learning_rate,

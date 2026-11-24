@@ -12,6 +12,7 @@ from supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimato
 from supertonic_tts.models.modules.text_to_latent_encoding.encoders import (
     TTLStyleEncoder,
     TTLTextEncoder,
+    load_ttl_prototypes,
 )
 
 
@@ -40,7 +41,7 @@ class TextToLatentWrapper(nn.Module):
         vf_est_cn_layers: int = 4,
         vf_time_emb_dim: int = 64,
         batch_exp_factor: int = 4,
-        prob_both_uncond: float = 0.05,
+        prob_both_uncond: float = 0.04,
         prob_text_uncond: float = 0.01,
         sigma_min: float = 1e-8,
     ) -> None:
@@ -81,8 +82,43 @@ class TextToLatentWrapper(nn.Module):
             prob_text_uncond=prob_text_uncond,
             stl_emb_dim=stl_enc_stl_dim,
             txt_emb_dim=txt_enc_hidden_dim,
+            n_style=stl_enc_n_style,
         )
         self.alpha = 1.0 - sigma_min
+
+    def _match_batch_expander(self: TextToLatentWrapper) -> None:
+        """Resize the unconditional embeddings to the loaded text encoder / VFE.
+
+        The constructor sizes them from its own arguments, which need not
+        match pretrained modules (Supertonic-2 uses 256-dim text, not 128).
+        Expansion factor and dropout rates are kept; the unconditional
+        embeddings are re-initialised (the released ONNX does not contain them).
+        """
+        txt_dim = self.text_encoder.text_encoder.char_embedder.embedding_dim
+        _, n_style, stl_dim = self.vector_field.style_attn[0].key.shape
+        old = self.bat_expander
+        if (
+            old.txt_emb_dim == txt_dim
+            and old.stl_emb_dim == stl_dim
+            and getattr(old, "n_style", None) == n_style
+        ):
+            return
+        self.bat_expander = BatchExpander(
+            expansion_factor=old.e_factor,
+            prob_both_uncond=old.p_both_uncond,
+            prob_text_uncond=old.p_text_uncond,
+            stl_emb_dim=stl_dim,
+            txt_emb_dim=txt_dim,
+            init_mean=old.mu_0,
+            init_std_dev=old.sigma_0,
+            n_style=n_style,
+        ).to(old.uncond_txt_emb.device)
+
+    def tie_style_prototypes(self: TextToLatentWrapper, trainable: bool = False) -> None:
+        """Make the style encoder query with the VF estimator's prototypes P."""
+        self.style_encoder.tie_prototypes(
+            load_ttl_prototypes(self.vector_field), trainable=trainable
+        )
 
     def load_from_onnx(
         self: TextToLatentWrapper,
@@ -100,6 +136,10 @@ class TextToLatentWrapper(nn.Module):
             )
         except Exception as e:
             raise IOError(f"Could not load text-to-latent module: {e}")
+        self._match_batch_expander()
+        # The released ONNX has no style encoder: the constructor's fresh one
+        # queries with the model's own prototypes
+        self.tie_style_prototypes()
 
     def load_from_pt(
         self: TextToLatentWrapper,
@@ -108,9 +148,13 @@ class TextToLatentWrapper(nn.Module):
     ) -> None:
         self.text_encoder = TTLTextEncoder.load(os.path.join(pt_dir, "text_encoder.pt"))
         self.vector_field = VectorFieldEstimator.load(os.path.join(pt_dir, "vector_estimator.pt"))
+        self._match_batch_expander()
         ttl_se = os.path.join(pt_dir, "ttl-style-encoder.pt")
         if os.path.exists(ttl_se):
             self.style_encoder = TTLStyleEncoder.load(ttl_se)
+        else:
+            # Fresh encoder: query with the model's own prototypes
+            self.tie_style_prototypes()
         if not training:
             self.text_encoder.eval()
             self.vector_field.eval()
@@ -120,21 +164,39 @@ class TextToLatentWrapper(nn.Module):
         self: TextToLatentWrapper,
         txt_ids: torch.Tensor,
         latent: torch.Tensor,
-        seg_msk: torch.Tensor,
+        seg_msk: torch.Tensor | None,
         txt_msk: torch.Tensor,
         lat_msk: torch.Tensor,
         latent_crop: torch.Tensor | None = None,
+        crop_msk: torch.Tensor | None = None,
         time_reversal_prob: float = 0.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        # latent: (B, C, T) channels-first
-        # Encode conditions
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Flow-matching forward pass.
+
+        latent:      (B, C, T) channels-first target latent.
+        seg_msk:     frames the reference was cut from; they are left out of
+                     the loss.  Either (B, 1, T) per item, a (T,) bool shared
+                     by the batch, or None when the reference comes from
+                     another utterance.
+        latent_crop: (B, C, T_ref) reference segments, with crop_msk
+                     (B, 1, T_ref) marking their valid frames.  When None the
+                     crop is cut from ``latent`` with a (T,) ``seg_msk``.
+
+        Returns v_hat and dz_t, both (B·Ke, C, T), and the loss mask
+        (B·Ke, 1, T): valid frames outside the reference segment.
+        """
+        B, _, T = latent.shape
         if latent_crop is not None:
             crop = latent_crop
         else:
+            if seg_msk is None or seg_msk.dim() != 1:
+                raise ValueError("latent_crop is required unless seg_msk is a (T,) bool mask")
             crop = latent[:, :, seg_msk]
+            crop_msk = lat_msk[:, :, seg_msk]
             if self.training and time_reversal_prob > 0.0 and torch.rand(1).item() < time_reversal_prob:
                 crop = crop.flip(dims=[-1])
-        stl_emb = self.style_encoder(crop)  # (B, n_style, stl_dim) time-first
+                crop_msk = crop_msk.flip(dims=[-1])
+        stl_emb = self.style_encoder(crop, crop_msk)  # (B, n_style, stl_dim) time-first
         txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)  # (B, C, T) ch-first
 
         # All tensors are channels-first (B, C, T); BatchExpander and VFE share this convention.
@@ -158,9 +220,15 @@ class TextToLatentWrapper(nn.Module):
         )
         dz_t = z_t - self.alpha * z_0
 
-        # Invert mask; v_hat/dz_t are channels-first (B*e, C, T) — index time on dim 2
-        seg_msk = torch.logical_not(seg_msk)
-        return v_hat[:, :, seg_msk], dz_t[:, :, seg_msk]
+        # Score valid frames outside the reference segment
+        if seg_msk is None:
+            loss_msk = lat_msk
+        elif seg_msk.dim() == 1:
+            loss_msk = lat_msk * torch.logical_not(seg_msk).to(lat_msk.dtype).view(1, 1, T)
+        else:
+            loss_msk = lat_msk * (1 - seg_msk.to(lat_msk.dtype))
+        loss_msk = torch.repeat_interleave(loss_msk, v_hat.size(0) // B, dim=0)
+        return v_hat, dz_t, loss_msk
 
     def predict(
         self: TextToLatentWrapper,

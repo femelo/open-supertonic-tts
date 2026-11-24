@@ -4,8 +4,6 @@ import json
 import os
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import random
 from pathlib import Path
 
 from supertonic_tts.models.modules.duration.duration_prediction import (
@@ -22,6 +20,11 @@ from supertonic_tts.models.modules.text_to_latent_encoding.latent_encoder import
 )
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
+)
+from supertonic_tts.models.modules.text_to_latent_encoding.reference_crop import (
+    encode_reference,
+    sample_reference_crops,
+    seconds_to_latent_frames,
 )
 from supertonic_tts.models.modules.helpers import length_to_mask
 from supertonic_tts.utils.style import Style
@@ -67,9 +70,11 @@ class SpeechGenerator(nn.Module):
         dur_prd_out_hidden_dim: int = 128,
         dec_sample_rate: int = 44100,
         dec_base_chunk_size: int = 512,
-        lat_crop_len: int = 50,
+        lat_ref_min_sec: float = 0.2,
+        lat_ref_max_sec: float = 9.0,
+        lat_ref_max_ratio: float = 0.5,
         lat_batch_exp_factor: int = 4,
-        lat_prob_both_uncond: float = 0.05,
+        lat_prob_both_uncond: float = 0.04,
         lat_prob_text_uncond: float = 0.01,
         lat_sigma_min: float = 1e-8,
         training_mode: str | None = None,
@@ -130,11 +135,18 @@ class SpeechGenerator(nn.Module):
             if training_mode != "dp"
             else None
         )
-        self.crop_len: int = lat_crop_len
         self.style: Style = Style(ttl_enc=torch.empty(0), dur_prd=torch.empty(0))
         self.sample_rate: int = dec_sample_rate
         self.base_chunk_size: int = dec_base_chunk_size
         self.compression_factor: int = latent_dim // compressed_dim
+        # Reference segment bounds in compressed-latent frames (paper §4.2)
+        self.ref_min_frames: int = seconds_to_latent_frames(
+            lat_ref_min_sec, dec_sample_rate, dec_base_chunk_size, self.compression_factor
+        )
+        self.ref_max_frames: int = seconds_to_latent_frames(
+            lat_ref_max_sec, dec_sample_rate, dec_base_chunk_size, self.compression_factor
+        )
+        self.ref_max_ratio: float = lat_ref_max_ratio
 
     @property
     def ttl_enc_stl_emb(self: SpeechGenerator) -> torch.Tensor:
@@ -161,35 +173,34 @@ class SpeechGenerator(nn.Module):
     def _encode_ttl_style(
         self: SpeechGenerator,
         compressed: torch.Tensor,
+        lat_msk: torch.Tensor | None = None,
         single_crop: bool = False,
     ) -> torch.Tensor:
-        """Partition compressed latent into crop_len segments and compute TTL embeddings.
+        """TTL style embedding of a whole reference.
 
         Parameters
         ----------
         compressed:
             Compressed latent ``(B, latent_dim, T_lat)``.
+        lat_msk:
+            ``(B, 1, T_lat)`` valid-frame mask, or ``None`` if unpadded.
         single_crop:
-            If ``True``, use only the first ``crop_len`` segment instead of
-            averaging all segments.
+            If ``True``, use only the first ``ref_max_frames`` frames.
+
+        References longer than ``ref_max_frames`` (the longest training crop)
+        are split into near-equal chunks whose embeddings are averaged.
 
         Returns
         -------
         style embedding ``(B, n_style, stl_dim)``.
         """
-        T_lat = compressed.size(-1)
-        crop_len = self.crop_len
-        if T_lat < crop_len:
-            chunk = F.pad(compressed, (0, crop_len - T_lat))
-            return self.lat_encoder.style_encoder(chunk)
-        first_chunk = compressed[:, :, :crop_len]
-        if single_crop:
-            return self.lat_encoder.style_encoder(first_chunk)
-        chunks = [self.lat_encoder.style_encoder(first_chunk)]
-        for start in range(crop_len, T_lat - crop_len + 1, crop_len):
-            chunk = compressed[:, :, start : start + crop_len]
-            chunks.append(self.lat_encoder.style_encoder(chunk))
-        return torch.stack(chunks, dim=0).mean(dim=0)
+        return encode_reference(
+            self.lat_encoder.style_encoder,
+            compressed,
+            lat_msk,
+            max_frames=self.ref_max_frames,
+            single_crop=single_crop,
+        )
 
     def export_voice_style(
         self: SpeechGenerator,
@@ -210,9 +221,9 @@ class SpeechGenerator(nn.Module):
             Optional filename to record in the metadata field.
         """
         with torch.no_grad():
-            lat_cf, _ = self.lat_compressor(lat_emb)          # (B, latent_dim, T_lat)
-            stl_ttl_enc = self._encode_ttl_style(lat_cf)      # (B, n_style, stl_dim)
-            stl_dur_prd = self.dur_predictor.style_encoder(lat_cf)  # (B, n_style, stl_dim)
+            lat_cf, lat_msk = self.lat_compressor(lat_emb)    # (B, latent_dim, T_lat)
+            stl_ttl_enc = self._encode_ttl_style(lat_cf, lat_msk)  # (B, n_style, stl_dim)
+            stl_dur_prd = self.dur_predictor.style_encoder(lat_cf, lat_msk)  # (B, n_style, stl_dim)
 
         def _tensor_to_entry(t: torch.Tensor) -> dict:
             t = t.float().cpu()
@@ -247,9 +258,10 @@ class SpeechGenerator(nn.Module):
     ) -> Style:
         """Extract voice style embeddings from a reference audio waveform.
 
-        The TTL style is computed by partitioning the compressed latent into
-        non-overlapping ``crop_len``-frame chunks and averaging the resulting
-        embeddings (or using only the first chunk when ``ttl_single_crop=True``).
+        The TTL style encodes the whole reference when it is at most
+        ``ref_max_frames`` long (9 s by default); longer references are split
+        into near-equal chunks whose embeddings are averaged (or only the first
+        ``ref_max_frames`` frames are used when ``ttl_single_crop=True``).
         The DP style uses the full latent.
 
         Parameters
@@ -261,8 +273,8 @@ class SpeechGenerator(nn.Module):
         sample_rate:
             Sample rate of ``audio`` in Hz (default 44100).
         ttl_single_crop:
-            If ``True``, use only the first ``crop_len`` segment of the latent
-            for the TTL style embedding instead of averaging all segments.
+            If ``True``, use only the first ``ref_max_frames`` frames of the
+            latent for the TTL style embedding instead of averaging chunks.
 
         Returns
         -------
@@ -280,9 +292,11 @@ class SpeechGenerator(nn.Module):
         with torch.no_grad():
             mel = preprocessor(audio)                                             # (B, n_mels, T_spect)
             latent = speech_encoder(mel)                                          # (B, lat_ch, T_spect)
-            compressed, _ = self.lat_compressor(latent)                           # (B, latent_dim, T_lat)
-            stl_ttl = self._encode_ttl_style(compressed, single_crop=ttl_single_crop)  # (B, n_style, stl_dim)
-            stl_dp = self.dur_predictor.style_encoder(compressed)                 # (B, n_style, stl_dim)
+            compressed, lat_msk = self.lat_compressor(latent)                     # (B, latent_dim, T_lat)
+            stl_ttl = self._encode_ttl_style(
+                compressed, lat_msk, single_crop=ttl_single_crop
+            )                                                                     # (B, n_style, stl_dim)
+            stl_dp = self.dur_predictor.style_encoder(compressed, lat_msk)        # (B, n_style, stl_dim)
 
         return Style(ttl_enc=stl_ttl, dur_prd=stl_dp)
 
@@ -294,19 +308,6 @@ class SpeechGenerator(nn.Module):
         latent_size = self.base_chunk_size * self.compression_factor
         latent_length = (wav_length + latent_size - 1) // latent_size
         return length_to_mask(latent_length)  # (B, 1, T)
-
-    def sample_crop_mask(
-        self: SpeechGenerator,
-        latent_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        with torch.no_grad():
-            T = latent_mask.size(-1)
-            min_len = int(latent_mask.sum(dim=-1).min().item())
-            mask = torch.zeros(T, dtype=torch.bool, device=latent_mask.device)
-            min_len = max(min_len, self.crop_len)
-            idx = random.randint(0, min_len - self.crop_len)
-            mask[idx : idx + self.crop_len] = True
-        return mask
 
     def load_from_onnx(
         self: SpeechGenerator,
@@ -360,12 +361,19 @@ class SpeechGenerator(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         assert self.lat_encoder is not None, "lat_encoder not loaded (training_mode='dp'?)"
         lat_emb, lat_msk = self.lat_compressor(lat_emb)
-        seg_msk = self.sample_crop_mask(lat_msk)
-        v_hat, dz_t = self.lat_encoder(
+        with torch.no_grad():
+            crop, crop_msk, seg_msk = sample_reference_crops(
+                lat_emb, lat_msk,
+                min_frames=self.ref_min_frames,
+                max_frames=self.ref_max_frames,
+                max_ratio=self.ref_max_ratio,
+                reverse_prob=time_reversal_prob if self.training else 0.0,
+            )
+        # v_hat, dz_t: (B·Ke, C, T); loss_msk: (B·Ke, 1, T) — valid frames outside the crop
+        return self.lat_encoder(
             txt_ids, lat_emb, seg_msk, txt_msk, lat_msk,
-            time_reversal_prob=time_reversal_prob,
+            latent_crop=crop, crop_msk=crop_msk,
         )
-        return v_hat, dz_t, lat_msk[:, :, ~seg_msk]  # (B, 1, T_noncrop)
 
     def dp_forward(
         self: SpeechGenerator,
@@ -374,8 +382,8 @@ class SpeechGenerator(nn.Module):
         txt_msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
         assert self.dur_predictor is not None, "dur_predictor not loaded (training_mode='ttl'?)"
-        lat_emb, _ = self.lat_compressor(lat_emb)
-        return self.dur_predictor(txt_ids, lat_emb, txt_msk=txt_msk)
+        lat_emb, lat_msk = self.lat_compressor(lat_emb)
+        return self.dur_predictor(txt_ids, lat_emb, txt_msk=txt_msk, lat_msk=lat_msk)
 
     def forward(
         self: SpeechGenerator,

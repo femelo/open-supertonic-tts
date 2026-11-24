@@ -99,10 +99,11 @@ def main() -> None:
         help="Compressed latent dimension expected by style encoders",
     )
     parser.add_argument(
-        "--crop-len",
+        "--ref-len",
         type=int,
-        default=50,
-        help="Fixed sequence length for TTLStyleEncoder",
+        default=64,
+        help="Dummy reference length (latent frames) used to trace the style encoders; "
+             "the exported time axis is dynamic",
     )
     args = parser.parse_args()
 
@@ -142,8 +143,9 @@ def main() -> None:
         ttl_enc = torch.load(str(ttl_path), weights_only=False, map_location="cpu")
         if hasattr(ttl_enc, "_orig_mod"):
             ttl_enc = ttl_enc._orig_mod
-        # TTLStyleEncoder is trained with fixed crop_len frames
-        dummy = (torch.randn(B, args.lat_dim, args.crop_len),)
+        # Variable-length reference (0.2–9 s); exported without a mask, so feed
+        # one unpadded reference per call
+        dummy = (torch.randn(B, args.lat_dim, args.ref_len),)
         _export(
             ttl_enc,
             dummy,
@@ -151,7 +153,7 @@ def main() -> None:
             input_names=["compressed_latent"],
             output_names=["style_embedding"],
             dynamic_axes={
-                "compressed_latent": {0: "batch"},
+                "compressed_latent": {0: "batch", 2: "time"},
                 "style_embedding": {0: "batch"},
             },
         )

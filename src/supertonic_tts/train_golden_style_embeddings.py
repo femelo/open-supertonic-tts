@@ -1352,7 +1352,7 @@ class GoldenStyleEmbeddingModel(lightning.LightningModule):
                 # this verifies that the embedding table is actually trainable before
                 # debugging the longer gradient chains.
                 with torch.no_grad():
-                    oracle_stl = self.lat_wrapper.style_encoder(lat_gt.float())  # (B, n_style, stl_dim)
+                    oracle_stl = self.lat_wrapper.style_encoder(lat_gt.float(), lat_msk)  # (B, n_style, stl_dim)
                 loss_lat = F.mse_loss(stl_emb.float(), oracle_stl)
                 lat_gen = None
             else:  # "ode"

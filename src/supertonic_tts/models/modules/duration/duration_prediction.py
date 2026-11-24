@@ -239,8 +239,9 @@ class DurationPredictorWrapper(nn.Module):
         txt_ids: torch.Tensor,
         lat_emb: torch.Tensor,
         txt_msk: torch.Tensor | None = None,
+        lat_msk: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        stl_emb = self.style_encoder(lat_emb)
+        stl_emb = self.style_encoder(lat_emb, lat_msk)
         return self.predict(txt_ids, stl_emb, txt_msk)
 
     def predict(
