@@ -850,8 +850,11 @@ class StyleEncoderTTLModel(lightning.LightningModule):
     # Forward
     # ------------------------------------------------------------------
 
-    def _forward(self, batch: LatentBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (loss_cfm, loss_total); manifold statistics go to self._style_stats."""
+    def _prepare(self, batch: LatentBatch) -> tuple[torch.Tensor, ...]:
+        """Window the batch and cut the reference crops.
+
+        Returns (compressed, lat_msk, txt_ids, txt_msk, latent_crop, crop_msk, seg_msk).
+        """
         assert batch.txt_ids is not None, (
             "TTL training requires text transcriptions in every batch."
         )
@@ -911,7 +914,26 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             latent_crop = torch.where(same, pad(crop_s), pad(crop_x))
             crop_msk    = torch.where(same, pad(msk_s), pad(msk_x))
             seg_msk     = seg_s * same
+        return compressed, lat_msk, txt_ids, txt_msk, latent_crop, crop_msk, seg_msk
 
+    def _style_penalties(self, stl: torch.Tensor) -> tuple[torch.Tensor, dict]:
+        """Manifold penalty (0 when disabled) and style statistics."""
+        stl_f = F.normalize(stl.float(), dim=-1)
+        stats = {
+            # how different the styles of the batch are (0 = one style for all)
+            "style_spread": (stl_f - stl_f.mean(0, keepdim=True)).norm(dim=-1).mean().detach(),
+        }
+        if self.style_anchor is None:
+            return stl.new_zeros(()).float(), stats
+        cos = (stl_f * self.style_anchor[None]).sum(-1)  # (B, n_style)
+        stats["style_cos"] = cos.mean().detach()
+        loss_man = F.relu(self.manifold_tau - cos).mean()
+        stats["loss_manifold"] = loss_man.detach()
+        return self.lambda_manifold * loss_man, stats
+
+    def _forward(self, batch: LatentBatch) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns (loss_cfm, loss_total); style statistics go to self._style_stats."""
+        compressed, lat_msk, txt_ids, txt_msk, latent_crop, crop_msk, seg_msk = self._prepare(batch)
         stl = self.ttl_style_encoder(latent_crop, crop_msk)  # (B, n_style, stl_dim)
         ref = None
         if self.public_styles is not None:
@@ -927,18 +949,8 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             (v_hat - dz_t).abs() * loss_msk
         ).sum() / n_valid.clamp(min=1)
 
-        loss_total = loss_cfm
-        stl_f = F.normalize(stl.float(), dim=-1)
-        stats = {
-            # how different the styles of the batch are (0 = one style for all)
-            "style_spread": (stl_f - stl_f.mean(0, keepdim=True)).norm(dim=-1).mean().detach(),
-        }
-        if self.style_anchor is not None:
-            cos = (stl_f * self.style_anchor[None]).sum(-1)  # (B, n_style)
-            stats["style_cos"] = cos.mean().detach()
-            loss_man = F.relu(self.manifold_tau - cos).mean()
-            stats["loss_manifold"] = loss_man.detach()
-            loss_total = loss_cfm + self.lambda_manifold * loss_man
+        penalty, stats = self._style_penalties(stl)
+        loss_total = loss_cfm + penalty
         if ref is not None:
             lm = torch.repeat_interleave(lat_msk, v_hat.size(0) // lat_msk.size(0), dim=0)
             n = (lm.sum((1, 2)) * v_hat.size(1)).clamp(min=1)

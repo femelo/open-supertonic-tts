@@ -24,7 +24,12 @@ def main() -> None:
     ap.add_argument("checkpoint", type=Path)
     ap.add_argument("output", type=Path)
     args = ap.parse_args()
-    model = StyleEncoderTTLModel.load_from_checkpoint(str(args.checkpoint), map_location="cpu")
+    hp = torch.load(args.checkpoint, map_location="cpu", weights_only=False).get("hyper_parameters", {})
+    cls = StyleEncoderTTLModel
+    if "lambda_wavlm" in hp:  # train_style_encoder_sampling checkpoint
+        from supertonic_tts.train_style_encoder_sampling import StyleEncoderSamplingModel
+        cls = StyleEncoderSamplingModel
+    model = cls.load_from_checkpoint(str(args.checkpoint), map_location="cpu")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     torch.save(model.ttl_style_encoder.eval(), args.output)
     print(f"{args.checkpoint} → {args.output}")
