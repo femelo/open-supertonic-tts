@@ -491,14 +491,16 @@ class LatentDataModule(lightning.LightningDataModule):
         val_split: float = 0.05,
         batch_size: int = 16,
         num_workers: int = 4,
-        min_lat_frames: int = 50,
+        min_lat_frames: int = 6,
         cross_utterance: bool = False,
         same_utterance_prob: float = 0.0,
         exclude_speakers: set[str] | None = None,
+        ref_degrade_prob: float = 0.0,
     ) -> None:
         super().__init__()
         self.same_utterance_prob = same_utterance_prob
         self.exclude_speakers = exclude_speakers
+        self.ref_degrade_prob = ref_degrade_prob
         self.manifest_path = Path(manifest_path)
         self.val_split = val_split
         self.batch_size = batch_size
@@ -516,6 +518,7 @@ class LatentDataModule(lightning.LightningDataModule):
             cross_utterance=self.cross_utterance,
             same_utterance_prob=self.same_utterance_prob,
             exclude_speakers=self.exclude_speakers,
+            ref_degrade_prob=self.ref_degrade_prob,
         )
         n_val   = max(1, int(len(full_ds) * self.val_split))
         n_train = len(full_ds) - n_val
@@ -714,9 +717,11 @@ class StyleEncoderTTLModel(lightning.LightningModule):
     # ------------------------------------------------------------------
 
     def _sample_crops(
-        self, latent: torch.Tensor, lat_msk: torch.Tensor, max_ratio: float
+        self, latent: torch.Tensor, lat_msk: torch.Tensor, max_ratio: float,
+        source: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Per-item crops of 0.2–9 s; time-reversed with p=0.5 while training."""
+        """Per-item crops of 0.2–9 s; time-reversed with p=0.5 while training.
+        ``source``: frame-aligned tensor (degraded copy) the content is cut from."""
         with torch.no_grad():
             return sample_reference_crops(
                 latent, lat_msk,
@@ -724,6 +729,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
                 max_frames=self.ref_max_frames,
                 max_ratio=max_ratio,
                 reverse_prob=0.5 if self.training else 0.0,
+                source=source,
             )
 
     # ------------------------------------------------------------------
@@ -781,6 +787,9 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         lat_msk    = batch.lat_msk
         txt_ids    = batch.txt_ids
         txt_msk    = batch.txt_msk
+        # What same-utterance crops are cut from: a degraded copy where the
+        # dataset drew one, else the clean target itself
+        self_ref = batch.self_ref_latent.to(compressed) if batch.self_ref_latent is not None else None
 
         T_lat = compressed.size(-1)
         if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
@@ -793,6 +802,8 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             end = start + self.max_lat_frames
             compressed = compressed[:, :, start:end]
             lat_msk    = lat_msk[:, :, start:end]
+            if self_ref is not None:
+                self_ref = self_ref[:, :, start:end]
             T_lat      = compressed.size(-1)
 
         if self.max_txt_tokens is not None and txt_ids.size(1) > self.max_txt_tokens:
@@ -802,7 +813,9 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         # Time-reversal blindfold (p=0.5 per item): timbre is time-invariant,
         # phonetic order is not.
         # Same-utterance crops: at most half the utterance, excluded from the loss.
-        crop_s, msk_s, seg_s = self._sample_crops(compressed, lat_msk, self.ref_max_ratio)
+        crop_s, msk_s, seg_s = self._sample_crops(
+            compressed, lat_msk, self.ref_max_ratio, source=self_ref
+        )
         if batch.style_latent is None:
             latent_crop, crop_msk, seg_msk = crop_s, msk_s, seg_s
         else:
@@ -1238,6 +1251,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
              "scripts/build_style_eval_set.py)",
     )
     td.add_argument(
+        "--ref-degrade-prob",
+        type=float,
+        default=0.0,
+        help="ttl mode: probability of reading a reference from a channel-degraded copy "
+             "(degraded_latent_paths, from scripts/precompute_degraded_latents.py); the "
+             "target stays clean",
+    )
+    td.add_argument(
         "--same-utterance-prob",
         type=float,
         default=0.3,
@@ -1248,8 +1269,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     td.add_argument(
         "--min-lat-frames",
         type=int,
-        default=50,
-        help="Minimum compressed-latent frames; shorter items are dropped from the dataset",
+        default=6,
+        help="Minimum compressed-latent frames (≈14.36/s); shorter items are dropped. 6 = "
+             "two of the shortest (0.2 s) reference crops, so a same-utterance crop leaves "
+             "as many frames for the loss",
     )
     td.add_argument(
         "--max-lat-frames",
@@ -1467,6 +1490,7 @@ def main() -> None:
             cross_utterance=args.cross_utterance,
             same_utterance_prob=args.same_utterance_prob,
             exclude_speakers=_load_speaker_set(args.exclude_speakers),
+            ref_degrade_prob=args.ref_degrade_prob,
         )
         model = StyleEncoderTTLModel(
             pt_dir=str(args.pt_dir),

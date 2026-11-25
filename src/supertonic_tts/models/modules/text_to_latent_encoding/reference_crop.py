@@ -35,6 +35,7 @@ def sample_reference_crops(
     max_frames: int,
     max_ratio: float = 0.5,
     reverse_prob: float = 0.0,
+    source: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample one contiguous reference segment per item.
 
@@ -47,6 +48,9 @@ def sample_reference_crops(
     latent:  ``(B, C, T)`` compressed latent, channels-first.
     lat_msk: ``(B, 1, T)`` valid-frame mask.
     reverse_prob: probability of time-reversing each item's crop.
+    source:  optional ``(B, C, T)`` tensor frame-aligned with ``latent``
+             (e.g. a channel-degraded copy) that the crop content is cut
+             from; positions are still chosen from ``lat_msk``.
 
     Returns
     -------
@@ -69,8 +73,9 @@ def sample_reference_crops(
     crop = latent.new_zeros(B, C, max(sizes))
     crop_msk = lat_msk.new_zeros(B, 1, max(sizes))
     seg_msk = lat_msk.new_zeros(B, 1, T)
+    src = latent if source is None else source
     for i, (start, size) in enumerate(zip(starts, sizes)):
-        segment = latent[i, :, start : start + size]
+        segment = src[i, :, start : start + size]
         if reverse_prob > 0.0 and torch.rand(()).item() < reverse_prob:
             segment = segment.flip(-1)
         crop[i, :, :size] = segment

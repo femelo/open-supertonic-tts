@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+import math
 import logging
 import random
 import lightning
@@ -18,6 +19,8 @@ from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 from supertonic_tts.models.modules.helpers import length_to_mask
 from supertonic_tts.data.speakers import speaker_key
+
+_LATENT_FPS = 44100 / (512 * 6)   # compressed-latent frames per second
 
 
 _LOGGER = logging.getLogger("supertonic_tts.dataset")
@@ -413,6 +416,8 @@ class LatentBatch:
     style_lat_msk: Tensor | None = None     # (B, 1, T_style)
     style_same: Tensor | None = None        # (B,) bool — True: crop the reference from the
                                             # item itself (style_latent is then unused)
+    self_ref_latent: Tensor | None = None   # (B, compressed_dim, T_lat) — what same-utterance
+                                            # crops are cut from (degraded or clean copy)
 
 
 class LatentDataset(Dataset):
@@ -427,11 +432,12 @@ class LatentDataset(Dataset):
     def __init__(
         self,
         manifest_path: str | Path,
-        min_lat_frames: int = 50,
+        min_lat_frames: int = 6,
         require_text: bool = True,
         cross_utterance: bool = False,
         same_utterance_prob: float = 0.0,
         exclude_speakers: set[str] | None = None,
+        ref_degrade_prob: float = 0.0,
     ) -> None:
         """``cross_utterance``: each item also gets a reference from another
         utterance of the same speaker (global "<corpus>/<speaker>" key).  With
@@ -441,13 +447,25 @@ class LatentDataset(Dataset):
 
         ``exclude_speakers``: "<corpus>/<speaker>" keys left out entirely
         (held-out evaluation speakers).
+
+        ``ref_degrade_prob``: probability that a reference is read from a
+        channel-degraded copy (``degraded_latent_paths``, written by
+        scripts/precompute_degraded_latents.py) instead of the clean latent.
+        The target latent is always clean.  For same-utterance references
+        the degraded copy of the item itself is returned as
+        ``self_ref_latent`` (frame-aligned with ``latent``).
+
+        ``min_lat_frames``: items shorter than this many compressed-latent
+        frames (≈14.36 per second) are dropped.
         """
+        self.ref_degrade_prob = ref_degrade_prob
         self.entries: list[dict] = []
         self.cross_utterance = cross_utterance
         self.same_utterance_prob = same_utterance_prob
         n_missing_fields = 0
         n_missing_text = 0
         n_excluded = 0
+        n_short = 0
         with open(manifest_path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -463,11 +481,17 @@ class LatentDataset(Dataset):
                 if exclude_speakers and speaker_key(e) in exclude_speakers:
                     n_excluded += 1
                     continue
+                if math.ceil(e["duration"] * _LATENT_FPS) < min_lat_frames:
+                    n_short += 1
+                    continue
                 self.entries.append(e)
         if n_missing_fields:
             _LOGGER.warning(
                 "LatentDataset: skipped %d entries missing latent_path/duration", n_missing_fields
             )
+        if n_short:
+            _LOGGER.info("LatentDataset: skipped %d entries shorter than %d latent frames",
+                         n_short, min_lat_frames)
         if n_excluded:
             _LOGGER.info(
                 "LatentDataset: excluded %d entries of %d held-out speakers",
@@ -500,6 +524,14 @@ class LatentDataset(Dataset):
     def __len__(self) -> int:
         return len(self.entries)
 
+    def _ref_latent(self, e: dict) -> tuple[Tensor, bool]:
+        """Latent to read a reference from: a degraded copy with probability
+        ``ref_degrade_prob`` (when the entry has one), else the clean latent."""
+        paths = e.get("degraded_latent_paths")
+        if paths and random.random() < self.ref_degrade_prob:
+            return torch.load(random.choice(paths), weights_only=True), True
+        return torch.load(e["latent_path"], weights_only=True), False
+
     def __getitem__(self, idx: int) -> dict:
         e = self.entries[idx]
         item: dict = {
@@ -513,18 +545,23 @@ class LatentDataset(Dataset):
             tokens = _get_vectorizer().tokenize_str(text, lang=item["lang"], return_tensor=False)
             item["token_sequence"] = torch.tensor(tokens, dtype=torch.int64)
 
+        same = True
         if self.cross_utterance:
             key = self._entry_speaker[idx]
             others = [c for c in self._speaker_index.get(key, []) if c != idx] if key else []
             if others and random.random() >= self.same_utterance_prob:
                 ref_e = self.entries[random.choice(others)]
-                item["style_latent"] = torch.load(ref_e["latent_path"], weights_only=True)
-                item["style_same"] = False
+                item["style_latent"], _ = self._ref_latent(ref_e)
+                item["style_same"] = same = False
             else:
                 # No other utterance of this speaker (or same-utterance draw):
                 # never borrow another speaker's voice — crop from the item itself.
                 item["style_latent"] = item["latent"]
                 item["style_same"] = True
+        if same and self.ref_degrade_prob > 0.0:
+            ref, degraded = self._ref_latent(e)
+            if degraded and ref.shape == item["latent"].shape:
+                item["self_ref_latent"] = ref   # frame-aligned degraded copy of the item
 
         return item
 
@@ -574,6 +611,16 @@ class LatentCollate:
 
         style_latents: Tensor | None = None
         style_lat_msk: Tensor | None = None
+        # Degraded copies of the items themselves (same-utterance references);
+        # items without one use their clean latent
+        self_ref: Tensor | None = None
+        if any("self_ref_latent" in item for item in items):
+            self_ref = latents.clone()
+            for i, item in enumerate(items):
+                if "self_ref_latent" in item:
+                    T = item["self_ref_latent"].size(-1)
+                    self_ref[i, :, :T] = item["self_ref_latent"]
+
         style_same: Tensor | None = None
         if "style_latent" in items[0]:
             style_same = torch.tensor([bool(item.get("style_same", False)) for item in items])
@@ -599,6 +646,7 @@ class LatentCollate:
             style_latent=style_latents,
             style_lat_msk=style_lat_msk,
             style_same=style_same,
+            self_ref_latent=self_ref,
         )
 
 

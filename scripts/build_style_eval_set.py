@@ -93,10 +93,35 @@ def pick_speakers(entries: list[dict], seed: int) -> list[dict]:
             items.append({
                 "id": key.replace("/", "-"), "group": group, "speaker": key,
                 "lang": lang, "synth_lang": lang,
-                "ref": {k: ref[k] for k in ("audio_path", "latent_path", "text", "duration")},
+                "ref": {k: ref[k] for k in ("audio_path", "spect_path", "text", "duration")},
                 "ref2": {"audio_path": ref2["audio_path"]},
             })
     return items
+
+
+def encode_references(items: list[dict], out_dir: Path, encoder_path: str, device: str) -> None:
+    """Encode each dataset reference from its CURRENT spectrogram.
+
+    Stored latents can be stale: audio caches were re-normalized in place
+    after latents were precomputed (about 16% of precomputed_latents differ
+    from their spectrogram), so latents are never reused here.
+    """
+    from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
+        TemporalLatentCompressor,
+    )
+    from supertonic_tts.train_style_encoders import _load_speech_encoder
+
+    lat_dir = out_dir / "latents"
+    lat_dir.mkdir(parents=True, exist_ok=True)
+    enc = _load_speech_encoder(encoder_path).to(device).eval()
+    comp = TemporalLatentCompressor(input_dim=24, output_dim=144)
+    with torch.no_grad():
+        for it in items:
+            spec = torch.load(it["ref"].pop("spect_path"), weights_only=True).float()[None].to(device)
+            lat, _ = comp.compress(enc(spec))
+            path = lat_dir / f"{it['id']}.lat.pt"
+            torch.save(lat[0].cpu(), path)
+            it["ref"]["latent_path"] = str(path)
 
 
 def process_external(name: str, path: Path, lang: str, out_dir: Path, encoder_path: str,
@@ -151,9 +176,10 @@ def main() -> None:
     entries = [json.loads(l) for l in open(args.manifest, encoding="utf-8")]
     items = pick_speakers(entries, args.seed)
     for it in items:
-        for k in ("audio_path", "latent_path"):
+        for k in ("audio_path", "spect_path"):
             it["ref"][k] = _abs(it["ref"][k], args.base_dir)
         it["ref2"]["audio_path"] = _abs(it["ref2"]["audio_path"], args.base_dir)
+    encode_references(items, args.output_dir, args.encoder, args.device)
 
     if args.external:
         from supertonic_tts.eval_style import Transcriber
