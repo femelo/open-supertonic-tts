@@ -1047,8 +1047,11 @@ class StyleEncoderDPModel(lightning.LightningModule):
 
     The DurationPredictorWrapper is loaded from ``pt_dir`` and kept frozen.
     Only DPStyleEncoder receives gradient updates.
-    No VFE, no text-to-latent path, no crop — the full compressed latent is
-    passed directly to the style encoder and then to the duration predictor.
+    No VFE, no text-to-latent path.  The reference is a whole utterance, as
+    at inference.  With a cross-utterance data module it is *another*
+    utterance of the speaker (the target's own latent would give away its
+    speaking rate, which a reference at inference cannot); items whose
+    speaker has no other utterance fall back to their own latent.
     """
 
     def __init__(
@@ -1129,10 +1132,15 @@ class StyleEncoderDPModel(lightning.LightningModule):
         txt_ids    = batch.txt_ids
         txt_msk    = batch.txt_msk
 
+        if batch.style_latent is not None:
+            compressed = batch.style_latent.to(compressed)
+            lat_msk = batch.style_lat_msk.to(compressed)
+
         T_lat = compressed.size(-1)
         if self.max_lat_frames is not None and T_lat > self.max_lat_frames:
-            compressed = compressed[:, :, :self.max_lat_frames]
-            lat_msk    = lat_msk[:, :, :self.max_lat_frames]
+            start = random.randint(0, T_lat - self.max_lat_frames) if self.training else 0
+            compressed = compressed[:, :, start:start + self.max_lat_frames]
+            lat_msk    = lat_msk[:, :, start:start + self.max_lat_frames]
 
         if self.max_txt_tokens is not None and txt_ids.size(1) > self.max_txt_tokens:
             txt_ids = txt_ids[:, :self.max_txt_tokens]
@@ -1705,7 +1713,10 @@ def main() -> None:
             batch_size=args.batch_size,
             num_workers=args.num_workers,
             min_lat_frames=args.min_lat_frames,
+            cross_utterance=args.cross_utterance,
+            same_utterance_prob=args.same_utterance_prob,
             exclude_speakers=_load_speaker_set(args.exclude_speakers),
+            ref_degrade_prob=args.ref_degrade_prob,
         )
         model = StyleEncoderDPModel(
             pt_dir=str(args.pt_dir),
@@ -1732,7 +1743,9 @@ def main() -> None:
         ckpt_cls = StyleEncoderDPModel
 
     # --------------------------------------------------------------- callbacks
-    best_ckpt, periodic_ckpt = _build_checkpoints(args)
+    best_ckpt, periodic_ckpt = _build_checkpoints(
+        args, monitor="val_loss_dur" if args.mode == "dp" else "val_loss_total"
+    )
     callbacks = [
         best_ckpt,
         periodic_ckpt,
