@@ -501,6 +501,17 @@ def _public_style_anchor(voice_styles_dir: str, n_style: int, stl_dim: int) -> t
     return F.normalize(styles.mean(0), dim=-1)
 
 
+def _public_styles(voice_styles_dir: str, n_style: int, stl_dim: int) -> torch.Tensor:
+    """All public voice styles, (n_voices, n_style, stl_dim)."""
+    import glob
+    import json
+    files = sorted(glob.glob(os.path.join(voice_styles_dir, "*.json")))
+    return torch.stack([
+        torch.tensor(json.load(open(f))["style_ttl"]["data"], dtype=torch.float32).view(n_style, stl_dim)
+        for f in files
+    ])
+
+
 class _SeededItems(torch.utils.data.Dataset):
     """Seeds Python's RNG with the index before each item, so the dataset's
     random choices (reference utterance, degraded copy) repeat at every
@@ -632,6 +643,9 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         lambda_manifold: float = 10.0,
         # Train on time steps t ~ U(0, t_max) only (see BatchExpander)
         t_max: float = 1.0,
+        # Keep the frozen vector field's output gain: the mean |v̂| per sample
+        # with the learned style must match that with a public voice style
+        lambda_gain: float = 0.0,
         # TTL reference crop in compressed-latent frames (0.2 s / 9 s at ≈14.36 fps)
         ref_min_frames: int = 3,
         ref_max_frames: int = 129,
@@ -701,6 +715,12 @@ class StyleEncoderTTLModel(lightning.LightningModule):
 
         self.lat_wrapper = lat_wrapper
         self.manifold_tau = manifold_tau
+        self.lambda_gain = lambda_gain
+        self.register_buffer(
+            "public_styles",
+            _public_styles(voice_styles_dir, ttl_n_style, ttl_stl_dim) if (voice_styles_dir and lambda_gain > 0) else None,
+            persistent=False,
+        )
         self.lambda_manifold = lambda_manifold if voice_styles_dir else 0.0
         anchor = _public_style_anchor(voice_styles_dir, ttl_n_style, ttl_stl_dim) if voice_styles_dir else None
         self.register_buffer("style_anchor", anchor, persistent=False)
@@ -893,10 +913,15 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             seg_msk     = seg_s * same
 
         stl = self.ttl_style_encoder(latent_crop, crop_msk)  # (B, n_style, stl_dim)
-        v_hat, dz_t, loss_msk = self.lat_wrapper(
+        ref = None
+        if self.public_styles is not None:
+            pick = torch.randint(0, self.public_styles.size(0), (stl.size(0),), device=stl.device)
+            ref = self.public_styles[pick].to(stl.dtype)
+        out = self.lat_wrapper(
             txt_ids, compressed, seg_msk, txt_msk, lat_msk,
-            latent_crop=latent_crop, crop_msk=crop_msk, stl_emb=stl,
+            latent_crop=latent_crop, crop_msk=crop_msk, stl_emb=stl, ref_stl_emb=ref,
         )
+        v_hat, dz_t, loss_msk = out[:3]
         n_valid = loss_msk.sum() * v_hat.size(1)
         loss_cfm = (
             (v_hat - dz_t).abs() * loss_msk
@@ -914,6 +939,15 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             loss_man = F.relu(self.manifold_tau - cos).mean()
             stats["loss_manifold"] = loss_man.detach()
             loss_total = loss_cfm + self.lambda_manifold * loss_man
+        if ref is not None:
+            lm = torch.repeat_interleave(lat_msk, v_hat.size(0) // lat_msk.size(0), dim=0)
+            n = (lm.sum((1, 2)) * v_hat.size(1)).clamp(min=1)
+            gain = (v_hat.float().abs() * lm).sum((1, 2)) / n
+            gain_ref = (out[3].float().abs() * lm).sum((1, 2)) / n
+            loss_gain = ((gain - gain_ref) / gain_ref.clamp(min=1e-3)).pow(2).mean()
+            stats["gain_ratio"] = (gain / gain_ref.clamp(min=1e-3)).mean().detach()
+            stats["loss_gain"] = loss_gain.detach()
+            loss_total = loss_total + self.lambda_gain * loss_gain
         self._style_stats = stats
         return loss_cfm, loss_total
 
@@ -987,7 +1021,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
 
 class TTLTerminalMetricsCallback(TerminalMetricsCallback):
     _KEYS = (
-        "loss_cfm", "loss_golden", "loss_total", "style_cos", "style_spread",
+        "loss_cfm", "loss_golden", "loss_total", "style_cos", "style_spread", "gain_ratio",
         "val_loss_cfm", "val_loss_total", "val_style_cos", "val_style_spread",
     )
 
@@ -1325,6 +1359,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="Minimum cosine of a style token to the public per-token mean")
     td.add_argument("--lambda-manifold", type=float, default=10.0)
     td.add_argument(
+        "--lambda-gain", type=float, default=0.0,
+        help="ttl mode (needs --voice-styles-dir): penalty keeping the frozen vector field's "
+             "mean |v̂| with the learned style equal to that with a public voice style on the "
+             "same noisy latents — forbids damping the field to lower the L1 loss",
+    )
+    td.add_argument(
         "--t-max", type=float, default=1.0,
         help="ttl mode: train on flow time steps t ~ U(0, t_max).  Near t = 1 the frozen "
              "vector field's target is unpredictable and the style encoder learns to damp "
@@ -1605,6 +1645,7 @@ def main() -> None:
             manifold_tau=args.manifold_tau,
             lambda_manifold=args.lambda_manifold,
             t_max=args.t_max,
+            lambda_gain=args.lambda_gain,
             ref_min_frames=ref_min_frames,
             ref_max_frames=ref_max_frames,
             ref_max_ratio=args.ref_max_ratio,

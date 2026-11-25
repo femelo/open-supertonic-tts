@@ -171,7 +171,8 @@ class TextToLatentWrapper(nn.Module):
         crop_msk: torch.Tensor | None = None,
         time_reversal_prob: float = 0.0,
         stl_emb: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ref_stl_emb: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
         """Flow-matching forward pass.
 
         latent:      (B, C, T) channels-first target latent.
@@ -185,6 +186,9 @@ class TextToLatentWrapper(nn.Module):
 
         stl_emb:     (B, n_style, stl_dim) style already computed by the caller
                      from ``latent_crop``; the style encoder is then skipped.
+        ref_stl_emb: (B, n_style, stl_dim) reference style; when given, the
+                     velocity it yields for the same noisy latents and time
+                     steps is returned as a fourth output (no gradient).
 
         Returns v_hat and dz_t, both (B·Ke, C, T), and the loss mask
         (B·Ke, 1, T): valid frames outside the reference segment.
@@ -227,6 +231,17 @@ class TextToLatentWrapper(nn.Module):
         # dz_t/dt = z_1 − α·z_0.  (z_t − α·z_0 equals t·(z_1 − z_0) — wrong.)
         dz_t = z_1 - self.alpha * z_0
 
+        v_ref = None
+        if ref_stl_emb is not None:
+            with torch.no_grad():
+                ref_txt = self.text_encoder(txt_ids, stl_emb=ref_stl_emb, txt_msk=txt_msk)
+                e = v_hat.size(0) // B
+                v_ref = self.vector_field.compute_velocity(
+                    z_t, torch.repeat_interleave(ref_txt, e, dim=0),
+                    torch.repeat_interleave(ref_stl_emb, e, dim=0),
+                    lat_msk_aug, txt_msk_aug, t,
+                )
+
         # Score valid frames outside the reference segment
         if seg_msk is None:
             loss_msk = lat_msk
@@ -235,6 +250,8 @@ class TextToLatentWrapper(nn.Module):
         else:
             loss_msk = lat_msk * (1 - seg_msk.to(lat_msk.dtype))
         loss_msk = torch.repeat_interleave(loss_msk, v_hat.size(0) // B, dim=0)
+        if v_ref is not None:
+            return v_hat, dz_t, loss_msk, v_ref
         return v_hat, dz_t, loss_msk
 
     def predict(
