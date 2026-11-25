@@ -25,8 +25,14 @@ class BatchExpander(nn.Module):
         init_std_dev: float = 1.0,
         n_style: int | None = 50,
         uncond_init_std: float = 0.1,
+        t_max: float = 1.0,
     ) -> None:
         super().__init__()
+        # Time steps are drawn from U(0, t_max).  Below 1 only when training a
+        # style encoder through a frozen vector field: near t = 1 the target is
+        # unpredictable and a style can lower the L1 loss by damping the field,
+        # which oversmooths sampled speech.
+        self.t_max = t_max
         self.e_factor = expansion_factor  # K_e
         self.p_both_uncond = prob_both_uncond
         self.p_text_uncond = prob_text_uncond
@@ -75,6 +81,6 @@ class BatchExpander(nn.Module):
         txt_msk_aug = torch.repeat_interleave(txt_msk, e, dim=0)
         lat_msk_aug = torch.repeat_interleave(lat_msk, e, dim=0)
         # Time steps and noise, one pair per expanded sample
-        t = torch.rand(B * e, device=device)
+        t = torch.rand(B * e, device=device) * getattr(self, "t_max", 1.0)
         z_0 = self.mu_0 + self.sigma_0 * torch.randn_like(z_1)
         return z_1, z_0, t, txt_emb_aug, stl_emb_aug, txt_msk_aug, lat_msk_aug

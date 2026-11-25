@@ -482,6 +482,41 @@ class StyleEncoderModel(lightning.LightningModule):
 # CFM data module
 # ---------------------------------------------------------------------------
 
+def _public_style_anchor(voice_styles_dir: str, n_style: int, stl_dim: int) -> torch.Tensor:
+    """Per-token mean direction (n_style, stl_dim) of the public voice styles.
+
+    Each released voice style token has unit norm, and a token of any voice is
+    within cos ≈ 0.93 of this mean; styles far from it are outside what the
+    frozen TTS was trained on.
+    """
+    import glob
+    import json
+    files = sorted(glob.glob(os.path.join(voice_styles_dir, "*.json")))
+    if not files:
+        raise FileNotFoundError(f"no voice style JSON files in {voice_styles_dir}")
+    styles = torch.stack([
+        torch.tensor(json.load(open(f))["style_ttl"]["data"], dtype=torch.float32).view(n_style, stl_dim)
+        for f in files
+    ])
+    return F.normalize(styles.mean(0), dim=-1)
+
+
+class _SeededItems(torch.utils.data.Dataset):
+    """Seeds Python's RNG with the index before each item, so the dataset's
+    random choices (reference utterance, degraded copy) repeat at every
+    validation run."""
+
+    def __init__(self, base: torch.utils.data.Dataset) -> None:
+        self.base = base
+
+    def __len__(self) -> int:
+        return len(self.base)  # type: ignore[arg-type]
+
+    def __getitem__(self, i: int):
+        random.seed(i)
+        return self.base[i]
+
+
 class LatentDataModule(lightning.LightningDataModule):
     """Data module for CFM-based style encoder training on pre-computed latents."""
 
@@ -522,10 +557,11 @@ class LatentDataModule(lightning.LightningDataModule):
         )
         n_val   = max(1, int(len(full_ds) * self.val_split))
         n_train = len(full_ds) - n_val
-        self._train_ds, self._val_ds = random_split(
+        self._train_ds, val_ds = random_split(
             full_ds, [n_train, n_val],
             generator=torch.Generator().manual_seed(42),
         )
+        self._val_ds = _SeededItems(val_ds)
         _LOGGER.info("Latent dataset: %d train / %d val items", n_train, n_val)
 
     def train_dataloader(self):
@@ -587,6 +623,15 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         ttl_n_cn_layers: int = 6,
         # Query with the frozen VF estimator's prototypes P
         tie_prototypes: bool = True,
+        # K_e (noise, t) pairs scored per style embedding (paper §3.2.2)
+        expansion_factor: int = 4,
+        # Keep style tokens where real Supertonic styles are: hinge on the cosine
+        # of each token to the per-token mean of the public voice styles
+        voice_styles_dir: str | None = None,
+        manifold_tau: float = 0.88,
+        lambda_manifold: float = 10.0,
+        # Train on time steps t ~ U(0, t_max) only (see BatchExpander)
+        t_max: float = 1.0,
         # TTL reference crop in compressed-latent frames (0.2 s / 9 s at ≈14.36 fps)
         ref_min_frames: int = 3,
         ref_max_frames: int = 129,
@@ -614,15 +659,16 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         _txt_emb_dim = lat_wrapper.text_encoder.text_encoder.char_embedder.embedding_dim
         _old_ba = lat_wrapper.bat_expander
         lat_wrapper.bat_expander = BatchExpander(
-            expansion_factor=1,
+            expansion_factor=expansion_factor,
             prob_both_uncond=0.0,
             prob_text_uncond=0.0,
             stl_emb_dim=_old_ba.stl_emb_dim,
             txt_emb_dim=_txt_emb_dim,
+            t_max=t_max,
         )
         _LOGGER.info(
-            "Replaced bat_expander: e_factor=1, uncond probs=0, txt_emb_dim=%d",
-            _txt_emb_dim,
+            "Replaced bat_expander: e_factor=%d, uncond probs=0, txt_emb_dim=%d, t ~ U(0, %.2f)",
+            expansion_factor, _txt_emb_dim, t_max,
         )
 
         lat_wrapper.requires_grad_(False)
@@ -654,6 +700,13 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             _LOGGER.info("TTL style encoder queries tied to the frozen VF prototypes")
 
         self.lat_wrapper = lat_wrapper
+        self.manifold_tau = manifold_tau
+        self.lambda_manifold = lambda_manifold if voice_styles_dir else 0.0
+        anchor = _public_style_anchor(voice_styles_dir, ttl_n_style, ttl_stl_dim) if voice_styles_dir else None
+        self.register_buffer("style_anchor", anchor, persistent=False)
+        if anchor is not None:
+            _LOGGER.info("Style manifold penalty: cos to public mean ≥ %.2f (λ=%.1f)",
+                         manifold_tau, self.lambda_manifold)
         self.ref_min_frames = ref_min_frames
         self.ref_max_frames = ref_max_frames
         self.ref_max_ratio = ref_max_ratio
@@ -778,7 +831,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
     # ------------------------------------------------------------------
 
     def _forward(self, batch: LatentBatch) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (loss_cfm, loss_total)."""
+        """Returns (loss_cfm, loss_total); manifold statistics go to self._style_stats."""
         assert batch.txt_ids is not None, (
             "TTL training requires text transcriptions in every batch."
         )
@@ -839,16 +892,30 @@ class StyleEncoderTTLModel(lightning.LightningModule):
             crop_msk    = torch.where(same, pad(msk_s), pad(msk_x))
             seg_msk     = seg_s * same
 
+        stl = self.ttl_style_encoder(latent_crop, crop_msk)  # (B, n_style, stl_dim)
         v_hat, dz_t, loss_msk = self.lat_wrapper(
             txt_ids, compressed, seg_msk, txt_msk, lat_msk,
-            latent_crop=latent_crop, crop_msk=crop_msk,
+            latent_crop=latent_crop, crop_msk=crop_msk, stl_emb=stl,
         )
         n_valid = loss_msk.sum() * v_hat.size(1)
         loss_cfm = (
             (v_hat - dz_t).abs() * loss_msk
         ).sum() / n_valid.clamp(min=1)
 
-        return loss_cfm, loss_cfm  # loss_total == loss_cfm (no duration term)
+        loss_total = loss_cfm
+        stl_f = F.normalize(stl.float(), dim=-1)
+        stats = {
+            # how different the styles of the batch are (0 = one style for all)
+            "style_spread": (stl_f - stl_f.mean(0, keepdim=True)).norm(dim=-1).mean().detach(),
+        }
+        if self.style_anchor is not None:
+            cos = (stl_f * self.style_anchor[None]).sum(-1)  # (B, n_style)
+            stats["style_cos"] = cos.mean().detach()
+            loss_man = F.relu(self.manifold_tau - cos).mean()
+            stats["loss_manifold"] = loss_man.detach()
+            loss_total = loss_cfm + self.lambda_manifold * loss_man
+        self._style_stats = stats
+        return loss_cfm, loss_total
 
     # ------------------------------------------------------------------
     # Lightning hooks
@@ -859,7 +926,7 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         B = batch.latent.size(0)
 
         log_dict: dict[str, torch.Tensor] = {
-            "loss_cfm": loss_cfm, "loss_total": loss_total,
+            "loss_cfm": loss_cfm, "loss_total": loss_total, **self._style_stats,
         }
         if (self._golden_loader is not None and
                 self.global_step % self._golden_every == 0):
@@ -870,11 +937,20 @@ class StyleEncoderTTLModel(lightning.LightningModule):
         self.log_dict(log_dict, batch_size=B, on_step=True, on_epoch=False)
         return loss_total
 
-    def validation_step(self, batch: LatentBatch, _batch_idx: int) -> None:
-        loss_cfm, loss_total = self._forward(batch)
+    def validation_step(self, batch: LatentBatch, batch_idx: int) -> None:
+        # Same crops, time steps and noise at every validation run, so the
+        # loss is comparable across checkpoints
+        devices = [self.device] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(batch_idx)
+            st = random.getstate()
+            random.seed(batch_idx)
+            loss_cfm, loss_total = self._forward(batch)
+            random.setstate(st)
         B = batch.latent.size(0)
         self.log_dict(
-            {"val_loss_cfm": loss_cfm, "val_loss_total": loss_total},
+            {"val_loss_cfm": loss_cfm, "val_loss_total": loss_total,
+             **{f"val_{k}": v for k, v in self._style_stats.items()}},
             batch_size=B, prog_bar=True, sync_dist=True,
         )
 
@@ -911,8 +987,8 @@ class StyleEncoderTTLModel(lightning.LightningModule):
 
 class TTLTerminalMetricsCallback(TerminalMetricsCallback):
     _KEYS = (
-        "loss_cfm", "loss_golden", "loss_total",
-        "val_loss_cfm", "val_loss_total",
+        "loss_cfm", "loss_golden", "loss_total", "style_cos", "style_spread",
+        "val_loss_cfm", "val_loss_total", "val_style_cos", "val_style_spread",
     )
 
 
@@ -1233,6 +1309,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Weight for the golden distillation loss when --golden-dataset is used (ttl mode)",
     )
     td.add_argument(
+        "--expansion-factor",
+        type=int,
+        default=4,
+        help="ttl mode: K_e (noise, time) pairs scored per style embedding (paper §3.2.2)",
+    )
+    td.add_argument(
+        "--voice-styles-dir",
+        type=Path,
+        default=None,
+        help="ttl mode: public voice style JSONs (F1.json …); enables the penalty that keeps "
+             "style tokens near the per-token mean of those styles",
+    )
+    td.add_argument("--manifold-tau", type=float, default=0.88,
+                    help="Minimum cosine of a style token to the public per-token mean")
+    td.add_argument("--lambda-manifold", type=float, default=10.0)
+    td.add_argument(
+        "--t-max", type=float, default=1.0,
+        help="ttl mode: train on flow time steps t ~ U(0, t_max).  Near t = 1 the frozen "
+             "vector field's target is unpredictable and the style encoder learns to damp "
+             "the field there (lower L1, mumbled speech); 0.5 avoids it",
+    )
+    td.add_argument(
         "--cross-utterance",
         action="store_true",
         default=False,
@@ -1502,6 +1600,11 @@ def main() -> None:
             ttl_stl_dim=args.ttl_stl_dim,
             ttl_n_cn_layers=args.ttl_n_cn_layers,
             tie_prototypes=args.tie_prototypes,
+            expansion_factor=args.expansion_factor,
+            voice_styles_dir=str(args.voice_styles_dir) if args.voice_styles_dir else None,
+            manifold_tau=args.manifold_tau,
+            lambda_manifold=args.lambda_manifold,
+            t_max=args.t_max,
             ref_min_frames=ref_min_frames,
             ref_max_frames=ref_max_frames,
             ref_max_ratio=args.ref_max_ratio,

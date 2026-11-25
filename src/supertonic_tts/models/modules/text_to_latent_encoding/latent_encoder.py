@@ -170,6 +170,7 @@ class TextToLatentWrapper(nn.Module):
         latent_crop: torch.Tensor | None = None,
         crop_msk: torch.Tensor | None = None,
         time_reversal_prob: float = 0.0,
+        stl_emb: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Flow-matching forward pass.
 
@@ -181,6 +182,9 @@ class TextToLatentWrapper(nn.Module):
         latent_crop: (B, C, T_ref) reference segments, with crop_msk
                      (B, 1, T_ref) marking their valid frames.  When None the
                      crop is cut from ``latent`` with a (T,) ``seg_msk``.
+
+        stl_emb:     (B, n_style, stl_dim) style already computed by the caller
+                     from ``latent_crop``; the style encoder is then skipped.
 
         Returns v_hat and dz_t, both (B·Ke, C, T), and the loss mask
         (B·Ke, 1, T): valid frames outside the reference segment.
@@ -196,7 +200,8 @@ class TextToLatentWrapper(nn.Module):
             if self.training and time_reversal_prob > 0.0 and torch.rand(1).item() < time_reversal_prob:
                 crop = crop.flip(dims=[-1])
                 crop_msk = crop_msk.flip(dims=[-1])
-        stl_emb = self.style_encoder(crop, crop_msk)  # (B, n_style, stl_dim) time-first
+        if stl_emb is None:
+            stl_emb = self.style_encoder(crop, crop_msk)  # (B, n_style, stl_dim) time-first
         txt_emb = self.text_encoder(txt_ids, stl_emb=stl_emb, txt_msk=txt_msk)  # (B, C, T) ch-first
 
         # All tensors are channels-first (B, C, T); BatchExpander and VFE share this convention.
@@ -218,7 +223,9 @@ class TextToLatentWrapper(nn.Module):
             txt_msk_aug,
             t,
         )
-        dz_t = z_t - self.alpha * z_0
+        # Target velocity of the path z_t = (1 − α·t)·z_0 + t·z_1 (paper eq. 1):
+        # dz_t/dt = z_1 − α·z_0.  (z_t − α·z_0 equals t·(z_1 − z_0) — wrong.)
+        dz_t = z_1 - self.alpha * z_0
 
         # Score valid frames outside the reference segment
         if seg_msk is None:

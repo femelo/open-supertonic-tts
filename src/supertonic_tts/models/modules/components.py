@@ -528,6 +528,12 @@ class StyleEncoderCrossAttention(nn.Module):
     with layer 1's output and projects to the style size ``stl_dim``
     (``style_value_dim``).  Both attend at width ``n_units``.  With
     ``prototype_dim`` / ``n_units`` left as None every size equals ``stl_dim``.
+
+    ``l2_normalize`` scales each output style token to unit L2 norm.  Every
+    token of the released Supertonic voice styles (TTL and DP) has norm
+    exactly 1, so the frozen TTS only ever saw unit-norm tokens; without it a
+    style encoder trained through the frozen TTS can lower the loss by
+    inflating the norm, which wrecks intelligibility.
     """
 
     def __init__(
@@ -538,8 +544,10 @@ class StyleEncoderCrossAttention(nn.Module):
         n_heads: int = 2,
         prototype_dim: int | None = None,
         n_units: int | None = None,
+        l2_normalize: bool = True,
     ) -> None:
         super().__init__()
+        self.l2_normalize = l2_normalize
         prototype_dim = prototype_dim or stl_dim
         self.attention1 = StyleCrossAttention(
             dim=dim,
@@ -584,6 +592,9 @@ class StyleEncoderCrossAttention(nn.Module):
         x_t, _ = self.attention2.compute_delta(x_0, q=x, kv_msk=msk)
 
         x_t = self.norm(x_t)
+        # Encoders pickled before the option existed keep their old output
+        if getattr(self, "l2_normalize", False):
+            x_t = nn.functional.normalize(x_t, dim=-1)
 
         return x_t  # (B, n_style, stl_dim) — time-first, as expected by downstream
 
