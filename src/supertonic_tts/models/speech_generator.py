@@ -267,7 +267,8 @@ class SpeechGenerator(nn.Module):
         Parameters
         ----------
         audio:
-            Reference waveform, shape ``(B, T)`` or ``(T,)``, values in [-1, 1].
+            Reference waveform, shape ``(B, T)`` or ``(T,)``, values in [-1, 1];
+            any level (each item is RMS-normalized to -20 dBFS here).
         speech_encoder:
             Trained :class:`SpeechEncoder` instance.
         sample_rate:
@@ -285,7 +286,10 @@ class SpeechGenerator(nn.Module):
             audio = audio.unsqueeze(0)  # (1, T)
 
         device = next(self.parameters()).device
-        audio = audio.to(device)
+        # The speech encoder was trained on audio RMS-normalized to -20 dBFS
+        # (supertonic_tts.audio.cache_norm_audio); match it per item.
+        rms = audio.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+        audio = (audio * (0.1 / rms)).clamp(-1.0, 1.0).to(device)
         speech_encoder = speech_encoder.to(device)
 
         preprocessor = SpeechPreprocessor(sample_rate=sample_rate).to(device)
