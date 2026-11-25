@@ -20,7 +20,7 @@ Usage
 -----
 python scripts/precompute_degraded_latents.py \\
     --manifest   tts_datasets/style_train/latents.jsonl \\
-    --encoder    output/assets/pt/speech-encoder.pt \\
+    --encoder    pt/speech-encoder.pt \\
     --output-dir tts_datasets/style_train/degraded \\
     --out-manifest tts_datasets/style_train/style_train.jsonl --copies 1 --num-workers 20
 """

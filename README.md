@@ -1,323 +1,451 @@
-# supertonic-tts
+# open-supertonic-tts
 
-Unofficial PyTorch implementation of **SupertonicTTS** — a lightning-fast, multilingual text-to-speech system with on-device ONNX inference and a full training pipeline.
+An open PyTorch reimplementation of **SupertonicTTS** ([Supertone's Supertonic 2](https://huggingface.co/Supertone/supertonic-2)):
+fast multilingual text-to-speech with **inference** from either the official ONNX weights or PyTorch weights, the full
+**training pipeline**, and **zero-shot voice cloning**.
 
 <p align="center">
-  <a href="https://huggingface.co/Supertone/supertonic-2"><img src="https://img.shields.io/badge/🤗_Model-Supertone%2Fsupertonic--2-yellow?style=flat-square" alt="Model"></a>
-  <a href="https://huggingface.co/spaces/Supertone/supertonic-2"><img src="https://img.shields.io/badge/🤗_Demo-Hugging_Face-orange?style=flat-square" alt="Demo"></a>
+  <a href="https://huggingface.co/fdemelo/open-supertonic2-pytorch"><img src="https://img.shields.io/badge/🤗_Weights-open--supertonic2--pytorch-yellow?style=flat-square" alt="Weights"></a>
+  <a href="https://arxiv.org/abs/2503.23108"><img src="https://img.shields.io/badge/arXiv-2503.23108-b31b1b?style=flat-square" alt="Paper"></a>
   <img src="https://img.shields.io/badge/Python-3.11+-blue?style=flat-square&logo=python" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/License-Apache_2.0-green?style=flat-square" alt="Apache 2.0">
+  <img src="https://img.shields.io/badge/Code-Apache_2.0-green?style=flat-square" alt="Apache 2.0">
 </p>
 
----
+> **Unofficial.** Not affiliated with or endorsed by Supertone Inc.
+> Supertone released Supertonic 2 only as ONNX graphs, without training code. This code is an independent
+> reimplementation based on my reading of the SupertonicTTS paper
+> ([Kim et al., arXiv:2503.23108](https://arxiv.org/abs/2503.23108)) and on the structure of the released graphs, so
+> **it may not be exactly the same model or training procedure as Supertone's.**
+>
+> - **Inference:** the released weights load into these modules and reproduce the official ONNX outputs.
+> - **Training:** losses, schedules and data handling follow my understanding of the paper and are not guaranteed to
+>   reproduce Supertone's results.
+
+## Contents
+
+- [Highlights](#highlights) · [Installation](#installation) · [Quick start](#quick-start)
+- [Inference](#inference): [PyTorch or ONNX weights](#pytorch-or-onnx-weights), [options](#synthesis-options), [lower-level API](#lower-level-api)
+- [Voice cloning](#voice-cloning)
+- [Architecture](#architecture)
+- [Training](#training): [data](#0-data), [speech autoencoder](#1-speech-autoencoder), [text-to-speech](#2-text-to-speech),
+  [voice-cloning encoders](#3-voice-cloning-encoders), [evaluation](#4-evaluation), [exporting](#exporting-checkpoints)
+- [Repository layout](#repository-layout) · [License](#license) · [Citation](#citation)
 
 ## Highlights
 
-- **167× faster than real-time** on RTX 4090 (2-step inference, 44 100 Hz output)
-- **66 M parameters** — runs on CPU, GPU, and WebGPU via ONNX Runtime
-- **Multilingual** — English, Korean, Spanish, Portuguese, French (extensible)
-- **Voice cloning** — swap speaker style from a single reference utterance
-- **Flow-matching latent diffusion** with classifier-free guidance
-- **Full training pipeline** — preprocess → train autoencoder → train generator
-
----
-
-## Architecture overview
-
-```
-Text  ──► TextEncoder ──────────────────────────────┐
-                                                     ▼
-Audio ──► SpeechEncoder ──► TemporalLatentCompressor ──► VectorFieldEstimator ──► Latent
-                  │                                                                   │
-                  └──► StyleEncoder ──► DurationPredictor                             │
-                                                                                      ▼
-                                                                             SpeechDecoder ──► Waveform
-```
-
-| Component | Role |
-|---|---|
-| `SpeechEncoder` | Mel spectrogram → compressed latent `(B, 24, T)` |
-| `TemporalLatentCompressor` | `(B, 24, T)` → `(B, 144, T/6)` |
-| `TTLStyleEncoder` / `DPStyleEncoder` | Latent → fixed-size style token sequence |
-| `TTLTextEncoder` | Tokenized text → contextual text embeddings |
-| `DurationPredictor` | Predicts per-phoneme durations conditioned on style |
-| `VectorFieldEstimator` | Flow-matching velocity field (text + style → latent) |
-| `SpeechDecoder` | Compressed latent → 44 100 Hz waveform (frozen ONNX in inference) |
-
----
+- **Fast:** about 66 M parameters. The duration is predicted for the whole utterance, followed by a few flow-matching
+  steps in a compressed latent space and a convolutional vocoder at 44.1 kHz.
+- **Multilingual:** English, Korean, Spanish, Portuguese and French, from raw characters (no G2P).
+- **Two weight sources:** the official ONNX graphs, or the [PyTorch release](https://huggingface.co/fdemelo/open-supertonic2-pytorch).
+  Both load into the same PyTorch modules and give identical audio.
+- **Voice cloning:** a speech encoder plus TTL and DP style encoders compute a voice style from a few seconds
+  of any speaker. The official release ships only ten preset voices. The style JSON files work with the official
+  ONNX runtime too.
+- **Full training code:** speech autoencoder, text-to-latent model, duration predictor, and the voice-cloning encoders.
 
 ## Installation
 
 ```bash
-git clone https://github.com/your-org/supertonic-tts
-cd supertonic-tts
-pip install -e .
+git clone https://github.com/femelo/open-supertonic-tts
+cd open-supertonic-tts
+pip install -e .            # add ".[eval]" for the evaluation tools (jiwer)
 ```
 
-**Requirements:** Python ≥ 3.11, PyTorch, ONNX Runtime, `huggingface_hub`, `lightning ≥ 2.4`.
+Requires Python ≥ 3.11 and PyTorch with torchaudio. Weights are downloaded from the Hugging Face Hub on first use and
+cached (`~/.cache/huggingface`).
 
----
+## Quick start
+
+```python
+from supertonic_tts import SupertonicTTS
+
+tts = SupertonicTTS.from_pretrained(device="cuda")          # or "cpu"
+wav = tts.synthesize("Hello! This is Supertonic, running in PyTorch.", voice="F1")
+tts.save_wav(wav, "hello.wav")
+
+voice = tts.clone_voice("speaker.wav")                      # a few seconds of clean speech
+tts.save_wav(tts.synthesize("And now in your voice.", voice=voice), "cloned.wav")
+voice.save("speaker.json")                                  # reuse later: voice="speaker.json"
+```
+
+From the command line:
+
+```bash
+supertonic-tts synthesize "Hello there!" --voice F1 -o hello.wav
+supertonic-tts clone speaker.wav -o speaker.json
+supertonic-tts synthesize "Bonjour à tous !" --lang fr --voice speaker.json -o bonjour.wav
+supertonic-tts synthesize "Hello there!" --reference speaker.wav -o cloned.wav   # clone on the fly
+supertonic-tts voices                                                            # F1 … M5
+```
 
 ## Inference
 
-### Quick start — download models and synthesize speech
+### PyTorch or ONNX weights
 
 ```python
-from supertonic_tts.utils.hub import load_generator_from_hub, download_voice_style
+tts = SupertonicTTS.from_pretrained(backend="pt")     # fdemelo/open-supertonic2-pytorch (default)
+tts = SupertonicTTS.from_pretrained(backend="onnx")   # Supertone/supertonic-2, ONNX weights loaded into PyTorch
+tts = SupertonicTTS.from_pretrained("path/to/dir")    # local directory, Hub layout (pt/ or onnx/, voice_styles/)
+tts = SupertonicTTS.from_pretrained(voice_cloning=False)  # skip the speech and style encoders
+```
 
-# Download ONNX weights from Hugging Face (cached after first run)
-generator = load_generator_from_hub()          # SpeechGenerator with ONNX sub-modules
-generator.eval()
+| | `backend="pt"` | `backend="onnx"` |
+|---|---|---|
+| Default repository | [`fdemelo/open-supertonic2-pytorch`](https://huggingface.co/fdemelo/open-supertonic2-pytorch) | [`Supertone/supertonic-2`](https://huggingface.co/Supertone/supertonic-2) |
+| Text encoder, flow model, duration predictor, vocoder | `pt/*.pt` (pickled modules) | `onnx/*.onnx`, weights copied into PyTorch modules (needs `onnx`) |
+| Speech encoder and style encoders (voice cloning) | `pt/*.pt` | fetched from the PyTorch repository |
 
-# Load a bundled voice style (F1–F5, M1–M5)
-style_path = download_voice_style("F1")        # downloads from HF Hub if needed
-generator.load_style(style_path)
+Both backends produce bit-identical audio for the same seed. The `.pt` files are pickled `nn.Module`s and are loaded
+with `torch.load(..., weights_only=False)`, so only load them from sources you trust. The ONNX backend reads only
+tensors.
 
-# Synthesise
+### Synthesis options
+
+```python
+wav = tts.synthesize(
+    "¿Qué tal? Esto es una prueba.",
+    voice="M3",        # preset name, path to a voice-style JSON, or a Style object
+    lang="es",         # en, ko, es, pt, fr
+    n_steps=10,        # flow-matching steps: 2 = fastest, 10 = higher quality
+    speed=1.1,         # > 1 speaks faster
+    seed=0,            # reproducible sampling
+)                      # → mono float tensor (T,), 44.1 kHz
+```
+
+### Lower-level API
+
+`SupertonicTTS` wraps the following modules:
+
+```python
+from supertonic_tts.models.speech_generator import SpeechGenerator
+from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
-import torch
+from supertonic_tts.utils.style import Style
+from supertonic_tts.utils import hub
 
-vectorizer = TextVectorizer()
-txt_ids = vectorizer.tokenize_str("Hello, world!", lang="en").unsqueeze(0)  # (1, T)
+onnx_dir = hub.download_onnx_models()                  # or: pt_dir = hub.download_pt_models()
+gen = SpeechGenerator(); gen.load_from_onnx(str(onnx_dir)); gen.eval()   # gen.load_from_pt(str(pt_dir))
+vocoder = SpeechDecoder.load_from_onnx(str(onnx_dir / "vocoder.onnx"))  # SpeechDecoder.load(pt_dir / "vocoder.pt")
+style = Style.load(hub.download_voice_style("F2"))
 
-audio, duration = generator.predict(txt_ids, n_steps=2)   # (1, 1, N_samples)
+ids, msk = TextVectorizer().tokenize(["Lower-level API."], lang_seq="en")
+audio, duration = gen.predict(txt_ids=ids, txt_msk=msk, ttl_enc_stl_emb=style.ttl_enc,
+                              dur_prd_stl_emb=style.dur_prd, n_steps=10, speech_decoder=vocoder)
 ```
 
-### Adjusting speed and quality
+## Voice cloning
+
+Supertone did not release the components that turn a recording into a voice style. They were trained here:
+
+```
+reference audio ─► log-mel ─► speech encoder ─► latents ─┬─► TTL style encoder ─► style_ttl (50×256) ─► text-to-latent
+ (RMS-normalized,             (24 ch/frame)  (144 ch,    │
+  44.1 kHz)                                   ~14 Hz)    └─► DP style encoder ──► style_dp  (8×16)  ─► duration predictor
+```
 
 ```python
-# Slower speech
-audio, duration = generator.predict(txt_ids, speed=0.8, n_steps=2)
-
-# Higher quality (more flow-matching steps, slightly slower)
-audio, duration = generator.predict(txt_ids, n_steps=10)
+voice = tts.clone_voice("speaker.wav")        # file (any format/rate) or tensor + sample_rate
+voice = tts.clone_voice(wave, sample_rate=16000)
+voice.save("speaker.json")                    # same format as the presets in voice_styles/
 ```
 
-### Saving audio
+- **References:** about 3–10 s of clean speech from one speaker works best. Longer references are split into chunks of
+  at most 9 s, and the TTL styles of the chunks are averaged (`single_crop=True` uses only the first 9 s). The DP style
+  (speaking rate) uses the whole reference.
+- **Robustness:** the encoders were trained with references degraded by reverb, EQ, band limits, noise, codecs and
+  clipping. Old archival recordings remain a weak spot.
+- **Quality:** on held-out speakers, speaker similarity is higher than the best preset voice, with about 1 % WER. See
+  the [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch) for results and limitations.
+- **Consent:** clone a voice only with the consent of its owner. The model license forbids impersonation and
+  undisclosed synthetic speech.
 
-```python
-import torchaudio
-torchaudio.save("output.wav", audio.squeeze(0).cpu(), sample_rate=44100)
+## Architecture
+
+```
+text ─► TextVectorizer ─► TTLTextEncoder ─────────────────┐
+                    └──► DurationPredictor ◄─ style_dp     │
+                              │ duration                   ▼
+                              └────► noise ─► VectorFieldEstimator (flow matching, n steps) ◄─ style_ttl
+                                                           │ latents (144 ch, ~14 Hz)
+                                                           ▼
+                                                  SpeechDecoder (vocoder) ─► 44.1 kHz waveform
 ```
 
-### Custom voice style from a reference recording
+| Module | File in the PyTorch release | Params | Role |
+|---|---|---|---|
+| `TTLTextEncoder` | `text_encoder.pt` | 6.8 M | characters + language → text embeddings |
+| `VectorFieldEstimator` | `vector_estimator.pt` | 33.1 M | flow-matching velocity field over latents |
+| `DurationPredictor` | `duration_predictor.pt` | 0.34 M | utterance duration from text + `style_dp` |
+| `SpeechDecoder` | `vocoder.pt` | 25.3 M | latents → waveform |
+| `SpeechEncoder` | `speech-encoder.pt` | 21.9 M | log-mel → latents (voice cloning, training) |
+| `TTLStyleEncoder` | `ttl-style-encoder.pt` | 3.7 M | latents → `style_ttl` |
+| `DPStyleEncoder` | `dp-style-encoder.pt` | 0.17 M | latents → `style_dp` |
 
-```python
-import torchaudio
-from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechEncoder
-
-# Load a reference clip at 44100 Hz
-wav, sr = torchaudio.load("reference.wav")
-if sr != 44100:
-    wav = torchaudio.functional.resample(wav, sr, 44100)
-
-# Encode to latent (requires a trained / ONNX encoder)
-encoder = SpeechEncoder.load("encoder.pt")
-with torch.no_grad():
-    latent = encoder.encode(wav.unsqueeze(0))          # (1, 24, T)
-
-# Extract and save the voice style
-generator.export_voice_style(latent, "my_voice.json", source_file="reference.wav")
-
-# Use it
-generator.load_style("my_voice.json")
-audio, _ = generator.predict(txt_ids)
-```
-
-### Hub utilities
-
-```python
-from supertonic_tts.utils.hub import (
-    download_onnx_models,     # all *.onnx → returns local directory Path
-    download_voice_styles,    # all voice_styles/*.json → returns directory Path
-    download_voice_style,     # single style by name → returns file Path
-    load_generator_from_hub,  # download + instantiate SpeechGenerator in one call
-)
-
-# Private or custom repo
-generator = load_generator_from_hub(
-    repo_id="my-org/my-supertonic-fork",
-    token="hf_...",
-)
-```
-
----
+**Latent space.**
+- **Audio:** RMS-normalized to −20 dBFS, then a 228-bin log-mel with n_fft 2048 and hop 512.
+- **Speech encoder:** emits 24 channels per mel frame. `TemporalLatentCompressor` stacks 6 frames into 144-channel
+  latents.
+- **Normalization:** the text-to-latent model works on latents normalized per channel (μ ≈ 0, σ ≈ 0.25). The
+  released speech encoder emits them already normalized, and the vocoder undoes the normalization
+  (`x / 0.25 · std + mean`, Supertone's constants) before decoding.
 
 ## Training
 
-The training pipeline has two stages:
+The pipeline has four stages. Each `supertonic-*` command is also available as
+`python -m supertonic_tts.<module>` and documents its options with `--help`.
 
-1. **Autoencoder** — train `SpeechEncoder` + `SpeechDecoder` end-to-end (or fine-tune the encoder against a frozen decoder)
-2. **Generator** — train `TextToLatentWrapper` + `DurationPredictor` with the autoencoder frozen
+| Stage | Command | Trains | Output |
+|---|---|---|---|
+| 0 | `scripts/prepare_encoder_data.py`, `supertonic-preprocess`, `scripts/split_dataset.py` | – | cached audio and spectrograms, manifests |
+| 1 | `supertonic-train-autoencoder` | speech encoder + vocoder (or encoder only) | `speech-encoder.pt`, `vocoder.pt` |
+| 2 | `supertonic-train-tts --training-mode ttl` / `dp` | text-to-latent model / duration predictor | `text_encoder.pt`, `vector_estimator.pt`, `duration_predictor.pt`, style encoders |
+| 3 | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling` | voice-cloning encoders for the released Supertonic 2 | `speech-encoder.pt`, `ttl-style-encoder.pt`, `dp-style-encoder.pt` |
+| 4 | `supertonic-eval-style`, `scripts/eval_dp_style.py` | – | voice-cloning metrics |
 
-### Stage 1 — Preprocess audio datasets
+Stages 1–2 train a TTS of your own. Stage 3 trains the voice-cloning encoders around Supertone's frozen model, which is
+how the released encoders were made. All trainers use PyTorch Lightning, take `--wandb-project` for Weights & Biases
+logging, and resume with `--resume-from`.
 
-```bash
-# Single dataset (LJSpeech layout)
-supertonic-preprocess \
-    --input-dir  /data/ljspeech \
-    --output-dir /data/processed/ljspeech/44100 \
-    --language   en \
-    --sample-rate 44100 \
-    --dataset-format ljspeech \
-    --max-workers 8
+### 0. Data
 
-# Audio-only multi-speaker dataset
-supertonic-preprocess \
-    --input-dir  /data/vctk/wav48 \
-    --output-dir /data/processed/vctk/44100 \
-    --language   en \
-    --sample-rate 44100 \
-    --dataset-format audio \
-    --max-workers 8
-```
-
-The preprocessor outputs `dataset.jsonl` — one JSON object per utterance with cached normalised audio (`.pt`) and mel spectrogram (`.spec.pt`) paths.
-
-#### Bulk download and preprocess 34 public multilingual datasets
+Every trainer reads JSONL manifests with one utterance per line. Each line holds `text`, `lang`, `speaker`,
+`speaker_id` and `corpus`, the cached RMS-normalized audio (`audio_path`) and its log-mel spectrogram (`spect_path`).
 
 ```bash
-python scripts/prepare_encoder_data.py \
-    --data-dir  ~/data/encoder \
-    --max-workers 16
+# Download and preprocess the 34 public corpora used here (LibriTTS, VCTK, Hi-Fi TTS, AISHELL-3, JSUT, OpenSLR sets, …),
+# merged into <data-dir>/dataset.jsonl with global speaker ids
+python scripts/prepare_encoder_data.py --data-dir data --max-workers 16
+python scripts/prepare_encoder_data.py --data-dir data --datasets libriTTS vctk slr83   # a subset
 
-# Process a subset only
-python scripts/prepare_encoder_data.py \
-    --data-dir ~/data/encoder \
-    --datasets libriTTS vctk slr83 slr86 slr65
+# Or your own corpus (LJSpeech layout, or a folder of audio files)
+supertonic-preprocess --input-dir /data/my_corpus --output-dir data/processed/my_corpus \
+    --language en --sample-rate 44100 --dataset-format ljspeech --max-workers 8
+
+# Speaker-disjoint train / validation split per language
+python scripts/split_dataset.py data/dataset.jsonl --output-dir data --val-fraction 0.02
 ```
 
-The script downloads AISHELL-3, Att-HACK, DAPS, EARS, Hi-Fi TTS, JSUT, LibriTTS, PTDB-TUG, RAVDESS, VCTK, and 24 OpenSLR multilingual corpora, then produces a single merged `dataset.jsonl` ready for training.
+Check the licenses of the corpora you download. Several are non-commercial; the
+[model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#training-data) lists them.
 
-### Stage 2 — Train the autoencoder
+### 1. Speech autoencoder
+
+The encoder and vocoder are trained with reconstruction (mel), adversarial (multi-period and multi-resolution
+discriminators) and WavLM feature losses.
 
 ```bash
-supertonic-train-autoencoder \
-    --dataset        /data/processed/libriTTS/44100/dataset.jsonl \
-    --output-dir     ./runs/autoencoder \
-    --batch-size     16 \
-    --max-epochs     500 \
-    --gpus           1 \
-    --precision      bf16-mixed \
-    --c-mel          45.0 \
-    --c-gen          1.0 \
-    --c-dsc          1.0 \
-    --c-slm          1.0
+supertonic-train-autoencoder --dataset data/train.jsonl --val-dataset data/val.jsonl \
+    --output-dir runs/autoencoder --batch-size 16 --max-spect-length 256 \
+    --precision bf16-mixed --max-epochs 500
+
+# Encoder only, against a frozen vocoder (e.g. Supertone's):
+supertonic-train-autoencoder --dataset data/train.jsonl --output-dir runs/encoder \
+    --decoder-onnx onnx/vocoder.onnx --freeze-decoder --c-slm 0
 ```
 
-#### Fine-tune the encoder against a frozen ONNX decoder
+The best checkpoint is exported to `speech-encoder.pt` and `vocoder.pt` at the end. An encoder trained this way
+reconstructs audio well, but its latents are **not** in the space Supertone's text-to-latent model expects. For
+that, see [stage 3](#3-voice-cloning-encoders).
 
-Useful when you have a pre-trained decoder and want to train only the encoder (e.g. to add a new language or speaker domain):
+### 2. Text-to-speech
+
+The text-to-latent module (text encoder, TTL style encoder, vector field) and the duration predictor (with its DP
+style encoder) are trained separately, as in the paper. Latents are computed on the fly from the spectrograms with
+a frozen speech encoder.
 
 ```bash
-supertonic-train-autoencoder \
-    --dataset        ~/data/encoder/dataset.jsonl \
-    --output-dir     ./runs/encoder_finetune \
-    --decoder-onnx   /path/to/vocoder.onnx \
-    --freeze-decoder \
-    --c-slm          0.0 \
-    --batch-size     16 \
-    --max-epochs     300 \
-    --precision      bf16-mixed \
-    --wandb-project  supertonic-encoder
+supertonic-train-tts --training-mode ttl --dataset data/train.jsonl \
+    --encoder-path runs/autoencoder/speech-encoder.pt --decoder-path runs/autoencoder/vocoder.pt \
+    --output-dir runs/tts_ttl --batch-size 8 --max-epochs 500
+
+supertonic-train-tts --training-mode dp --dataset data/train.jsonl \
+    --encoder-path runs/autoencoder/speech-encoder.pt --output-dir runs/tts_dp
 ```
 
-#### Key training arguments
+- **TTL mode:** conditional flow matching with context-sharing batch expansion (`--lat-batch-exp-factor`),
+  classifier-free-guidance dropout, and reference crops of 0.2–9 s excluded from the loss.
+- **DP mode:** L1 loss on the utterance duration.
+- **Export:** each run exports its modules to `<output-dir>/export/`. Put both exports and the vocoder in one folder to
+  load it with `SupertonicTTS.from_dir`.
+- **Audio examples:** with `--decoder-path` and W&B enabled, examples are logged during validation.
 
-| Argument | Default | Description |
+> The released TTS weights are Supertone's. These two trainers run end to end (smoke-tested), but a full training from
+> scratch has not been validated against Supertone's quality.
+
+### 3. Voice-cloning encoders
+
+This is how the released speech encoder and style encoders were trained around Supertone's frozen model.
+
+**3a. Golden dataset.** Speech, latents and spectrograms generated by the frozen model from the ten preset voices.
+
+```bash
+supertonic-generate-golden --output-dir data/golden --pairs-per-lang 10000 --device cuda   # downloads the ONNX models
+```
+
+**3b. Speech encoder distillation.** Starting from a stage-1 encoder, these losses move its latents into Supertone's
+normalized latent space:
+
+- L1 to the golden latents;
+- STFT reconstruction of real speech through the frozen vocoder;
+- a moment prior (μ 0, σ 0.25).
+
+```bash
+supertonic-train-encoder-distill --golden data/golden/golden_dataset.jsonl --real data/train.jsonl \
+    --encoder runs/encoder/speech-encoder.pt --decoder pt/vocoder.pt \
+    --output-dir runs/encoder_distill --steps 30000 --eval-every 2000 --lambda-moment 30
+```
+
+The output is `speech-encoder-best.pt`, selected by R² to the golden latents.
+
+**3c. Style training data.** Encode the corpus with the distilled encoder, hold out evaluation speakers, select the
+training utterances, and add a channel-degraded copy of each latent.
+
+```bash
+ENC=runs/encoder_distill/speech-encoder-best.pt
+python scripts/precompute_latents.py --dataset data/dataset.jsonl --encoder $ENC \
+    --output-dir data/latents --manifest data/latents.jsonl --min-lat-frames 6
+python scripts/build_style_eval_set.py --manifest data/latents.jsonl --base-dir . --encoder $ENC \
+    --output-dir data/style_eval --external jfk=/path/to/clip.wav:en   # --external: optional out-of-domain clips
+python scripts/build_style_train_set.py --master data/latents.jsonl \
+    --exclude data/style_eval/heldout_speakers.json --output-dir data/style_train --cap 200
+python scripts/precompute_degraded_latents.py --manifest data/style_train/selected.jsonl --encoder $ENC \
+    --output-dir data/style_train/degraded --out-manifest data/style_train/latents_deg.jsonl
+```
+
+`build_style_train_set.py` keeps languages the tokenizer supports and caps each speaker at `--cap` utterances, so that
+speakers rather than hours dominate. For the TTL style encoder keep only 2–6.3 s utterances, since each is synthesized
+whole during training:
+`jq -c 'select(.duration >= 2 and .duration <= 6.3)' latents_deg.jsonl > latents_short_deg.jsonl`.
+
+**3d. Style encoders.** `supertonic-train-style` has three modes, and `supertonic-train-style-sampling` is the method
+used for the released TTL encoder:
+
+| Command | Trains | Objective |
 |---|---|---|
-| `--batch-size` | 8 | Utterances per GPU step |
-| `--max-spect-length` | — | Crop spectrograms to T frames (saves VRAM) |
-| `--segment-size` | 8192 | Minimum audio segment in samples |
-| `--decoder-onnx` | — | Load decoder weights from ONNX |
-| `--freeze-decoder` | off | Freeze decoder, train encoder only |
-| `--c-mel` | 45.0 | Mel spectrogram reconstruction loss weight |
-| `--c-gen` | 1.0 | Generator adversarial loss weight |
-| `--c-dsc` | 1.0 | Discriminator loss weight |
-| `--c-slm` | 1.0 | WavLM perceptual loss weight (set 0 to disable) |
-| `--precision` | 16-mixed | `32`, `16-mixed`, or `bf16-mixed` |
-| `--wandb-project` | — | Enable Weights & Biases logging |
-
-### Stage 3 — Train the generator (TTS)
+| `supertonic-train-style --mode distill` | TTL + DP | regress the preset voices' styles from their golden audio (a warm start; does not generalize to new voices alone) |
+| `supertonic-train-style --mode ttl` | TTL | flow-matching loss through the frozen vector field. Exploitable: the encoder learns to damp the velocity field and speech gets mumbled. Kept for reference. |
+| `supertonic-train-style --mode dp` | DP | log-L1 duration loss through the frozen duration predictor, with the style taken from another utterance of the speaker |
+| `supertonic-train-style-sampling` | TTL | **released method.** 5-step differentiable sampling through the frozen TTS and vocoder, compared with the target utterance (WavLM timbre/texture, autocorrelation pitch, x-vector cosine), plus 0.5 × flow matching and a penalty that keeps the tokens on the preset voices' manifold |
 
 ```bash
-python -m supertonic_tts.train_supertonic \
-    --dataset   /data/processed/my_tts_dataset/44100/dataset.jsonl \
-    --output-dir ./runs/generator
+# Supertone's modules in PyTorch format, with the preset voices (or convert the ONNX: scripts/extract_pt_from_onnx.py)
+huggingface-cli download fdemelo/open-supertonic2-pytorch --local-dir supertonic2
+PT=supertonic2/pt
+
+# TTL style encoder (~0.3 s/step at batch 8 on one 32 GB GPU)
+supertonic-train-style-sampling --mode ttl --pt-dir $PT \
+    --latent-dataset data/style_train/latents_short_deg.jsonl \
+    --exclude-speakers data/style_eval/heldout_speakers.json \
+    --cross-utterance --same-utterance-prob 0.3 --voice-styles-dir supertonic2/voice_styles \
+    --manifold-tau 0.88 --lambda-manifold 10 --expansion-factor 2 --lambda-sv 1.0 \
+    --batch-size 8 --learning-rate 1e-4 --lr-decay 0.99998 --max-epochs 4 \
+    --val-check-interval 4000 --checkpoint-every-n-steps 4000 --output-dir runs/style_ttl
+# then a robustness fine-tune on degraded references
+supertonic-export runs/style_ttl/checkpoints/last.ckpt runs/style_ttl/export
+supertonic-train-style-sampling ... --init-ttl runs/style_ttl/export/ttl-style-encoder.pt \
+    --ref-degrade-prob 0.5 --learning-rate 5e-5 --max-epochs 1 --output-dir runs/style_ttl_robust
+
+# DP style encoder (minutes)
+supertonic-train-style --mode dp --pt-dir $PT --latent-dataset data/style_train/latents_deg.jsonl \
+    --exclude-speakers data/style_eval/heldout_speakers.json --cross-utterance --same-utterance-prob 0.0 \
+    --ref-degrade-prob 0.5 --batch-size 64 --learning-rate 1e-4 --lr-decay 0.99998 --max-epochs 3 \
+    --output-dir runs/style_dp
 ```
 
----
+> **How the release was made.** The released TTL encoder went through these runs:
+> 1. Warm start from a `--mode distill` encoder.
+> 2. Sampling training on a 29 k-utterance subset, first without and then with the x-vector loss (`--lambda-sv`).
+> 3. Four epochs on the full 173 k short utterances.
+> 4. One epoch with degraded references.
+>
+> Choose checkpoints on held-out SIM **and** WER (stage 4), not on the training loss.
 
-## Project layout
+### 4. Evaluation
+
+```bash
+# Voice cloning on held-out speakers: speaker similarity (WavLM-SV), WER/CER (Whisper)
+supertonic-eval-style --eval-set data/style_eval/eval_manifest.jsonl --pt-dir $PT \
+    --output-dir runs/eval --system mine=encoder:runs/style_ttl/export/ttl-style-encoder.pt,runs/style_dp/dp-style-encoder.pt \
+    --system public=public
+# The same references, channel-degraded before encoding
+python scripts/reencode_eval_set.py --eval-dir data/style_eval \
+    --encoder runs/encoder_distill/speech-encoder-best.pt --output-dir data/style_eval_deg --degrade
+# Duration accuracy of DP style encoders
+python scripts/eval_dp_style.py --eval-set data/style_eval/eval_manifest.jsonl \
+    --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir $PT mine=runs/style_dp/dp-style-encoder.pt
+```
+
+`scripts/reconstruct_validation.py` writes the worst-reconstructed validation clips of an autoencoder checkpoint for
+listening.
+
+### Exporting checkpoints
+
+`supertonic-export CHECKPOINT OUTPUT_DIR` recognizes which trainer wrote a checkpoint and writes its modules under
+the release file names:
+
+| Checkpoint from | Files |
+|---|---|
+| `supertonic-train-autoencoder` | `speech-encoder.pt`, `vocoder.pt` |
+| `supertonic-train-tts` | TTL: `text_encoder.pt`, `vector_estimator.pt`, `ttl-style-encoder.pt`; DP: `duration_predictor.pt`, `dp-style-encoder.pt` |
+| `supertonic-train-style` | `ttl-style-encoder.pt` and/or `dp-style-encoder.pt` |
+| `supertonic-train-style-sampling` | `ttl-style-encoder.pt` |
+
+Other conversions:
+- `scripts/extract_pt_from_onnx.py` converts Supertone's ONNX graphs to `.pt` files.
+- `scripts/export_onnx.py` exports the speech encoder and style encoders to ONNX.
+
+## Repository layout
 
 ```
 src/supertonic_tts/
+├── pipeline.py                     # SupertonicTTS: from_pretrained, synthesize, clone_voice
+├── cli.py                          # supertonic-tts synthesize | clone | voices
+├── export.py                       # checkpoint → release .pt files
 ├── models/
-│   ├── speech_generator.py          # Top-level inference + training model
+│   ├── speech_generator.py         # SpeechGenerator: text-to-latent + duration predictor, style encoding
 │   └── modules/
-│       ├── speech_autoencoding/     # SpeechEncoder, SpeechDecoder
-│       ├── text_to_latent_encoding/ # VectorFieldEstimator, BatchExpander, …
-│       ├── duration/                # DurationPredictor
-│       └── components.py            # Shared attention / ConvNeXt blocks
-├── audio/                           # VAD, silence trimming, spectrogram cache
-├── data/dataset.py                  # UtteranceDataset, collation
-├── utils/
-│   ├── hub.py                       # HuggingFace Hub download helpers
-│   └── style.py                     # Voice style load / save
-├── preprocess.py                    # supertonic-preprocess CLI
-├── train_autoencoder.py             # supertonic-train-autoencoder CLI
-└── train_supertonic.py              # Generator training CLI
-
-assets/voice_styles/                 # Bundled voice styles (F1–F5, M1–M5)
-scripts/
-└── prepare_encoder_data.py          # Bulk dataset download + preprocess
+│       ├── speech_autoencoding/    # SpeechPreprocessor, SpeechEncoder, SpeechDecoder (vocoder)
+│       ├── text_to_latent_encoding/# TTLTextEncoder, TTLStyleEncoder, VectorFieldEstimator, BatchExpander, …
+│       ├── duration/               # DurationPredictor, DPStyleEncoder
+│       ├── text_vectorizer.py      # text normalization + character table
+│       ├── losses.py, discriminators.py, speaker_losses.py
+│       └── components.py           # ConvNeXt / attention blocks
+├── audio/                          # caching, VAD trimming (Silero), channel degradations
+├── data/                           # datasets, collation, speaker labels
+├── utils/                          # Hub downloads, voice-style JSON
+├── lightning.py                    # Lightning modules: autoencoder, TTS
+├── preprocess.py                   # supertonic-preprocess
+├── train_autoencoder.py            # stage 1
+├── train_supertonic.py             # stage 2
+├── generate_golden_dataset.py      # stage 3a
+├── train_encoder_distill.py        # stage 3b
+├── train_style_encoders.py         # stage 3d (distill / ttl / dp)
+├── train_style_encoder_sampling.py # stage 3d (released TTL method)
+└── eval_style.py                   # stage 4
+scripts/                            # data preparation, latent precomputation, evaluation, conversions
+tests/                              # pytest
 ```
-
----
-
-## Voice styles
-
-Ten bundled styles are included under `assets/voice_styles/` and mirrored on the [Hugging Face repo](https://huggingface.co/Supertone/supertonic-2/tree/main/voice_styles):
-
-| ID | Gender |
-|---|---|
-| F1 – F5 | Female |
-| M1 – M5 | Male |
-
-Style files are plain JSON containing style token embeddings for both the latent encoder and the duration predictor. You can create your own with `SpeechGenerator.export_voice_style()`.
-
----
-
-## Performance
-
-Evaluated at 2-step inference, 44 100 Hz output:
-
-| System | Short (59 chars) | Mid (152 chars) | Long (266 chars) |
-|---|---|---|---|
-| **Supertonic** (RTX 4090) | 2615 chars/s | 6548 chars/s | 12164 chars/s |
-| **Supertonic** (M4 Pro CPU) | 912 chars/s | 1048 chars/s | 1263 chars/s |
-| **Supertonic** (M4 Pro WebGPU) | 996 chars/s | 1801 chars/s | 2509 chars/s |
-| ElevenLabs Flash v2.5 (API) | 144 | 209 | 287 |
-| OpenAI TTS-1 (API) | 37 | 55 | 82 |
-| Kokoro (open) | 104 | 107 | 117 |
-
-<details>
-<summary>Real-time factor (lower is better)</summary>
-
-| System | Short | Mid | Long |
-|---|---|---|---|
-| **Supertonic** (RTX 4090) | 0.005 | 0.002 | 0.001 |
-| **Supertonic** (M4 Pro CPU) | 0.015 | 0.013 | 0.012 |
-| ElevenLabs Flash v2.5 | 0.133 | 0.077 | 0.057 |
-| OpenAI TTS-1 | 0.471 | 0.302 | 0.201 |
-| Kokoro | 0.144 | 0.124 | 0.126 |
-
-</details>
-
----
 
 ## License
 
-This project is released under the **Apache 2.0 License** — see [LICENSE](LICENSE) for details.
+- **Code:** Apache 2.0 ([LICENSE](LICENSE)). `text_vectorizer.py` adapts Supertone's MIT-licensed sample code, and
+  the Silero VAD model is MIT-licensed; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- **Weights:** none are included in this repository.
+  - The Supertonic 2 weights ([ONNX](https://huggingface.co/Supertone/supertonic-2),
+    [PyTorch](https://huggingface.co/fdemelo/open-supertonic2-pytorch)) and the voice-cloning encoders derived from
+    them are under the **BigScience OpenRAIL-M** license. Its use-based restrictions include no impersonation without
+    consent and disclosure of machine-generated speech.
+  - Some training corpora are non-commercial; see the model card.
 
-The pretrained ONNX weights hosted on Hugging Face (`Supertone/supertonic-2`) are released under the **OpenRAIL-M License**.
+## Citation
+
+This is a reimplementation of the SupertonicTTS paper. Please cite it:
+
+```bibtex
+@article{kim2025supertonictts,
+  title   = {SupertonicTTS: Towards Highly Efficient and Streamlined Text-to-Speech System},
+  author  = {Kim, Hyeongju and Yang, Jinhyeok and Yu, Yechan and others},
+  journal = {arXiv preprint arXiv:2503.23108},
+  year    = {2025}
+}
+```

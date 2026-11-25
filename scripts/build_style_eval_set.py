@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build the held-out speaker set for evaluating style encoders.
 
-Picks speakers (deterministically, by seed) from a latent manifest whose
-labels were fixed by fix_speakers_and_langs.py, and for each one a
+Picks speakers (deterministically, by seed) from a latent manifest with
+global speaker labels (prepare_encoder_data.py), and for each one a
 reference utterance (3–10 s, transcribed) and a second utterance for SIM-o.
 Groups:
 
@@ -17,17 +17,15 @@ Writes to --output-dir:
   eval_manifest.jsonl      one item per speaker / external clip
   heldout_speakers.json    speakers to exclude from style-encoder training
                            (train_style_encoders --exclude-speakers)
-  ceiling_manifest.jsonl   references with text, for fitting per-clip
-                           embeddings with train_golden_style_embeddings
   external/                processed external clips (audio, spectrogram, latent)
 
 Usage
 -----
 python scripts/build_style_eval_set.py \\
-    --manifest   /home/flavio/working/tts_datasets/precomputed_latents/latents_dataset.jsonl \\
-    --base-dir   /home/flavio/working \\
-    --encoder    /home/flavio/working/output/assets/pt/speech-encoder.pt \\
-    --output-dir /home/flavio/working/tts_datasets/style_eval \\
+    --manifest   data/latents.jsonl \\
+    --base-dir   . \\
+    --encoder    pt/speech-encoder.pt \\
+    --output-dir data/style_eval \\
     --external jfk=/path/to/jfk.wav:en --external dii=/path/to/dii.wav:kab
 """
 from __future__ import annotations
@@ -164,7 +162,7 @@ def main() -> None:
     ap.add_argument("--manifest", type=Path, required=True)
     ap.add_argument("--base-dir", type=Path, required=True, help="Root that relative paths resolve against")
     ap.add_argument("--output-dir", type=Path, required=True)
-    ap.add_argument("--encoder", default="/home/flavio/working/output/assets/pt/speech-encoder.pt",
+    ap.add_argument("--encoder", default="pt/speech-encoder.pt",
                     help="Speech encoder for external clips")
     ap.add_argument("--external", action="append", default=[], metavar="NAME=PATH:LANG")
     ap.add_argument("--seed", type=int, default=0)
@@ -201,22 +199,11 @@ def main() -> None:
         "seed": args.seed, "manifest": str(args.manifest),
     }, indent=1), encoding="utf-8")
 
-    with open(args.output_dir / "ceiling_manifest.jsonl", "w", encoding="utf-8") as f:
-        n = 0
-        for i, it in enumerate(items):
-            if it["ref"].get("text") and it["lang"] in TOKENIZER_LANGS:
-                f.write(json.dumps({
-                    "eval_id": it["id"], "text": it["ref"]["text"], "lang": it["lang"],
-                    "latent_path": it["ref"]["latent_path"], "audio_path": it["ref"]["audio_path"],
-                    "duration": it["ref"]["duration"], "speaker": it["speaker"], "speaker_id": i,
-                }, ensure_ascii=False) + "\n")
-                n += 1
-
     counts = defaultdict(int)
     for it in items:
         counts[it["group"]] += 1
-    _LOG.info("%d items %s; %d held-out speakers; %d ceiling references → %s",
-              len(items), dict(counts), len(held), n, args.output_dir)
+    _LOG.info("%d items %s; %d held-out speakers → %s",
+              len(items), dict(counts), len(held), args.output_dir)
 
 
 if __name__ == "__main__":

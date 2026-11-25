@@ -18,9 +18,7 @@ Systems (``--system NAME=SPEC``, repeatable):
 * ``encoder:TTL_PT[,DP_PT]`` — pickled style encoders (DP defaults to
   ``<pt-dir>/dp-style-encoder.pt``);
 * ``public`` — the public voice (F1–M5) closest to the reference by SIM, an
-  oracle pick that shows what the voices already shipped can do;
-* ``ceiling:CKPT,MANIFEST`` — per-item embeddings fitted directly to each
-  reference by ``train_golden_style_embeddings`` on ``ceiling_manifest.jsonl``.
+  oracle pick that shows what the voices already shipped can do.
 
 Each system writes ``<output-dir>/<name>/clips.jsonl`` (and WAVs); the
 summary covers every system directory present, so systems can be added in
@@ -29,11 +27,11 @@ later runs.
 Usage
 -----
 python -m supertonic_tts.eval_style \\
-    --eval-set /home/flavio/working/tts_datasets/style_eval/eval_manifest.jsonl \\
-    --pt-dir /home/flavio/working/output/assets/pt \\
-    --output-dir /home/flavio/working/runs/style_eval \\
+    --eval-set data/style_eval/eval_manifest.jsonl \\
+    --pt-dir pt \\
+    --output-dir runs/style_eval \\
     --system public=public \\
-    --system v1=encoder:/home/flavio/working/output/assets/pt/ttl-style-encoder-old.pt,/home/flavio/working/output/assets/pt/dp-style-encoder-old.pt
+    --system mine=encoder:runs/style_ttl/ttl-style-encoder.pt,runs/style_dp/dp-style-encoder.pt
 """
 from __future__ import annotations
 
@@ -193,35 +191,6 @@ class EncoderSystem:
         return ttl, self.dp(lat)
 
 
-class CeilingSystem:
-    """Embeddings fitted per reference by train_golden_style_embeddings."""
-
-    def __init__(self, ckpt: str, manifest: str, device: str) -> None:
-        import pathlib
-        torch.serialization.add_safe_globals([pathlib.PosixPath])
-        sd = torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"]
-        hp = torch.load(ckpt, map_location="cpu", weights_only=False).get("hyper_parameters", {})
-        ttl, dp = sd["style_ttl_emb.weight"], sd.get("style_dp_emb.weight")
-        if dp is None:
-            raise ValueError(f"{ckpt} has no style_dp_emb (train with --style-mode both)")
-        # Row order = manifest entries with text, latent_path and audio_path (StyleOptimDataset)
-        rows = [e for e in map(json.loads, open(manifest, encoding="utf-8"))
-                if e.get("text") and e.get("latent_path") and e.get("audio_path")]
-        if len(rows) != ttl.size(0):
-            raise ValueError(f"{manifest}: {len(rows)} rows vs {ttl.size(0)} embeddings in {ckpt}")
-        n_ttl, d_ttl = int(hp.get("n_style_ttl", 50)), int(hp.get("stl_dim_ttl", 256))
-        n_dp, d_dp = int(hp.get("n_style_dp", 8)), int(hp.get("stl_dim_dp", 16))
-        self.by_id = {
-            r["eval_id"]: (ttl[i].view(1, n_ttl, d_ttl).float().to(device),
-                           dp[i].view(1, n_dp, d_dp).float().to(device))
-            for i, r in enumerate(rows)
-        }
-        self.desc = f"ceiling ckpt={ckpt}"
-
-    def style(self, item: dict) -> tuple[torch.Tensor, torch.Tensor] | None:
-        return self.by_id.get(item["id"])
-
-
 class PublicNearestSystem:
     """Public voice with the highest SIM to the reference (oracle choice)."""
 
@@ -262,9 +231,6 @@ def make_system(spec: str, pt_dir: Path, styles_dir: str, device: str):
         paths = arg.split(",")
         dp = paths[1] if len(paths) > 1 else str(pt_dir / "dp-style-encoder.pt")
         return EncoderSystem(paths[0], dp, device)
-    if kind == "ceiling":
-        ckpt, manifest = arg.split(",")
-        return CeilingSystem(ckpt, manifest, device)
     raise ValueError(f"unknown system spec {spec!r}")
 
 
@@ -463,7 +429,8 @@ def main() -> None:
     ap.add_argument("--pt-dir", type=Path, required=True, help="Frozen TTS modules (text_encoder.pt, …)")
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument("--system", action="append", default=[], metavar="NAME=SPEC")
-    ap.add_argument("--voice-styles-dir", default="/home/flavio/working/output/assets/voice_styles")
+    ap.add_argument("--voice-styles-dir", default=None,
+                    help="Preset voices (default: download from Supertone/supertonic-2)")
     ap.add_argument("--n-steps", type=int, default=10)
     ap.add_argument("--limit-items", type=int, default=None)
     ap.add_argument("--no-audio", action="store_true", help="Do not keep synthesized WAVs")
@@ -471,6 +438,8 @@ def main() -> None:
     ap.add_argument("--asr-model", default="openai/whisper-large-v3-turbo")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
+    from supertonic_tts.utils import hub
+    styles_dir = str(args.voice_styles_dir or hub.download_voice_styles())
     logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
 
     items = load_eval_set(args.eval_set, args.limit_items)
@@ -486,7 +455,7 @@ def main() -> None:
         synth = Synthesizer(args.pt_dir, args.device, args.n_steps)
         for spec in args.system:
             name, _, s = spec.partition("=")
-            system = make_system(s, args.pt_dir, args.voice_styles_dir, args.device)
+            system = make_system(s, args.pt_dir, styles_dir, args.device)
             if isinstance(system, PublicNearestSystem):
                 system.prepare(synth, sv, ref_emb)
             _LOGGER.info("=== %s: %s", name, system.desc)

@@ -1397,7 +1397,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "ttl mode: feed a second latent from the same speaker into TTLStyleEncoder "
             "instead of a crop from the primary latent, allowing the VFE to use all frames "
-            "(speakers are matched on corpus + speaker; see scripts/fix_speakers_and_langs.py)"
+            "(speakers are matched on corpus + speaker; see supertonic_tts.data.speakers)"
         ),
     )
     td.add_argument(
@@ -1782,15 +1782,15 @@ def main() -> None:
     if args.mode == "distill":
         assert isinstance(model, StyleEncoderModel)
         model.save(
-            str(args.output_dir / "ttl_style_encoder.pt"),
-            str(args.output_dir / "dp_style_encoder.pt"),
+            str(args.output_dir / "ttl-style-encoder.pt"),
+            str(args.output_dir / "dp-style-encoder.pt"),
         )
     elif args.mode == "ttl":
         assert isinstance(model, StyleEncoderTTLModel)
-        model.save(str(args.output_dir / "ttl_style_encoder.pt"))
+        model.save(str(args.output_dir / "ttl-style-encoder.pt"))
     else:  # dp
         assert isinstance(model, StyleEncoderDPModel)
-        model.save(str(args.output_dir / "dp_style_encoder.pt"))
+        model.save(str(args.output_dir / "dp-style-encoder.pt"))
 
 
 if __name__ == "__main__":

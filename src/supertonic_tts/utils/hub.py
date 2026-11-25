@@ -1,158 +1,149 @@
-"""Utilities for downloading Supertonic models from the Hugging Face Hub."""
+"""Download Supertonic 2 weights and assets from the Hugging Face Hub.
+
+Two repositories are used:
+
+* ``Supertone/supertonic-2`` — the official release: ONNX graphs of the text
+  encoder, vector field estimator, duration predictor and vocoder, the ten
+  preset voices and the character table (``onnx/unicode_indexer.json``).
+* ``fdemelo/open-supertonic2-pytorch`` — the same modules as PyTorch files,
+  plus the speech encoder and the TTL / DP style encoders needed to clone
+  voices (``pt/*.pt``).
+
+Files are cached in the standard Hugging Face cache, so repeated calls are
+instant.  For the high-level API see :class:`supertonic_tts.SupertonicTTS`.
+"""
 from __future__ import annotations
 
 from pathlib import Path
 
 from huggingface_hub import hf_hub_download, snapshot_download
 
-REPO_ID = "Supertone/supertonic-2"
+SUPERTONE_REPO = "Supertone/supertonic-2"
+PT_REPO = "fdemelo/open-supertonic2-pytorch"
 VOICE_STYLES_DIR = "voice_styles"
+REPO_ID = SUPERTONE_REPO  # backwards compatibility
 
-# ONNX filenames expected by each load_from_onnx method
+# Files expected by the ``load_from_onnx`` / ``load_from_pt`` methods
 ONNX_FILES = [
     "duration_predictor.onnx",
     "text_encoder.onnx",
     "vector_estimator.onnx",
     "vocoder.onnx",
 ]
+PT_FILES = [
+    "duration_predictor.pt",
+    "text_encoder.pt",
+    "vector_estimator.pt",
+    "vocoder.pt",
+]
+VOICE_CLONING_PT_FILES = [
+    "speech-encoder.pt",
+    "ttl-style-encoder.pt",
+    "dp-style-encoder.pt",
+]
 
 
 def download_onnx_models(
-    repo_id: str = REPO_ID,
+    repo_id: str = SUPERTONE_REPO,
     revision: str | None = None,
     token: str | None = None,
 ) -> Path:
-    """Download ONNX inference models from the Hub and return the local directory.
+    """Download the official ONNX models; returns the directory holding the ``.onnx`` files.
 
-    Files are stored in the standard Hugging Face cache
-    (``$HF_HOME/hub`` or ``~/.cache/huggingface/hub``) so repeated calls are
-    instant — the hub client skips files that are already cached.
-
-    Parameters
-    ----------
-    repo_id:
-        Hugging Face repository ID (default: ``Supertone/supertonic-2``).
-    revision:
-        Git revision (branch, tag, or commit SHA).  ``None`` uses the default
-        branch (usually ``main``).
-    token:
-        Hugging Face access token.  Only needed for private repositories.
-
-    Returns
-    -------
-    Path
-        Local path to the directory containing the downloaded ONNX files.
-        Pass this as ``onnx_dir`` to ``SpeechGenerator.load_from_onnx``.
+    Pass it as ``onnx_dir`` to ``SpeechGenerator.load_from_onnx`` (and
+    ``<dir>/vocoder.onnx`` to ``SpeechDecoder.load_from_onnx``).
     """
-    local_dir = snapshot_download(
-        repo_id=repo_id,
-        revision=revision,
-        token=token,
-        allow_patterns=["*.onnx"],
-    )
-    return Path(local_dir)
+    root = Path(snapshot_download(repo_id=repo_id, revision=revision, token=token,
+                                  allow_patterns=["onnx/*"]))
+    return root / "onnx"
+
+
+def download_pt_models(
+    repo_id: str = PT_REPO,
+    revision: str | None = None,
+    token: str | None = None,
+    voice_cloning: bool = True,
+) -> Path:
+    """Download the PyTorch modules; returns the directory holding the ``.pt`` files.
+
+    Pass it as ``pt_dir`` to ``SpeechGenerator.load_from_pt``.  With
+    ``voice_cloning=False`` only the four inference modules are fetched.
+    """
+    files = PT_FILES + (VOICE_CLONING_PT_FILES if voice_cloning else [])
+    root = Path(snapshot_download(repo_id=repo_id, revision=revision, token=token,
+                                  allow_patterns=[f"pt/{f}" for f in files]))
+    return root / "pt"
+
+
+def download_voice_cloning_models(
+    repo_id: str = PT_REPO,
+    revision: str | None = None,
+    token: str | None = None,
+) -> Path:
+    """Download only the speech encoder and style encoders; returns their directory."""
+    root = Path(snapshot_download(repo_id=repo_id, revision=revision, token=token,
+                                  allow_patterns=[f"pt/{f}" for f in VOICE_CLONING_PT_FILES]))
+    return root / "pt"
+
+
+def download_unicode_indexer(
+    repo_id: str = SUPERTONE_REPO,
+    revision: str | None = None,
+    token: str | None = None,
+) -> Path:
+    """Download Supertone's character table (``unicode_indexer.json``)."""
+    return Path(hf_hub_download(repo_id=repo_id, filename="onnx/unicode_indexer.json",
+                                revision=revision, token=token))
 
 
 def download_voice_styles(
-    repo_id: str = REPO_ID,
+    repo_id: str = SUPERTONE_REPO,
     revision: str | None = None,
     token: str | None = None,
 ) -> Path:
-    """Download all voice style files from the Hub and return the local directory.
-
-    Voice styles are stored under ``voice_styles/`` in the repository and are
-    JSON files loadable by ``Style.load``.  Files already in the cache are not
-    re-downloaded.
-
-    Parameters
-    ----------
-    repo_id:
-        Hugging Face repository ID (default: ``Supertone/supertonic-2``).
-    revision:
-        Git revision.  ``None`` uses the default branch.
-    token:
-        Hugging Face access token for private repositories.
-
-    Returns
-    -------
-    Path
-        Local path to the ``voice_styles/`` directory inside the cached
-        snapshot.  Pass individual ``.json`` files inside it to
-        ``Style.load`` or ``SpeechGenerator.load_style``.
-    """
-    local_dir = snapshot_download(
-        repo_id=repo_id,
-        revision=revision,
-        token=token,
-        allow_patterns=[f"{VOICE_STYLES_DIR}/*.json"],
-    )
-    return Path(local_dir) / VOICE_STYLES_DIR
+    """Download the preset voices (``F1``–``F5``, ``M1``–``M5``); returns their directory."""
+    root = Path(snapshot_download(repo_id=repo_id, revision=revision, token=token,
+                                  allow_patterns=[f"{VOICE_STYLES_DIR}/*.json"]))
+    return root / VOICE_STYLES_DIR
 
 
 def download_voice_style(
     style_name: str,
-    repo_id: str = REPO_ID,
+    repo_id: str = SUPERTONE_REPO,
     revision: str | None = None,
     token: str | None = None,
 ) -> Path:
-    """Download a single voice style file and return its local path.
-
-    Parameters
-    ----------
-    style_name:
-        Filename of the style (with or without the ``.json`` extension),
-        e.g. ``"en_female_1"`` or ``"en_female_1.json"``.
-    repo_id:
-        Hugging Face repository ID.
-    revision:
-        Git revision.  ``None`` uses the default branch.
-    token:
-        Hugging Face access token for private repositories.
-
-    Returns
-    -------
-    Path
-        Local path to the cached style JSON file.  Pass directly to
-        ``Style.load`` or ``SpeechGenerator.load_style``.
-    """
+    """Download one preset voice (``"F1"`` or ``"F1.json"``) and return its local path."""
     if not style_name.endswith(".json"):
         style_name = f"{style_name}.json"
-    local_path = hf_hub_download(
-        repo_id=repo_id,
-        filename=f"{VOICE_STYLES_DIR}/{style_name}",
-        revision=revision,
-        token=token,
-    )
-    return Path(local_path)
+    return Path(hf_hub_download(repo_id=repo_id, filename=f"{VOICE_STYLES_DIR}/{style_name}",
+                                revision=revision, token=token))
 
 
 def load_generator_from_hub(
-    repo_id: str = REPO_ID,
+    repo_id: str | None = None,
     revision: str | None = None,
     token: str | None = None,
     training: bool = False,
-) -> "SpeechGenerator":  # noqa: F821  (avoid circular import at module level); # type: ignore
-    """Download ONNX models and return a ready-to-use ``SpeechGenerator``.
+    backend: str = "onnx",
+) -> "SpeechGenerator":  # noqa: F821
+    """Return a ``SpeechGenerator`` (text encoder, flow model, duration predictor).
 
-    Parameters
-    ----------
-    repo_id:
-        Hugging Face repository ID.
-    revision:
-        Git revision.  ``None`` uses the default branch.
-    token:
-        Hugging Face access token for private repositories.
-    training:
-        If ``True``, keep sub-modules in training mode after loading.
-
-    Returns
-    -------
-    SpeechGenerator
-        Model with weights loaded from the cached ONNX files.
+    ``backend="onnx"`` reads the official ONNX graphs (default repo
+    ``Supertone/supertonic-2``); ``backend="pt"`` reads the PyTorch files
+    (default repo ``fdemelo/open-supertonic2-pytorch``), including the style
+    encoders.  The vocoder is not part of ``SpeechGenerator``: use
+    :meth:`supertonic_tts.SupertonicTTS.from_pretrained` for a complete pipeline.
     """
     from supertonic_tts.models.speech_generator import SpeechGenerator
 
-    onnx_dir = download_onnx_models(repo_id=repo_id, revision=revision, token=token)
     generator = SpeechGenerator()
-    generator.load_from_onnx(str(onnx_dir), training=training)
+    if backend == "onnx":
+        generator.load_from_onnx(str(download_onnx_models(repo_id or SUPERTONE_REPO, revision, token)),
+                                 training=training)
+    elif backend == "pt":
+        generator.load_from_pt(str(download_pt_models(repo_id or PT_REPO, revision, token)),
+                               training=training)
+    else:
+        raise ValueError(f"backend must be 'onnx' or 'pt', got {backend!r}")
     return generator

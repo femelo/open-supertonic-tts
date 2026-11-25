@@ -227,7 +227,9 @@ class SupertonicModel(lightning.LightningModule):
         txt_ids = batch.token_sequence
         txt_msk = batch.token_seq_mask
         y_lat = batch.latent_sequence
-        y_dur = batch.latent_seq_length / self._hp.dec_sample_rate  # type: ignore
+        # Utterance duration in seconds: latent_seq_length counts spectrogram
+        # frames of dec_base_chunk_size (= hop) samples
+        y_dur = batch.latent_seq_length * self._hp.dec_base_chunk_size / self._hp.dec_sample_rate  # type: ignore
 
         with torch.autocast(self.device.type, enabled=False):
             if self._training_mode == "ttl":
@@ -252,38 +254,51 @@ class SupertonicModel(lightning.LightningModule):
 
         return loss_duration, loss_matching
 
+    def set_example_decoder(self: SupertonicModel, decoder_path: str | None) -> None:
+        """Vocoder used only to log audio examples (not a registered submodule,
+        so it is neither trained nor stored in checkpoints)."""
+        self.__dict__["_example_decoder_path"] = decoder_path
+        self.__dict__["_example_decoder"] = None
+
     def generate_audio_examples(
-        self: SupertonicModel, batch: Batch, stage: str = "test"
+        self: SupertonicModel, batch: Batch, stage: str = "test", n_examples: int = 4
     ) -> None:
-        if self.logger is not None and isinstance(self.logger, WandbLogger):
-            # Generate audio examples
-            txt_ids = batch.token_sequence
-            txt_msk = batch.token_seq_mask
-            batch_test_audio = self.predict(
-                txt_ids,  # type: ignore
-                txt_msk=txt_msk,
-            ).detach()
+        """Log synthesized examples to W&B (TTL mode, with --decoder-path).
 
-            # Log audio to WandB
-            items = []
-            for idx, audio in enumerate(batch_test_audio):
-                # Scale to make louder in [-1, 1]
-                audio = audio * (1.0 / max(0.01, abs(audio.max())))
-                items.append(
-                    wandb.Audio(
-                        audio.cpu().numpy().squeeze(),
-                        sample_rate=self._hp.sample_rate,
-                        caption=f"{stage}-{idx:06d}",
-                    )
-                )
-
-            self.logger.experiment.log({f"{stage}_audio": items}, step=self.global_step)
+        Each example is generated from its own text, with the style of its own
+        latent and its ground-truth duration.
+        """
+        path = self.__dict__.get("_example_decoder_path")
+        if (path is None or self._training_mode != "ttl"
+                or not isinstance(self.logger, WandbLogger)):
+            return
+        if self.__dict__.get("_example_decoder") is None:
+            self.__dict__["_example_decoder"] = SpeechDecoder.load(path).to(self.device).eval()
+        decoder = self.__dict__["_example_decoder"]
+        g = self.generator
+        n = min(n_examples, batch.token_sequence.size(0))
+        with torch.no_grad(), torch.autocast(self.device.type, enabled=False):
+            lat, lat_msk = g.lat_compressor(batch.latent_sequence[:n].float())
+            stl = g._encode_ttl_style(lat, lat_msk)
+            lat_hat = g.lat_encoder.predict(
+                txt_ids=batch.token_sequence[:n], stl_emb=stl,
+                txt_msk=batch.token_seq_mask[:n], lat_msk=lat_msk, n_steps=10,
+            )
+            audio = decoder.decode(lat_hat).float()
+        items = []
+        for idx in range(n):
+            n_samples = int(lat_msk[idx].sum().item()) * g.compression_factor * g.base_chunk_size
+            a = audio[idx, :n_samples]
+            a = a / a.abs().max().clamp(min=0.01)
+            items.append(wandb.Audio(a.cpu().numpy(), sample_rate=self._hp.sample_rate,
+                                     caption=f"{stage}-{idx:06d}"))
+        self.logger.experiment.log({f"{stage}_audio": items}, step=self.global_step)
 
     def training_step(self: SupertonicModel, batch: Batch) -> None:
         optimizer: LightningOptimizer = self.optimizers()  # type: ignore
         loss_duration, loss_matching = self(batch)
-        self.manual_backward(loss_duration)
-        self.manual_backward(loss_matching)
+        # Only the active mode's loss has a graph (the other is a constant zero)
+        self.manual_backward(loss_matching if self._training_mode == "ttl" else loss_duration)
         optimizer.step()
         optimizer.zero_grad()
 

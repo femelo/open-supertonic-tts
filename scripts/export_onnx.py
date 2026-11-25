@@ -8,8 +8,8 @@ Exports the three modules that were trained locally:
 Usage
 -----
 python scripts/export_onnx.py \\
-    --pt-dir   assets/pt \\
-    --onnx-dir assets/onnx
+    --pt-dir   pt \\
+    --onnx-dir onnx
 """
 from __future__ import annotations
 
@@ -50,13 +50,13 @@ def main() -> None:
     parser.add_argument(
         "--pt-dir",
         type=Path,
-        default=Path("assets/pt"),
+        default=Path("pt"),
         help="Directory containing .pt files",
     )
     parser.add_argument(
         "--onnx-dir",
         type=Path,
-        default=Path("assets/onnx"),
+        default=Path("onnx"),
         help="Output directory for .onnx files",
     )
     parser.add_argument(

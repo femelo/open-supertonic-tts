@@ -1,3 +1,5 @@
+# Text normalization adapted from Supertone's Supertonic sample code (MIT License,
+# Copyright (c) 2025 Supertone Inc.) — see THIRD_PARTY_NOTICES.md.
 from __future__ import annotations
 import json
 import re
@@ -9,26 +11,38 @@ import torch.nn as nn
 from supertonic_tts.models.modules.helpers import length_to_mask
 
 
+def _default_indexer_path() -> Path:
+    import os
+
+    candidates = []
+    if os.environ.get("SUPERTONIC_ASSETS"):
+        candidates.append(Path(os.environ["SUPERTONIC_ASSETS"]) / "unicode_indexer.json")
+    # src/supertonic_tts/models/modules/text_vectorizer.py → repository root
+    root = Path(__file__).resolve().parents[4]
+    candidates += [root / "assets" / "onnx" / "unicode_indexer.json",
+                   root / "assets" / "unicode_indexer.json"]
+    for c in candidates:
+        if c.exists():
+            return c
+    from supertonic_tts.utils.hub import download_unicode_indexer
+    return download_unicode_indexer()
+
+
 class TextVectorizer:
     AVAILABLE_LANGS = ["en", "ko", "es", "pt", "fr"]
 
     def __init__(self: TextVectorizer, indexer_path: str | Path | None = None):
-        if indexer_path is None:
-            # Try to locate the default asset
-            # src/supertonic_tts/models/modules/text_vectorizer.py -> ... -> assets/onnx/unicode_indexer.json
-            current_file = Path(__file__)
-            # 0: modules, 1: models, 2: supertonic_tts, 3: src, 4: root
-            project_root = current_file.parents[4]
-            indexer_path = project_root / "assets" / "onnx" / "unicode_indexer.json"
+        """``indexer_path``: Supertone's ``unicode_indexer.json`` (character → token id).
 
-        self.indexer_path = Path(indexer_path)
-        if self.indexer_path.exists():
-            with open(self.indexer_path, "r") as f:
-                self.indexer = json.load(f)
-        else:
-            # Fallback to a basic range if file not found (e.g. testing)
-            print(f"Warning: Indexer not found at {self.indexer_path}")
-            self.indexer = list(range(10000))  # Dummy fallback
+        When omitted, the file is looked up in ``$SUPERTONIC_ASSETS`` and in the
+        repository's ``assets/onnx/``; otherwise it is downloaded from the Hugging
+        Face Hub (cached).
+        """
+        self.indexer_path = Path(indexer_path) if indexer_path is not None else _default_indexer_path()
+        if not self.indexer_path.exists():
+            raise FileNotFoundError(f"unicode_indexer.json not found: {self.indexer_path}")
+        with open(self.indexer_path, "r") as f:
+            self.indexer = json.load(f)
 
     def _preprocess_text(self: TextVectorizer, text: str, lang: str) -> str:
         # TODO: Need advanced normalizer for better performance

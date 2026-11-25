@@ -603,8 +603,8 @@ def main() -> None:
         _LOGGER.info("Loading best checkpoint: %s", best_ckpt)
         model = SpeechAutoencoderModel.load_from_checkpoint(best_ckpt)
 
-    encoder_path = str(args.output_dir / "encoder.pt")
-    decoder_path = str(args.output_dir / "decoder.pt")
+    encoder_path = str(args.output_dir / "speech-encoder.pt")
+    decoder_path = str(args.output_dir / "vocoder.pt")
     model.save(encoder_path, decoder_path)
     _LOGGER.info("Saved encoder → %s", encoder_path)
     _LOGGER.info("Saved decoder → %s", decoder_path)

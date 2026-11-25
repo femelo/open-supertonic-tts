@@ -12,7 +12,7 @@ Usage
 -----
 python scripts/precompute_latents.py \\
     --dataset     /data/train/dataset.jsonl \\
-    --encoder     assets/pt/speech-encoder.pt \\
+    --encoder     pt/speech-encoder.pt \\
     --output-dir  /data/train/latents/ \\
     --manifest    /data/train/latents_dataset.jsonl
 """

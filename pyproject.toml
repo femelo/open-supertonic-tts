@@ -3,25 +3,50 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "supertonic-tts"
+name = "open-supertonic-tts"
 version = "1.0.0rc0"
+description = "Open PyTorch reimplementation of SupertonicTTS (Supertonic 2) with training code and voice cloning"
+readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
     "torch",
     "torchaudio",
-    "lightning>=2.4",
-    "librosa",
     "numpy",
-    "scipy",
-    "transformers",
     "huggingface_hub",
+    "onnx",            # loading the official ONNX weights into PyTorch
+    "onnxruntime",     # Silero VAD (preprocessing)
+    "lightning>=2.4",
+    "transformers",    # WavLM / x-vector losses
+    "librosa",
+    "soundfile",       # torchaudio audio I/O backend
+    "tqdm",
+    "rich",
     "wandb",
-    "onnx",
 ]
 
+[project.optional-dependencies]
+eval = ["jiwer"]   # WER/CER in supertonic_tts.eval_style (also needs transformers Whisper)
+
+[project.urls]
+Repository = "https://github.com/femelo/open-supertonic-tts"
+Weights = "https://huggingface.co/fdemelo/open-supertonic2-pytorch"
+Paper = "https://arxiv.org/abs/2503.23108"
+
 [project.scripts]
+supertonic-tts = "supertonic_tts.cli:main"
 supertonic-preprocess = "supertonic_tts.preprocess:main"
 supertonic-train-autoencoder = "supertonic_tts.train_autoencoder:main"
+supertonic-train-tts = "supertonic_tts.train_supertonic:main"
+supertonic-generate-golden = "supertonic_tts.generate_golden_dataset:main"
+supertonic-train-encoder-distill = "supertonic_tts.train_encoder_distill:main"
+supertonic-train-style = "supertonic_tts.train_style_encoders:main"
+supertonic-train-style-sampling = "supertonic_tts.train_style_encoder_sampling:main"
+supertonic-export = "supertonic_tts.export:main"
+supertonic-eval-style = "supertonic_tts.eval_style:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+supertonic_tts = ["audio/model/*.onnx"]

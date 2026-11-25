@@ -24,8 +24,8 @@ Usage
 python -m supertonic_tts.train_encoder_distill \\
     --golden tts_datasets/golden/golden_dataset.jsonl \\
     --real tts_datasets/style_train/style_train.jsonl \\
-    --encoder output/assets/pt/speech-encoder.pt \\
-    --decoder output/assets/pt/vocoder.pt \\
+    --encoder pt/speech-encoder.pt \\
+    --decoder pt/vocoder.pt \\
     --output-dir runs/encoder_distill
 """
 from __future__ import annotations

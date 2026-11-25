@@ -1,19 +1,19 @@
-"""Training script for SupertonicModel (text-to-latent + duration predictor).
+"""Train the Supertonic TTS: text-to-latent module or duration predictor.
 
-Requires a pre-trained SpeechEncoder to encode mel spectrograms into latent
-sequences on-the-fly during data loading.  Train the speech autoencoder first
-(train_autoencoder.py) and pass the exported ``encoder.pt`` via
-``--encoder-path``.
+The two parts are trained separately (``--training-mode ttl`` / ``dp``), as
+in the paper.  Latents are computed on the fly from the cached spectrograms
+with a frozen speech encoder (``--encoder-path``): train the speech
+autoencoder first (``supertonic-train-autoencoder``), or use the released
+``speech-encoder.pt`` to stay in Supertone's latent space.
 
-Usage example
--------------
-python -m supertonic_tts.train_supertonic \
-    --dataset /path/to/dataset.jsonl \
-    --encoder-path /path/to/encoder.pt \
-    --output-dir ./runs/supertonic \
-    --max-epochs 500 \
-    --batch-size 8 \
-    --gpus 1
+At the end the trained modules are exported to ``<output-dir>/export/`` in the
+layout ``SpeechGenerator.load_from_pt`` reads (TTL: text_encoder.pt,
+vector_estimator.pt, ttl-style-encoder.pt; DP: duration_predictor.pt,
+dp-style-encoder.pt).
+
+    supertonic-train-tts --training-mode ttl \
+        --dataset data/train.jsonl --encoder-path pt/speech-encoder.pt \
+        --decoder-path pt/vocoder.pt --output-dir runs/tts_ttl
 """
 from __future__ import annotations
 
@@ -53,6 +53,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         required=True,
         metavar="PATH",
         help="Path to a pre-trained SpeechEncoder (.pt) used to encode latents on-the-fly",
+    )
+    data.add_argument(
+        "--decoder-path",
+        default=None,
+        metavar="PATH",
+        help="Vocoder (.pt) used only to log audio examples to W&B in ttl mode",
     )
     data.add_argument(
         "--validation-split",
@@ -181,6 +187,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # ----------------------------------------------------------- trainer
     tr = parser.add_argument_group("trainer")
     tr.add_argument("--max-epochs", type=int, default=500)
+    tr.add_argument("--max-steps", type=int, default=-1, help="Stop after this many steps (-1: no limit)")
     tr.add_argument(
         "--gpus",
         type=int,
@@ -303,12 +310,14 @@ def main() -> None:
         training_mode=args.training_mode,
         sample_rate=args.sample_rate,
     )
+    model.set_example_decoder(args.decoder_path)
 
     # --------------------------------------------------------------- callbacks
+    monitor = "loss_matching" if args.training_mode == "ttl" else "loss_duration"
     checkpoint_callback = ModelCheckpoint(
         dirpath=args.output_dir / "checkpoints",
-        filename="supertonic-{epoch:04d}-{loss_matching:.4f}",
-        monitor="loss_matching",
+        filename=f"supertonic-{args.training_mode}-{{epoch:04d}}-{{{monitor}:.4f}}",
+        monitor=monitor,
         mode="min",
         save_top_k=3,
         save_last=True,
@@ -333,6 +342,7 @@ def main() -> None:
 
     trainer = lightning.Trainer(
         max_epochs=args.max_epochs,
+        max_steps=args.max_steps,
         accelerator=accelerator,
         devices=devices,
         precision=args.precision,
@@ -350,6 +360,14 @@ def main() -> None:
         datamodule=data_module,
         ckpt_path=str(args.resume_from) if args.resume_from else None,
     )
+
+    # ---------------------------------------------------------------- export
+    from supertonic_tts.export import export_checkpoint
+
+    ckpt = checkpoint_callback.best_model_path or checkpoint_callback.last_model_path
+    if ckpt:
+        for p in export_checkpoint(ckpt, args.output_dir / "export"):
+            _LOGGER.info("Exported %s", p)
 
 
 if __name__ == "__main__":

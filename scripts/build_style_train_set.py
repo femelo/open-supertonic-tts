@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Select the training utterances for style-encoder training.
 
-From the master manifest (labels fixed by fix_speakers_and_langs.py) keep
+From the master manifest (written by prepare_encoder_data.py, with global
+speaker ids) keep
 utterances with text in a language the tokenizer supports (others would be
 wrapped in language tags the frozen TTS never saw), drop the held-out
 evaluation speakers, and sample at
@@ -19,9 +20,9 @@ normalization):
 Usage
 -----
 python scripts/build_style_train_set.py \\
-    --master  /home/flavio/working/tts_datasets/dataset.jsonl \\
-    --exclude /home/flavio/working/tts_datasets/style_eval/heldout_speakers.json \\
-    --output-dir /home/flavio/working/tts_datasets/style_train --cap 200
+    --master  data/dataset.jsonl \\
+    --exclude data/style_eval/heldout_speakers.json \\
+    --output-dir data/style_train --cap 200
 """
 from __future__ import annotations
 

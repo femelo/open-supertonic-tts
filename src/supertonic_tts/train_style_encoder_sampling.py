@@ -13,15 +13,15 @@ lowers the L1 loss and produces mumbled speech (see train_style_encoders
    (also through the vocoder) in WavLM space — layer-3 timbre and layer-6
    texture, windowed over voiced frames — plus an autocorrelation pitch loss,
    the losses that keep per-clip fitted styles intelligible
-   (train_golden_style_embeddings);
+   (supertonic_tts.models.modules.speaker_losses);
 4. the flow-matching loss is kept as a secondary term.
 
 Usage
 -----
 python -m supertonic_tts.train_style_encoder_sampling \\
-    --pt-dir output/assets/pt --latent-dataset <manifest of 2–6 s utterances> \\
+    --pt-dir pt --latent-dataset <manifest of 2–6 s utterances> \\
     --exclude-speakers tts_datasets/style_eval/heldout_speakers.json \\
-    --cross-utterance --voice-styles-dir output/assets/voice_styles \\
+    --cross-utterance --voice-styles-dir voice_styles \\
     --output-dir runs/style_ttl_sampling
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ from transformers import AutoModel, UniSpeechSatForXVector
 
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
 from supertonic_tts.models.modules.text_to_latent_encoding.reference_crop import seconds_to_latent_frames
-from supertonic_tts.train_golden_style_embeddings import (
+from supertonic_tts.models.modules.speaker_losses import (
     _autocorrelation_pitch_loss,
     _wavlm_speaker_loss,
 )
@@ -258,7 +258,7 @@ def main() -> None:
                 ckpt_path=str(args.resume_from) if args.resume_from else None)
     if best_ckpt.best_model_path:
         model = StyleEncoderSamplingModel.load_from_checkpoint(best_ckpt.best_model_path)
-    model.save(str(Path(args.output_dir) / "ttl_style_encoder.pt"))
+    model.save(str(Path(args.output_dir) / "ttl-style-encoder.pt"))
 
 
 if __name__ == "__main__":

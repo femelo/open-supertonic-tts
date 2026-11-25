@@ -8,8 +8,8 @@ vocoder uses as input — exactly what the encoder should learn to reproduce.
 Usage
 -----
 python -m supertonic_tts.generate_golden_dataset \
-    --onnx-dir assets/onnx \
-    --styles-dir assets/voice_styles \
+    --onnx-dir onnx \
+    --styles-dir voice_styles \
     --output-dir /data/golden_dataset \
     --pairs-per-lang 300 \
     --n-steps 10
@@ -25,6 +25,8 @@ from pathlib import Path
 
 import torch
 import torchaudio
+
+from supertonic_tts.utils import hub
 
 logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
 _LOGGER = logging.getLogger("supertonic_tts.generate_golden")
@@ -543,7 +545,7 @@ def generate_golden_dataset(
     results: dict[str, dict] = {}
     failed = 0
 
-    with ThreadPoolExecutor(max_workers=num_workers) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, num_workers)) as pool:
         futures = {
             pool.submit(
                 _generate_one,
@@ -593,8 +595,10 @@ def main() -> None:
         description="Generate golden (audio, spectrogram, latent) pairs for distillation training",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--onnx-dir", type=Path, default=Path("assets/onnx"))
-    parser.add_argument("--styles-dir", type=Path, default=Path("assets/voice_styles"))
+    parser.add_argument("--onnx-dir", type=Path, default=None,
+                        help="Official ONNX models (default: download Supertone/supertonic-2)")
+    parser.add_argument("--styles-dir", type=Path, default=None,
+                        help="Preset voice styles (default: download from Supertone/supertonic-2)")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--pairs-per-lang", type=int, default=300)
     parser.add_argument("--n-steps", type=int, default=10)
@@ -610,8 +614,8 @@ def main() -> None:
     args = parser.parse_args()
 
     generate_golden_dataset(
-        onnx_dir=args.onnx_dir,
-        styles_dir=args.styles_dir,
+        onnx_dir=args.onnx_dir or hub.download_onnx_models(),
+        styles_dir=args.styles_dir or hub.download_voice_styles(),
         output_dir=args.output_dir,
         pairs_per_lang=args.pairs_per_lang,
         n_steps=args.n_steps,

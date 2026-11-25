@@ -7,8 +7,8 @@ obtaining the ONNX assets to get pt/ counterparts for all pre-trained modules.
 Usage
 -----
 python scripts/extract_pt_from_onnx.py \\
-    --onnx-dir  assets/onnx \\
-    --output-dir assets/pt
+    --onnx-dir  onnx \\
+    --output-dir pt
 """
 from __future__ import annotations
 
@@ -26,13 +26,13 @@ def main() -> None:
     parser.add_argument(
         "--onnx-dir",
         type=Path,
-        default=Path("assets/onnx"),
+        default=Path("onnx"),
         help="Directory containing the ONNX model files",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("assets/pt"),
+        default=Path("pt"),
         help="Directory where .pt files will be saved",
     )
     parser.add_argument(
@@ -85,9 +85,9 @@ def main() -> None:
     ve.save(str(out_path))
 
     print("\nDone.  PT files saved to:", args.output_dir)
-    print("Note: speech-encoder.pt, ttl-style-encoder.pt, dp-style-encoder.pt")
-    print("      are trained separately — use extract_encoder.py and")
-    print("      extract_style_encoders.py to produce them from checkpoints.")
+    print("Note: speech-encoder.pt, ttl-style-encoder.pt and dp-style-encoder.pt are not")
+    print("      part of the ONNX release: download them from fdemelo/open-supertonic2-pytorch")
+    print("      or export your own checkpoints with `python -m supertonic_tts.export`.")
 
 
 if __name__ == "__main__":

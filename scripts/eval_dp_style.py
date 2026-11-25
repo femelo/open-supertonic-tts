@@ -15,8 +15,8 @@ With --degrade, the style clips pass through a random channel degradation
 (seeded from the item id) before encoding.
 
     python scripts/eval_dp_style.py --eval-set tts_datasets/style_eval/eval_manifest.jsonl \\
-        --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir output/assets/pt \\
-        v2=output/assets/pt/dp-style-encoder.pt new=runs/style_dp/dp_style_encoder.pt
+        --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir pt \\
+        v2=pt/dp-style-encoder.pt new=runs/style_dp/dp_style_encoder.pt
 """
 from __future__ import annotations
 
@@ -45,11 +45,14 @@ def main() -> None:
     ap.add_argument("--eval-set", type=Path, required=True)
     ap.add_argument("--speech-encoder", required=True)
     ap.add_argument("--pt-dir", type=Path, required=True)
-    ap.add_argument("--voice-styles-dir", default="output/assets/voice_styles")
+    ap.add_argument("--voice-styles-dir", default=None,
+                    help="Preset voices (default: download from Supertone/supertonic-2)")
     ap.add_argument("--degrade", action="store_true", help="Degrade the style clips before encoding")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("systems", nargs="+", metavar="NAME=PATH")
     args = ap.parse_args()
+    from supertonic_tts.utils import hub
+    styles_dir = str(args.voice_styles_dir or hub.download_voice_styles())
     dev = args.device
 
     enc = _load_speech_encoder(args.speech_encoder).to(dev).eval()
@@ -62,7 +65,7 @@ def main() -> None:
         name, _, path = spec.partition("=")
         systems[name] = torch.load(path, weights_only=False, map_location=dev).eval()
     pub = torch.stack([torch.tensor(json.load(open(f))["style_dp"]["data"]).view(8, 16)
-                       for f in sorted(glob.glob(f"{args.voice_styles_dir}/*.json"))]).mean(0, keepdim=True).to(dev)
+                       for f in sorted(glob.glob(f"{styles_dir}/*.json"))]).mean(0, keepdim=True).to(dev)
 
     def latent(audio_path: str) -> torch.Tensor:
         a = rms_normalize(torch.load(audio_path, weights_only=True).float().reshape(1, -1))
