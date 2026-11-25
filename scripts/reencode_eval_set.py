@@ -6,6 +6,11 @@ Copies eval_manifest.jsonl and ceiling_manifest.jsonl from --eval-dir to
 cached audio (mel → encoder → temporal compression).  Items, references and
 held-out speakers stay the same, so results compare directly.
 
+With --degrade, each reference is first passed through a random channel
+degradation (supertonic_tts.audio.degrade, seeded from the item id) before
+encoding; the reference *audio* path stays clean, so SIM-o still measures
+similarity to the clean speaker.  The chain is stored as ``ref.degraded``.
+
     python scripts/reencode_eval_set.py --eval-dir tts_datasets/style_eval \\
         --encoder runs/encoder_distill/speech-encoder-best.pt --output-dir tts_datasets/style_eval_distill
 """
@@ -17,7 +22,10 @@ from pathlib import Path
 
 import torch
 
-from supertonic_tts.audio.degrade import rms_normalize
+import random
+import zlib
+
+from supertonic_tts.audio.degrade import degrade, rms_normalize
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechPreprocessor
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import TemporalLatentCompressor
 from supertonic_tts.train_style_encoders import _load_speech_encoder
@@ -28,6 +36,8 @@ def main() -> None:
     ap.add_argument("--eval-dir", type=Path, required=True)
     ap.add_argument("--encoder", required=True)
     ap.add_argument("--output-dir", type=Path, required=True)
+    ap.add_argument("--degrade", action="store_true", help="Degrade references before encoding")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args()
     lat_dir = args.output_dir / "latents"
@@ -40,7 +50,10 @@ def main() -> None:
     with torch.no_grad():
         for it in items:
             audio = torch.load(it["ref"]["audio_path"], weights_only=True).float().reshape(1, -1)
-            lat, _ = comp.compress(enc(pre(rms_normalize(audio)).to(args.device)))
+            audio = rms_normalize(audio)
+            if args.degrade:
+                audio, it["ref"]["degraded"] = degrade(audio, random.Random(zlib.crc32(f"{args.seed}:{it['id']}".encode())))
+            lat, _ = comp.compress(enc(pre(audio).to(args.device)))
             p = lat_dir / f"{it['id']}.lat.pt"
             torch.save(lat[0].cpu(), p)
             new_path[it["ref"]["latent_path"]] = str(p)

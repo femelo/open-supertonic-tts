@@ -11,6 +11,8 @@ ratio pred / true (bias), overall and per group.
 Systems: ``NAME=PATH`` pickled DP style encoders; ``public`` uses the mean
 of the public voices' DP styles (no speaker information); ``self`` uses the
 reference itself (same-utterance, an optimistic oracle) for the first encoder.
+With --degrade, the style clips pass through a random channel degradation
+(seeded from the item id) before encoding.
 
     python scripts/eval_dp_style.py --eval-set tts_datasets/style_eval/eval_manifest.jsonl \\
         --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir output/assets/pt \\
@@ -22,13 +24,15 @@ import argparse
 import glob
 import json
 import math
+import random
+import zlib
 import statistics as st
 from collections import defaultdict
 from pathlib import Path
 
 import torch
 
-from supertonic_tts.audio.degrade import rms_normalize
+from supertonic_tts.audio.degrade import degrade, rms_normalize
 from supertonic_tts.models.modules.duration.duration_prediction import DurationPredictorWrapper
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechPreprocessor
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import TemporalLatentCompressor
@@ -42,6 +46,7 @@ def main() -> None:
     ap.add_argument("--speech-encoder", required=True)
     ap.add_argument("--pt-dir", type=Path, required=True)
     ap.add_argument("--voice-styles-dir", default="output/assets/voice_styles")
+    ap.add_argument("--degrade", action="store_true", help="Degrade the style clips before encoding")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("systems", nargs="+", metavar="NAME=PATH")
     args = ap.parse_args()
@@ -60,8 +65,10 @@ def main() -> None:
                        for f in sorted(glob.glob(f"{args.voice_styles_dir}/*.json"))]).mean(0, keepdim=True).to(dev)
 
     def latent(audio_path: str) -> torch.Tensor:
-        a = torch.load(audio_path, weights_only=True).float().reshape(1, -1)
-        return comp.compress(enc(pre(rms_normalize(a)).to(dev)))[0]
+        a = rms_normalize(torch.load(audio_path, weights_only=True).float().reshape(1, -1))
+        if args.degrade:
+            a, _ = degrade(a, random.Random(zlib.crc32(audio_path.encode())))
+        return comp.compress(enc(pre(a).to(dev)))[0]
 
     errs: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     first = next(iter(systems))
