@@ -191,23 +191,8 @@ class OpenSupertonicTTS(nn.Module):
             raise FileNotFoundError(f"voice {voice!r} not found (presets: {', '.join(self.voices)})")
         return Style.load(p)
 
-    @torch.no_grad()
-    def clone_voice(
-        self,
-        audio: str | os.PathLike | torch.Tensor,
-        sample_rate: int | None = None,
-        single_crop: bool = False,
-    ) -> Style:
-        """Compute a voice style from a reference recording.
-
-        ``audio`` is a file path (any format torchaudio reads) or a waveform
-        tensor ``(T,)`` / ``(channels, T)`` at ``sample_rate``.  A few seconds of
-        clean speech work best; references longer than 9 s are split into
-        chunks whose TTL styles are averaged (``single_crop=True`` uses only the
-        first 9 s).  Save the result with ``style.save(path)``.
-        """
-        if self.speech_encoder is None:
-            raise RuntimeError("voice cloning modules not loaded (voice_cloning=False)")
+    def _load_reference(self, audio, sample_rate: int | None) -> torch.Tensor:
+        """A path or waveform tensor → mono float waveform (T,) at 44.1 kHz."""
         import torchaudio
 
         if isinstance(audio, (str, os.PathLike)):
@@ -219,11 +204,70 @@ class OpenSupertonicTTS(nn.Module):
             audio = audio.mean(dim=0)
         if sample_rate != self.sample_rate:
             audio = torchaudio.functional.resample(audio, sample_rate, self.sample_rate)
-        style = self.generator.encode_voice_style(
-            audio[None].to(self.device), speech_encoder=self.speech_encoder,
-            sample_rate=self.sample_rate, ttl_single_crop=single_crop,
-        )
-        return Style(ttl_enc=style.ttl_enc.cpu(), dur_prd=style.dur_prd.cpu())
+        return audio
+
+    def clone_voice(
+        self,
+        audio: str | os.PathLike | torch.Tensor,
+        sample_rate: int | None = None,
+        single_crop: bool = False,
+        refine_steps: int = 0,
+        lang: str = "en",
+        verbose: bool = False,
+    ) -> Style:
+        """Compute a voice style from a reference recording.
+
+        ``audio`` is a file path (any format torchaudio reads) or a waveform
+        tensor ``(T,)`` / ``(channels, T)`` at ``sample_rate``.  A few seconds of
+        clean speech work best; references longer than 9 s are split into
+        chunks whose TTL styles are averaged (``single_crop=True`` uses only the
+        first 9 s).  Save the result with ``style.save(path)``.
+
+        The style encoders alone give the style in one pass, but often only near
+        the speaker.  ``refine_steps > 0`` (150 is a good value; about 45 s on a
+        GPU) then fits the style to the reference with :meth:`refine_voice`,
+        which brings it much closer.  ``lang`` is the language of the sentences
+        used for that refinement (the reference's language is best).
+        """
+        if self.speech_encoder is None:
+            raise RuntimeError("voice cloning modules not loaded (voice_cloning=False)")
+        audio = self._load_reference(audio, sample_rate)
+        with torch.no_grad():
+            style = self.generator.encode_voice_style(
+                audio[None].to(self.device), speech_encoder=self.speech_encoder,
+                sample_rate=self.sample_rate, ttl_single_crop=single_crop,
+            )
+        style = Style(ttl_enc=style.ttl_enc.cpu(), dur_prd=style.dur_prd.cpu())
+        if refine_steps > 0:
+            style = self.refine_voice(style, audio, self.sample_rate, steps=refine_steps, lang=lang,
+                                      verbose=verbose)
+        return style
+
+    def refine_voice(
+        self,
+        voice: str | os.PathLike | Style,
+        audio: str | os.PathLike | torch.Tensor,
+        sample_rate: int | None = None,
+        steps: int = 150,
+        lang: str = "en",
+        **kwargs,
+    ) -> Style:
+        """Fit a voice style to a reference recording by gradient descent.
+
+        Starts from ``voice`` (usually the output of :meth:`clone_voice`) and
+        optimizes its TTL style tokens so that speech synthesized with it
+        matches the reference's speaker features (x-vector, WavLM timbre and
+        texture, pitch), while a content term keeps the words intelligible.
+        Further options are passed to :meth:`open_supertonic_tts.refine.VoiceRefiner.refine`.
+        """
+        from open_supertonic_tts.refine import VoiceRefiner
+
+        if getattr(self, "_refiner", None) is None:
+            self.__dict__["_refiner"] = VoiceRefiner(self)   # not a registered submodule
+        audio = self._load_reference(audio, sample_rate)
+        with torch.enable_grad():
+            return self._refiner.refine(self.load_voice(voice), audio, self.sample_rate,
+                                        steps=steps, lang=lang, **kwargs)
 
     # --------------------------------------------------------------- synthesis
     @torch.no_grad()

@@ -112,3 +112,14 @@ def test_clone_voice(tts_pt, tmp_path):
     style.save(tmp_path / "clone.json")
     wav = tts_pt.synthesize("Cloned.", voice=tmp_path / "clone.json", n_steps=2, seed=0)
     assert wav.numel() > 0 and not math.isnan(float(wav.abs().max()))
+
+
+@hub
+def test_refine_voice(tts_pt):
+    ref = tts_pt.synthesize("A short reference for refinement.", voice="M3", n_steps=2, seed=5)
+    style = tts_pt.clone_voice(ref, sample_rate=tts_pt.sample_rate)
+    refined = tts_pt.refine_voice(style, ref, sample_rate=tts_pt.sample_rate, steps=2, n_ode_steps=2, max_drift=None)
+    assert refined.ttl_enc.shape == style.ttl_enc.shape
+    assert not torch.equal(refined.ttl_enc, style.ttl_enc)          # the tokens moved
+    assert torch.allclose(refined.ttl_enc.norm(dim=-1), torch.ones(1, 50), atol=1e-3)
+    assert torch.equal(refined.dur_prd, style.dur_prd)              # duration style untouched
