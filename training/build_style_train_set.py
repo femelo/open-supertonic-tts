@@ -13,13 +13,13 @@ Writes ``selected.jsonl``.  Latents are then computed fresh from the current
 spectrograms (stored latents can be stale after in-place cache
 normalization):
 
-    python scripts/precompute_latents.py --dataset <out>/selected.jsonl \\
+    python training/precompute_latents.py --dataset <out>/selected.jsonl \\
         --encoder <speech-encoder.pt> --output-dir <out>/latents \\
         --manifest <out>/latents.jsonl --min-lat-frames 6
 
 Usage
 -----
-python scripts/build_style_train_set.py \\
+python training/build_style_train_set.py \\
     --master  data/dataset.jsonl \\
     --exclude data/style_eval/heldout_speakers.json \\
     --output-dir data/style_train --cap 200

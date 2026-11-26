@@ -8,16 +8,16 @@ The script downloads each dataset, converts it to a layout that
 Usage
 -----
 # Minimal – download everything to ~/data and preprocess at 44100 Hz
-python scripts/prepare_encoder_data.py --data-dir ~/data/encoder
+python training/prepare_encoder_data.py --data-dir ~/data/encoder
 
 # Skip already-downloaded archives
-python scripts/prepare_encoder_data.py --data-dir ~/data/encoder --skip-download
+python training/prepare_encoder_data.py --data-dir ~/data/encoder --skip-download
 
 # Process only specific datasets
-python scripts/prepare_encoder_data.py --data-dir ~/data/encoder --datasets libriTTS slr83 slr86
+python training/prepare_encoder_data.py --data-dir ~/data/encoder --datasets libriTTS slr83 slr86
 
 # Use 16 CPU workers for VAD / spectrogram computation
-python scripts/prepare_encoder_data.py --data-dir ~/data/encoder --max-workers 16
+python training/prepare_encoder_data.py --data-dir ~/data/encoder --max-workers 16
 """
 from __future__ import annotations
 

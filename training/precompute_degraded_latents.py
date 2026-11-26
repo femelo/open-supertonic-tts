@@ -18,7 +18,7 @@ copy).
 
 Usage
 -----
-python scripts/precompute_degraded_latents.py \\
+python training/precompute_degraded_latents.py \\
     --manifest   tts_datasets/style_train/latents.jsonl \\
     --encoder    pt/speech-encoder.pt \\
     --output-dir tts_datasets/style_train/degraded \\

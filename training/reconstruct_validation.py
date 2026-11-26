@@ -8,7 +8,7 @@ Output structure: <output-dir>/<lang>/<rank>_score<value>.wav
 
 Usage
 -----
-python scripts/reconstruct_validation.py \\
+python training/reconstruct_validation.py \\
     --checkpoint runs/autoencoder/last.ckpt \\
     --val-dataset data/val_en.jsonl data/val_fr.jsonl \\
     --output-dir /tmp/worst_clips

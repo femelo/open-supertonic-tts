@@ -14,7 +14,7 @@ reference itself (same-utterance, an optimistic oracle) for the first encoder.
 With --degrade, the style clips pass through a random channel degradation
 (seeded from the item id) before encoding.
 
-    python scripts/eval_dp_style.py --eval-set tts_datasets/style_eval/eval_manifest.jsonl \\
+    python training/eval_dp_style.py --eval-set tts_datasets/style_eval/eval_manifest.jsonl \\
         --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir pt \\
         v2=pt/dp-style-encoder.pt new=runs/style_dp/dp_style_encoder.pt
 """

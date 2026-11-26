@@ -1406,14 +1406,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="JSON",
         help="Held-out speakers to leave out of training (heldout_speakers.json from "
-             "scripts/build_style_eval_set.py)",
+             "training/build_style_eval_set.py)",
     )
     td.add_argument(
         "--ref-degrade-prob",
         type=float,
         default=0.0,
         help="ttl mode: probability of reading a reference from a channel-degraded copy "
-             "(degraded_latent_paths, from scripts/precompute_degraded_latents.py); the "
+             "(degraded_latent_paths, from training/precompute_degraded_latents.py); the "
              "target stays clean",
     )
     td.add_argument(

@@ -450,7 +450,7 @@ class LatentDataset(Dataset):
 
         ``ref_degrade_prob``: probability that a reference is read from a
         channel-degraded copy (``degraded_latent_paths``, written by
-        scripts/precompute_degraded_latents.py) instead of the clean latent.
+        training/precompute_degraded_latents.py) instead of the clean latent.
         The target latent is always clean.  For same-utterance references
         the degraded copy of the item itself is returned as
         ``self_ref_latent`` (frame-aligned with ``latent``).

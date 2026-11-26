@@ -21,7 +21,7 @@ Writes to --output-dir:
 
 Usage
 -----
-python scripts/build_style_eval_set.py \\
+python training/build_style_eval_set.py \\
     --manifest   data/latents.jsonl \\
     --base-dir   . \\
     --encoder    pt/speech-encoder.pt \\
