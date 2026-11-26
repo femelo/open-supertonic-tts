@@ -43,6 +43,54 @@ VOICE_CLONING_PT_FILES = [
 ]
 
 
+def detect_backend(
+    repo_id: str,
+    revision: str | None = None,
+    token: str | None = None,
+) -> str | None:
+    """``"pt"`` or ``"onnx"`` depending on the weight files in a Hub repository.
+
+    Returns ``None`` when the repository cannot be listed (e.g. offline).
+    """
+    from huggingface_hub import HfApi
+
+    try:
+        files = set(HfApi().list_repo_files(repo_id, revision=revision, token=token))
+    except Exception:
+        return None
+    if all(f"pt/{f}" in files or f in files for f in PT_FILES):
+        return "pt"
+    if all(f"onnx/{f}" in files or f in files for f in ONNX_FILES):
+        return "onnx"
+    raise ValueError(f"{repo_id} holds neither the PyTorch (.pt) nor the ONNX Supertonic weights")
+
+
+def download_repo(
+    repo_id: str,
+    backend: str = "pt",
+    voice_cloning: bool = True,
+    revision: str | None = None,
+    token: str | None = None,
+    cache_dir: str | Path | None = None,
+    local_files_only: bool = False,
+) -> Path:
+    """Download what inference needs from a Hub repository; returns the local snapshot root.
+
+    The weights for ``backend`` (in ``pt/`` / ``onnx/`` or at the top level),
+    the voice-cloning modules when present and requested, the preset voices
+    and the character table.  The snapshot has the layout
+    :meth:`OpenSupertonicTTS.from_dir` reads.
+    """
+    weights = PT_FILES if backend == "pt" else ONNX_FILES
+    if backend == "pt" and voice_cloning:
+        weights = weights + VOICE_CLONING_PT_FILES
+    patterns = [p for f in weights for p in (f"{backend}/{f}", f)]
+    patterns += [f"{VOICE_STYLES_DIR}/*.json", "unicode_indexer.json", "onnx/unicode_indexer.json",
+                 "tts.json", f"{backend}/tts.json"]
+    return Path(snapshot_download(repo_id=repo_id, revision=revision, token=token, cache_dir=cache_dir,
+                                  local_files_only=local_files_only, allow_patterns=patterns))
+
+
 def download_onnx_models(
     repo_id: str = SUPERTONE_REPO,
     revision: str | None = None,

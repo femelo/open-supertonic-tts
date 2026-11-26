@@ -85,6 +85,23 @@ def test_onnx_and_pt_backends_match(tts_pt):
 
 
 @hub
+def test_from_pretrained_repo_ids(tts_pt):
+    from open_supertonic_tts import OpenSupertonicTTS
+    from open_supertonic_tts.utils import hub as hub_utils
+
+    # explicit repo id, the ONNX repo with the backend detected, and the cached snapshot offline
+    by_id = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch", voice_cloning=False)
+    onnx = OpenSupertonicTTS.from_pretrained("Supertone/supertonic-2", voice_cloning=False)
+    offline = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch", voice_cloning=False,
+                                                local_files_only=True)
+    assert hub_utils.detect_backend("Supertone/supertonic-2") == "onnx"
+    ref = tts_pt.synthesize("Repository ids.", voice="F2", n_steps=2, seed=4)
+    for m in (by_id, onnx, offline):
+        assert "F2" in m.voices
+        assert (m.synthesize("Repository ids.", voice="F2", n_steps=2, seed=4) - ref).abs().max() < 1e-4
+
+
+@hub
 def test_clone_voice(tts_pt, tmp_path):
     sr = tts_pt.sample_rate
     ref = tts_pt.synthesize("A reference recording of a few seconds for cloning.", voice="F3", seed=2)

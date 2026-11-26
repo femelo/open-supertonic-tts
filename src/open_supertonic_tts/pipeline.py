@@ -42,6 +42,11 @@ def _first_existing(*paths: Path) -> Path | None:
     return next((p for p in paths if p.exists()), None)
 
 
+def _local_backend(root: Path) -> str:
+    """``"pt"`` if a local directory holds the PyTorch weights, else ``"onnx"``."""
+    return "pt" if any((d / "vocoder.pt").exists() for d in (root / "pt", root)) else "onnx"
+
+
 class OpenSupertonicTTS(nn.Module):
     """Text encoder + flow-matching text-to-latent + duration predictor + vocoder,
     optionally with the speech encoder and style encoders for voice cloning."""
@@ -68,50 +73,55 @@ class OpenSupertonicTTS(nn.Module):
     def from_pretrained(
         cls,
         repo_id: str | os.PathLike | None = None,
-        backend: str = "pt",
+        backend: str | None = None,
         voice_cloning: bool = True,
         device: str | torch.device = "cpu",
         revision: str | None = None,
         token: str | None = None,
+        cache_dir: str | os.PathLike | None = None,
+        local_files_only: bool = False,
     ) -> OpenSupertonicTTS:
-        """Load from the Hugging Face Hub or a local directory.
+        """Load from a Hugging Face Hub repository or a local directory.
+
+        ``OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch")``
+        downloads the repository with ``huggingface_hub`` (cached in the usual
+        Hugging Face cache, so later calls work offline) and builds the pipeline.
 
         Parameters
         ----------
         repo_id:
-            Hub repository or local directory.  Defaults to
-            ``fdemelo/open-supertonic2-pytorch`` for ``backend="pt"`` and
-            ``Supertone/supertonic-2`` for ``backend="onnx"``.  A local directory
-            may hold the files directly or in ``pt/`` / ``onnx/`` sub-folders,
-            with ``voice_styles/`` and ``unicode_indexer.json`` alongside.
+            Hub repository id (``"user/name"``) or local directory.  Defaults to
+            ``fdemelo/open-supertonic2-pytorch``, or ``Supertone/supertonic-2`` for
+            ``backend="onnx"``.  Files may sit at the top level or in ``pt/`` /
+            ``onnx/``, with ``voice_styles/`` and ``unicode_indexer.json`` alongside.
         backend:
             ``"pt"`` — pickled PyTorch modules; ``"onnx"`` — official ONNX graphs,
-            whose weights are loaded into the PyTorch modules.
+            whose weights are loaded into the PyTorch modules.  ``None`` picks
+            whichever weights the repository holds (PyTorch first).
         voice_cloning:
-            Also load the speech encoder and the TTL / DP style encoders
-            (always from the PyTorch release; there is no ONNX version).
+            Also load the speech encoder and the TTL / DP style encoders.  They
+            exist only as PyTorch files; for an ONNX repository they are fetched
+            from ``fdemelo/open-supertonic2-pytorch``.
         device:
             Device to move the modules to.
+        revision, token, cache_dir, local_files_only:
+            Passed to ``huggingface_hub.snapshot_download``.
         """
-        if backend not in ("pt", "onnx"):
-            raise ValueError(f"backend must be 'pt' or 'onnx', got {backend!r}")
+        if backend not in (None, "pt", "onnx"):
+            raise ValueError(f"backend must be 'pt', 'onnx' or None, got {backend!r}")
         if repo_id is not None and Path(repo_id).is_dir():
-            return cls.from_dir(repo_id, backend=backend, voice_cloning=voice_cloning, device=device)
+            return cls.from_dir(repo_id, backend=backend or _local_backend(Path(repo_id)),
+                                voice_cloning=voice_cloning, device=device)
 
-        if backend == "pt":
-            repo = str(repo_id or hub.PT_REPO)
-            weights = hub.download_pt_models(repo, revision, token, voice_cloning=voice_cloning)
-            cloning_dir = weights if voice_cloning else None
-        else:
-            repo = str(repo_id or hub.SUPERTONE_REPO)
-            weights = hub.download_onnx_models(repo, revision, token)
-            cloning_dir = hub.download_voice_cloning_models() if voice_cloning else None
-        return cls._build(
-            backend, weights, cloning_dir,
-            voices_dir=hub.download_voice_styles(),
-            indexer_path=hub.download_unicode_indexer(),
-            device=device,
-        )
+        repo = str(repo_id or (hub.SUPERTONE_REPO if backend == "onnx" else hub.PT_REPO))
+        if backend is None:
+            backend = (None if local_files_only else hub.detect_backend(repo, revision, token)) or "pt"
+        root = hub.download_repo(repo, backend, voice_cloning, revision=revision, token=token,
+                                 cache_dir=cache_dir, local_files_only=local_files_only)
+        tts = cls.from_dir(root, backend=backend, voice_cloning=voice_cloning, device=device)
+        if tts.voices_dir is None:  # repository without preset voices: use Supertone's
+            tts.voices_dir = hub.download_voice_styles()
+        return tts
 
     @classmethod
     def from_dir(

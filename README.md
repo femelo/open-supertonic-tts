@@ -75,7 +75,8 @@ cached (`~/.cache/huggingface`).
 ```python
 from open_supertonic_tts import OpenSupertonicTTS
 
-tts = OpenSupertonicTTS.from_pretrained(device="cuda")          # or "cpu"
+# Downloads fdemelo/open-supertonic2-pytorch from the Hugging Face Hub on first use, then loads from the cache
+tts = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch", device="cuda")   # or "cpu"
 wav = tts.synthesize("Hello! This is Supertonic, running in PyTorch.", voice="F1")
 tts.save_wav(wav, "hello.wav")
 
@@ -98,11 +99,19 @@ supertonic-tts voices                                                           
 
 ### PyTorch or ONNX weights
 
+`from_pretrained` takes a Hugging Face repository id or a local directory. A repository is downloaded with
+`huggingface_hub` and cached, and the weight format is detected from its files:
+
 ```python
-tts = OpenSupertonicTTS.from_pretrained(backend="pt")     # fdemelo/open-supertonic2-pytorch (default)
-tts = OpenSupertonicTTS.from_pretrained(backend="onnx")   # Supertone/supertonic-2, ONNX weights loaded into PyTorch
+tts = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch")  # PyTorch weights (also the default)
+tts = OpenSupertonicTTS.from_pretrained("Supertone/supertonic-2")            # official ONNX, loaded into PyTorch
+tts = OpenSupertonicTTS.from_pretrained(backend="onnx")                     # same as the line above
 tts = OpenSupertonicTTS.from_pretrained("path/to/dir")    # local directory, Hub layout (pt/ or onnx/, voice_styles/)
 tts = OpenSupertonicTTS.from_pretrained(voice_cloning=False)  # skip the speech and style encoders
+
+# Options passed to huggingface_hub: a revision, a token for private repositories, the cache location, offline use
+tts = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch", revision="main",
+                                        cache_dir="models", local_files_only=True)
 ```
 
 | | `backend="pt"` | `backend="onnx"` |

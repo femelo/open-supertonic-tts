@@ -13,7 +13,7 @@ dependencies = [
     "torch",
     "torchaudio",
     "numpy",
-    "huggingface_hub",
+    "huggingface_hub>=0.20",   # from_pretrained: snapshot_download, list_repo_files
     "onnx",            # loading the official ONNX weights into PyTorch
     "onnxruntime",     # Silero VAD (preprocessing)
     "lightning>=2.4",

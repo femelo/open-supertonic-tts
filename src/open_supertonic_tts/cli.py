@@ -18,11 +18,12 @@ from pathlib import Path
 
 def _add_model_args(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("model")
-    g.add_argument("--backend", choices=("pt", "onnx"), default="pt",
-                   help="pt: PyTorch release; onnx: official ONNX graphs loaded into PyTorch")
+    g.add_argument("--backend", choices=("pt", "onnx"), default=None,
+                   help="pt: PyTorch weights; onnx: official ONNX graphs loaded into PyTorch "
+                        "(default: whichever the repository or directory holds)")
     g.add_argument("--repo-id", default=None,
-                   help="Hub repository (default: fdemelo/open-supertonic2-pytorch for pt, "
-                        "Supertone/supertonic-2 for onnx)")
+                   help="Hub repository, downloaded automatically (default: fdemelo/open-supertonic2-pytorch, "
+                        "or Supertone/supertonic-2 with --backend onnx)")
     g.add_argument("--model-dir", type=Path, default=None, help="Local directory instead of the Hub")
     g.add_argument("--device", default="cuda" if _cuda() else "cpu")
 
