@@ -45,7 +45,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     # ------------------------------------------------------------------ vocoder
-    from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
+    from open_supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
         SpeechDecoder,
     )
     onnx_path = args.onnx_dir / "vocoder.onnx"
@@ -55,7 +55,7 @@ def main() -> None:
     decoder.save(str(out_path))
 
     # -------------------------------------------------------- duration predictor
-    from supertonic_tts.models.modules.duration.duration_prediction import (
+    from open_supertonic_tts.models.modules.duration.duration_prediction import (
         DurationPredictor,
     )
     onnx_path = args.onnx_dir / "duration_predictor.onnx"
@@ -65,7 +65,7 @@ def main() -> None:
     dp.save(str(out_path))
 
     # ----------------------------------------------------------- text encoder
-    from supertonic_tts.models.modules.text_to_latent_encoding.encoders import (
+    from open_supertonic_tts.models.modules.text_to_latent_encoding.encoders import (
         TTLTextEncoder,
     )
     onnx_path = args.onnx_dir / "text_encoder.onnx"
@@ -75,7 +75,7 @@ def main() -> None:
     te.save(str(out_path))
 
     # -------------------------------------------------------- vector estimator
-    from supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
+    from open_supertonic_tts.models.modules.text_to_latent_encoding.vector_field_estimator import (
         VectorFieldEstimator,
     )
     onnx_path = args.onnx_dir / "vector_estimator.onnx"
@@ -87,7 +87,7 @@ def main() -> None:
     print("\nDone.  PT files saved to:", args.output_dir)
     print("Note: speech-encoder.pt, ttl-style-encoder.pt and dp-style-encoder.pt are not")
     print("      part of the ONNX release: download them from fdemelo/open-supertonic2-pytorch")
-    print("      or export your own checkpoints with `python -m supertonic_tts.export`.")
+    print("      or export your own checkpoints with `python -m open_supertonic_tts.export`.")
 
 
 if __name__ == "__main__":

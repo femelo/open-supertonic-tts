@@ -114,7 +114,7 @@ def main() -> None:
     # ----------------------------------------------------------- SpeechEncoder
     enc_path = args.speech_encoder or (args.pt_dir / "speech-encoder.pt")
     if enc_path.exists():
-        from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
+        from open_supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import (
             SpeechEncoder,
         )
         print(f"Exporting SpeechEncoder from {enc_path}")

@@ -13,23 +13,23 @@ The [About this code](README.md#about-this-code) notes there say how this code a
 ## Overview
 
 The pipeline has four stages. Each `supertonic-*` command is also available as
-`python -m supertonic_tts.training.<module>` and documents its options with `--help`.
+`python -m open_supertonic_tts.training.<module>` and documents its options with `--help`.
 
 | Stage | Command | Trains | Output |
 |---|---|---|---|
-| 0 | `python -m supertonic_tts.training.prepare_encoder_data`, `supertonic-preprocess`, `python -m supertonic_tts.training.split_dataset` | – | cached audio and spectrograms, manifests |
+| 0 | `python -m open_supertonic_tts.training.prepare_encoder_data`, `supertonic-preprocess`, `python -m open_supertonic_tts.training.split_dataset` | – | cached audio and spectrograms, manifests |
 | 1 | `supertonic-train-autoencoder` | speech encoder + vocoder (or encoder only) | `speech-encoder.pt`, `vocoder.pt` |
 | 2 | `supertonic-train-tts --training-mode ttl` / `dp` | text-to-latent model / duration predictor | `text_encoder.pt`, `vector_estimator.pt`, `duration_predictor.pt`, style encoders |
 | 3 | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling` | voice-cloning encoders for the released Supertonic 2 | `speech-encoder.pt`, `ttl-style-encoder.pt`, `dp-style-encoder.pt` |
-| 4 | `supertonic-eval-style`, `python -m supertonic_tts.training.eval_dp_style` | – | voice-cloning metrics |
+| 4 | `supertonic-eval-style`, `python -m open_supertonic_tts.training.eval_dp_style` | – | voice-cloning metrics |
 
 Stages 1–2 train a TTS of your own. Stage 3 trains the voice-cloning encoders around Supertone's frozen model, which is
 how the released encoders were made. All trainers use PyTorch Lightning, take `--wandb-project` for Weights & Biases
 logging, and resume with `--resume-from`.
 
-All training code is in the [`supertonic_tts.training`](src/supertonic_tts/training) package. The trainers are installed
+All training code is in the [`open_supertonic_tts.training`](src/open_supertonic_tts/training) package. The trainers are installed
 as the `supertonic-*` commands. The auxiliary tools for data preparation, latent precomputation, the style training and
-evaluation sets, and evaluation run as modules, for example `python -m supertonic_tts.training.split_dataset --help`.
+evaluation sets, and evaluation run as modules, for example `python -m open_supertonic_tts.training.split_dataset --help`.
 
 ## Training procedure of the released modules
 
@@ -110,15 +110,15 @@ Every trainer reads JSONL manifests with one utterance per line. Each line holds
 ```bash
 # Download and preprocess the 34 public corpora used here (LibriTTS, VCTK, Hi-Fi TTS, AISHELL-3, JSUT, OpenSLR sets, …),
 # merged into <data-dir>/dataset.jsonl with global speaker ids
-python -m supertonic_tts.training.prepare_encoder_data --data-dir data --max-workers 16
-python -m supertonic_tts.training.prepare_encoder_data --data-dir data --datasets libriTTS vctk slr83   # a subset
+python -m open_supertonic_tts.training.prepare_encoder_data --data-dir data --max-workers 16
+python -m open_supertonic_tts.training.prepare_encoder_data --data-dir data --datasets libriTTS vctk slr83   # a subset
 
 # Or your own corpus (LJSpeech layout, or a folder of audio files)
 supertonic-preprocess --input-dir /data/my_corpus --output-dir data/processed/my_corpus \
     --language en --sample-rate 44100 --dataset-format ljspeech --max-workers 8
 
 # Speaker-disjoint train / validation split per language
-python -m supertonic_tts.training.split_dataset data/dataset.jsonl --output-dir data --val-fraction 0.02
+python -m open_supertonic_tts.training.split_dataset data/dataset.jsonl --output-dir data --val-fraction 0.02
 ```
 
 Check the licenses of the corpora you download. Several are non-commercial; the
@@ -162,7 +162,7 @@ supertonic-train-tts --training-mode dp --dataset data/train.jsonl \
   classifier-free-guidance dropout, and reference crops of 0.2–9 s excluded from the loss.
 - **DP mode:** L1 loss on the utterance duration.
 - **Export:** each run exports its modules to `<output-dir>/export/`. Put both exports and the vocoder in one folder to
-  load it with `SupertonicTTS.from_dir`.
+  load it with `OpenSupertonicTTS.from_dir`.
 - **Audio examples:** with `--decoder-path` and W&B enabled, examples are logged during validation.
 
 > The released TTS weights are Supertone's. These two trainers run end to end (smoke-tested), but a full training from
@@ -198,13 +198,13 @@ training utterances, and add a channel-degraded copy of each latent.
 
 ```bash
 ENC=runs/encoder_distill/speech-encoder-best.pt
-python -m supertonic_tts.training.precompute_latents --dataset data/dataset.jsonl --encoder $ENC \
+python -m open_supertonic_tts.training.precompute_latents --dataset data/dataset.jsonl --encoder $ENC \
     --output-dir data/latents --manifest data/latents.jsonl --min-lat-frames 6
-python -m supertonic_tts.training.build_style_eval_set --manifest data/latents.jsonl --base-dir . --encoder $ENC \
+python -m open_supertonic_tts.training.build_style_eval_set --manifest data/latents.jsonl --base-dir . --encoder $ENC \
     --output-dir data/style_eval --external jfk=/path/to/clip.wav:en   # --external: optional out-of-domain clips
-python -m supertonic_tts.training.build_style_train_set --master data/latents.jsonl \
+python -m open_supertonic_tts.training.build_style_train_set --master data/latents.jsonl \
     --exclude data/style_eval/heldout_speakers.json --output-dir data/style_train --cap 200
-python -m supertonic_tts.training.precompute_degraded_latents --manifest data/style_train/selected.jsonl --encoder $ENC \
+python -m open_supertonic_tts.training.precompute_degraded_latents --manifest data/style_train/selected.jsonl --encoder $ENC \
     --output-dir data/style_train/degraded --out-manifest data/style_train/latents_deg.jsonl
 ```
 
@@ -259,14 +259,14 @@ supertonic-eval-style --eval-set data/style_eval/eval_manifest.jsonl --pt-dir $P
     --output-dir runs/eval --system mine=encoder:runs/style_ttl/export/ttl-style-encoder.pt,runs/style_dp/dp-style-encoder.pt \
     --system public=public
 # The same references, channel-degraded before encoding
-python -m supertonic_tts.training.reencode_eval_set --eval-dir data/style_eval \
+python -m open_supertonic_tts.training.reencode_eval_set --eval-dir data/style_eval \
     --encoder runs/encoder_distill/speech-encoder-best.pt --output-dir data/style_eval_deg --degrade
 # Duration accuracy of DP style encoders
-python -m supertonic_tts.training.eval_dp_style --eval-set data/style_eval/eval_manifest.jsonl \
+python -m open_supertonic_tts.training.eval_dp_style --eval-set data/style_eval/eval_manifest.jsonl \
     --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir $PT mine=runs/style_dp/dp-style-encoder.pt
 ```
 
-`python -m supertonic_tts.training.reconstruct_validation` writes the worst-reconstructed validation clips of an autoencoder checkpoint for
+`python -m open_supertonic_tts.training.reconstruct_validation` writes the worst-reconstructed validation clips of an autoencoder checkpoint for
 listening.
 
 ## Exporting checkpoints

@@ -13,7 +13,7 @@ import math
 import pytest
 import torch
 
-from supertonic_tts.utils.style import Style
+from open_supertonic_tts.utils.style import Style
 
 
 def _hub_available() -> bool:
@@ -36,7 +36,7 @@ def test_style_roundtrip(tmp_path):
 
 
 def test_export_kind_detection():
-    from supertonic_tts.export import _kind
+    from open_supertonic_tts.export import _kind
 
     sd = lambda *prefixes: {"state_dict": {f"{p}w": 0 for p in prefixes}}  # noqa: E731
     assert _kind(sd("encoder.", "decoder.")) == "autoencoder"
@@ -51,7 +51,7 @@ def test_export_kind_detection():
 
 @hub
 def test_text_vectorizer():
-    from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
+    from open_supertonic_tts.models.modules.text_vectorizer import TextVectorizer
 
     v = TextVectorizer()
     ids, msk = v.tokenize(["Hello world.", "Hola."], lang_seq=["en", "es"])
@@ -61,8 +61,8 @@ def test_text_vectorizer():
 
 @pytest.fixture(scope="module")
 def tts_pt():
-    from supertonic_tts import SupertonicTTS
-    return SupertonicTTS.from_pretrained(backend="pt")
+    from open_supertonic_tts import OpenSupertonicTTS
+    return OpenSupertonicTTS.from_pretrained(backend="pt")
 
 
 @hub
@@ -75,9 +75,9 @@ def test_synthesize_preset(tts_pt):
 
 @hub
 def test_onnx_and_pt_backends_match(tts_pt):
-    from supertonic_tts import SupertonicTTS
+    from open_supertonic_tts import OpenSupertonicTTS
 
-    tts_onnx = SupertonicTTS.from_pretrained(backend="onnx", voice_cloning=False)
+    tts_onnx = OpenSupertonicTTS.from_pretrained(backend="onnx", voice_cloning=False)
     a = tts_pt.synthesize("Same weights.", voice="M2", n_steps=2, seed=1)
     b = tts_onnx.synthesize("Same weights.", voice="M2", n_steps=2, seed=1)
     assert a.shape == b.shape

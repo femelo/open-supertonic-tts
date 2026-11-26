@@ -73,9 +73,9 @@ cached (`~/.cache/huggingface`).
 ## Quick start
 
 ```python
-from supertonic_tts import SupertonicTTS
+from open_supertonic_tts import OpenSupertonicTTS
 
-tts = SupertonicTTS.from_pretrained(device="cuda")          # or "cpu"
+tts = OpenSupertonicTTS.from_pretrained(device="cuda")          # or "cpu"
 wav = tts.synthesize("Hello! This is Supertonic, running in PyTorch.", voice="F1")
 tts.save_wav(wav, "hello.wav")
 
@@ -99,10 +99,10 @@ supertonic-tts voices                                                           
 ### PyTorch or ONNX weights
 
 ```python
-tts = SupertonicTTS.from_pretrained(backend="pt")     # fdemelo/open-supertonic2-pytorch (default)
-tts = SupertonicTTS.from_pretrained(backend="onnx")   # Supertone/supertonic-2, ONNX weights loaded into PyTorch
-tts = SupertonicTTS.from_pretrained("path/to/dir")    # local directory, Hub layout (pt/ or onnx/, voice_styles/)
-tts = SupertonicTTS.from_pretrained(voice_cloning=False)  # skip the speech and style encoders
+tts = OpenSupertonicTTS.from_pretrained(backend="pt")     # fdemelo/open-supertonic2-pytorch (default)
+tts = OpenSupertonicTTS.from_pretrained(backend="onnx")   # Supertone/supertonic-2, ONNX weights loaded into PyTorch
+tts = OpenSupertonicTTS.from_pretrained("path/to/dir")    # local directory, Hub layout (pt/ or onnx/, voice_styles/)
+tts = OpenSupertonicTTS.from_pretrained(voice_cloning=False)  # skip the speech and style encoders
 ```
 
 | | `backend="pt"` | `backend="onnx"` |
@@ -113,7 +113,8 @@ tts = SupertonicTTS.from_pretrained(voice_cloning=False)  # skip the speech and 
 
 Both backends produce bit-identical audio for the same seed. The `.pt` files are pickled `nn.Module`s and are loaded
 with `torch.load(..., weights_only=False)`, so only load them from sources you trust. The ONNX backend reads only
-tensors.
+tensors. Files pickled under the package's former name, `supertonic_tts`, still load once `open_supertonic_tts` is
+imported.
 
 ### Synthesis options
 
@@ -130,14 +131,14 @@ wav = tts.synthesize(
 
 ### Lower-level API
 
-`SupertonicTTS` wraps the following modules:
+`OpenSupertonicTTS` wraps the following modules:
 
 ```python
-from supertonic_tts.models.speech_generator import SpeechGenerator
-from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
-from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
-from supertonic_tts.utils.style import Style
-from supertonic_tts.utils import hub
+from open_supertonic_tts.models.speech_generator import SpeechGenerator
+from open_supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechDecoder
+from open_supertonic_tts.models.modules.text_vectorizer import TextVectorizer
+from open_supertonic_tts.utils.style import Style
+from open_supertonic_tts.utils import hub
 
 onnx_dir = hub.download_onnx_models()                  # or: pt_dir = hub.download_pt_models()
 gen = SpeechGenerator(); gen.load_from_onnx(str(onnx_dir)); gen.eval()   # gen.load_from_pt(str(pt_dir))
@@ -218,15 +219,15 @@ voice-cloning encoders, and the commands for every stage.
 | 3. Voice-cloning encoders | speech encoder alignment, TTL and DP style encoders | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling`, plus the latent and style-set tools |
 | 4. Evaluation | – | `supertonic-eval-style`, `eval_dp_style` |
 
-All training code is in the `supertonic_tts.training` package. Tools without a `supertonic-*` command run as
-`python -m supertonic_tts.training.<module>`. Trainer checkpoints become release files with
+All training code is in the `open_supertonic_tts.training` package. Tools without a `supertonic-*` command run as
+`python -m open_supertonic_tts.training.<module>`. Trainer checkpoints become release files with
 `supertonic-export CHECKPOINT OUTPUT_DIR`.
 
 ## Repository layout
 
 ```
-src/supertonic_tts/
-├── pipeline.py                     # SupertonicTTS: from_pretrained, synthesize, clone_voice
+src/open_supertonic_tts/
+├── pipeline.py                     # OpenSupertonicTTS: from_pretrained, synthesize, clone_voice
 ├── cli.py                          # supertonic-tts synthesize | clone | voices
 ├── export.py                       # checkpoint → release .pt files
 ├── models/

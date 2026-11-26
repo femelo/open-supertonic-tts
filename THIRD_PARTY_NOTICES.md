@@ -1,7 +1,7 @@
 Third-party notices
 ===================
 
-supertonic_tts/models/modules/text_vectorizer.py
+open_supertonic_tts/models/modules/text_vectorizer.py
 ------------------------------------------------
 The text normalization (``TextVectorizer._preprocess_text``) and the use of
 ``unicode_indexer.json`` follow the sample code of Supertonic
@@ -30,7 +30,7 @@ License:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-supertonic_tts/audio/model/silero_vad.onnx
+open_supertonic_tts/audio/model/silero_vad.onnx
 ------------------------------------------
 Silero VAD model (https://github.com/snakers4/silero-vad), distributed under
 the MIT License:
