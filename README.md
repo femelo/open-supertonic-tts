@@ -1,4 +1,4 @@
-# open-supertonic-tts
+# Open Supertonic TTS
 
 An open PyTorch reimplementation of **SupertonicTTS** ([Supertone's Supertonic 2](https://huggingface.co/Supertone/supertonic-2)):
 fast multilingual text-to-speech with **inference** from either the official ONNX weights or PyTorch weights, the full
