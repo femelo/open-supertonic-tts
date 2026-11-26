@@ -7,7 +7,7 @@ vocoder uses as input — exactly what the encoder should learn to reproduce.
 
 Usage
 -----
-python -m supertonic_tts.generate_golden_dataset \
+python -m supertonic_tts.training.generate_golden_dataset \
     --onnx-dir onnx \
     --styles-dir voice_styles \
     --output-dir /data/golden_dataset \
@@ -29,7 +29,7 @@ import torchaudio
 from supertonic_tts.utils import hub
 
 logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
-_LOGGER = logging.getLogger("supertonic_tts.generate_golden")
+_LOGGER = logging.getLogger("supertonic_tts.training.generate_golden")
 
 # ---------------------------------------------------------------------------
 # Multilingual text prompts — 60 sentences per language, covering:

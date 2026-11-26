@@ -18,7 +18,7 @@ copy).
 
 Usage
 -----
-python training/precompute_degraded_latents.py \\
+python -m supertonic_tts.training.precompute_degraded_latents \\
     --manifest   tts_datasets/style_train/latents.jsonl \\
     --encoder    pt/speech-encoder.pt \\
     --output-dir tts_datasets/style_train/degraded \\
@@ -85,7 +85,7 @@ def main() -> None:
     from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
         TemporalLatentCompressor,
     )
-    from supertonic_tts.train_style_encoders import _load_speech_encoder
+    from supertonic_tts.training.train_style_encoders import _load_speech_encoder
 
     entries = [json.loads(l) for l in open(args.manifest, encoding="utf-8") if l.strip()]
     args.output_dir.mkdir(parents=True, exist_ok=True)

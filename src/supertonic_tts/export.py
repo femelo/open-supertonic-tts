@@ -72,11 +72,11 @@ def export_checkpoint(checkpoint: str | Path, output_dir: str | Path) -> list[Pa
             files |= {"duration_predictor.pt": g.dur_predictor.duration_predictor,
                       "dp-style-encoder.pt": g.dur_predictor.style_encoder}
     elif kind == "style_sampling":
-        from supertonic_tts.train_style_encoder_sampling import StyleEncoderSamplingModel
+        from supertonic_tts.training.train_style_encoder_sampling import StyleEncoderSamplingModel
         m = StyleEncoderSamplingModel.load_from_checkpoint(str(checkpoint), map_location="cpu")
         files = {"ttl-style-encoder.pt": m.ttl_style_encoder}
     else:
-        from supertonic_tts import train_style_encoders as t
+        from supertonic_tts.training import train_style_encoders as t
         cls = {"style_distill": t.StyleEncoderModel, "style_ttl": t.StyleEncoderTTLModel,
                "style_dp": t.StyleEncoderDPModel}[kind]
         m = cls.load_from_checkpoint(str(checkpoint), map_location="cpu")

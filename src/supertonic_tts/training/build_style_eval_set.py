@@ -21,7 +21,7 @@ Writes to --output-dir:
 
 Usage
 -----
-python training/build_style_eval_set.py \\
+python -m supertonic_tts.training.build_style_eval_set \\
     --manifest   data/latents.jsonl \\
     --base-dir   . \\
     --encoder    pt/speech-encoder.pt \\
@@ -107,7 +107,7 @@ def encode_references(items: list[dict], out_dir: Path, encoder_path: str, devic
     from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
         TemporalLatentCompressor,
     )
-    from supertonic_tts.train_style_encoders import _load_speech_encoder
+    from supertonic_tts.training.train_style_encoders import _load_speech_encoder
 
     lat_dir = out_dir / "latents"
     lat_dir.mkdir(parents=True, exist_ok=True)
@@ -129,7 +129,7 @@ def process_external(name: str, path: Path, lang: str, out_dir: Path, encoder_pa
     from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
         TemporalLatentCompressor,
     )
-    from supertonic_tts.train_style_encoders import _load_speech_encoder
+    from supertonic_tts.training.train_style_encoders import _load_speech_encoder
 
     cache = out_dir / "external" / "cache"
     cache.mkdir(parents=True, exist_ok=True)
@@ -145,7 +145,7 @@ def process_external(name: str, path: Path, lang: str, out_dir: Path, encoder_pa
 
     text = None
     if lang in TOKENIZER_LANGS and transcriber is not None:
-        from supertonic_tts.eval_style import to_16k
+        from supertonic_tts.training.eval_style import to_16k
         text = transcriber([to_16k(audio)], lang)[0].lower()
         _LOG.info("%s transcript: %s", name, text)
     return {
@@ -180,7 +180,7 @@ def main() -> None:
     encode_references(items, args.output_dir, args.encoder, args.device)
 
     if args.external:
-        from supertonic_tts.eval_style import Transcriber
+        from supertonic_tts.training.eval_style import Transcriber
         transcriber = Transcriber(device=args.device)
         for spec in args.external:
             name, _, rest = spec.partition("=")

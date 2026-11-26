@@ -10,7 +10,7 @@ warning since they are too short to provide a full crop for the TTL encoder.
 
 Usage
 -----
-python training/precompute_latents.py \\
+python -m supertonic_tts.training.precompute_latents \\
     --dataset     /data/train/dataset.jsonl \\
     --encoder     pt/speech-encoder.pt \\
     --output-dir  /data/train/latents/ \\

@@ -19,7 +19,7 @@ from supertonic_tts.audio import cache_norm_audio
 from supertonic_tts.__version__ import __version__ as _version
 
 
-_LOGGER = logging.getLogger("supertonic_tts.preprocess")
+_LOGGER = logging.getLogger("supertonic_tts.training.preprocess")
 
 
 @dataclass

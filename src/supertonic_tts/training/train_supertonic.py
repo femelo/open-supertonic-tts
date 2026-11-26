@@ -29,7 +29,7 @@ from supertonic_tts.data.dataset import UtteranceDataModule
 from supertonic_tts.lightning import SupertonicModel
 
 
-_LOGGER = logging.getLogger("supertonic_tts.train_supertonic")
+_LOGGER = logging.getLogger("supertonic_tts.training.train_supertonic")
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

@@ -11,7 +11,7 @@ degradation (supertonic_tts.audio.degrade, seeded from the item id) before
 encoding; the reference *audio* path stays clean, so SIM-o still measures
 similarity to the clean speaker.  The chain is stored as ``ref.degraded``.
 
-    python training/reencode_eval_set.py --eval-dir tts_datasets/style_eval \\
+    python -m supertonic_tts.training.reencode_eval_set --eval-dir tts_datasets/style_eval \\
         --encoder runs/encoder_distill/speech-encoder-best.pt --output-dir tts_datasets/style_eval_distill
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ import zlib
 from supertonic_tts.audio.degrade import degrade, rms_normalize
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechPreprocessor
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import TemporalLatentCompressor
-from supertonic_tts.train_style_encoders import _load_speech_encoder
+from supertonic_tts.training.train_style_encoders import _load_speech_encoder
 
 
 def main() -> None:

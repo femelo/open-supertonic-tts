@@ -8,7 +8,7 @@ Output structure: <output-dir>/<lang>/<rank>_score<value>.wav
 
 Usage
 -----
-python training/reconstruct_validation.py \\
+python -m supertonic_tts.training.reconstruct_validation \\
     --checkpoint runs/autoencoder/last.ckpt \\
     --val-dataset data/val_en.jsonl data/val_fr.jsonl \\
     --output-dir /tmp/worst_clips

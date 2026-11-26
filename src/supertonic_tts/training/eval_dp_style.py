@@ -14,7 +14,7 @@ reference itself (same-utterance, an optimistic oracle) for the first encoder.
 With --degrade, the style clips pass through a random channel degradation
 (seeded from the item id) before encoding.
 
-    python training/eval_dp_style.py --eval-set tts_datasets/style_eval/eval_manifest.jsonl \\
+    python -m supertonic_tts.training.eval_dp_style --eval-set tts_datasets/style_eval/eval_manifest.jsonl \\
         --speech-encoder runs/encoder_distill/speech-encoder-best.pt --pt-dir pt \\
         v2=pt/dp-style-encoder.pt new=runs/style_dp/dp_style_encoder.pt
 """
@@ -37,7 +37,7 @@ from supertonic_tts.models.modules.duration.duration_prediction import DurationP
 from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import SpeechPreprocessor
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import TemporalLatentCompressor
 from supertonic_tts.models.modules.text_vectorizer import TextVectorizer
-from supertonic_tts.train_style_encoders import _load_speech_encoder
+from supertonic_tts.training.train_style_encoders import _load_speech_encoder
 
 
 def main() -> None:

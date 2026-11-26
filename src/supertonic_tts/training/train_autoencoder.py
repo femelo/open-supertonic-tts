@@ -5,7 +5,7 @@ and full TTS datasets; only the audio / spectrogram columns are used.
 
 Usage example
 -------------
-python -m supertonic_tts.train_autoencoder \
+python -m supertonic_tts.training.train_autoencoder \
     --dataset /path/to/dataset.jsonl \
     --output-dir ./runs/autoencoder \
     --max-epochs 500 \
@@ -38,7 +38,7 @@ config.triton.cudagraph_skip_dynamic_graphs = True
 config.triton.cudagraphs = False  # disable CUDA graph capture; private pool was eating ~9GB
 
 
-_LOGGER = logging.getLogger("supertonic_tts.train_autoencoder")
+_LOGGER = logging.getLogger("supertonic_tts.training.train_autoencoder")
 
 
 class TerminalMetricsCallback(lightning.Callback):

@@ -26,7 +26,7 @@ later runs.
 
 Usage
 -----
-python -m supertonic_tts.eval_style \\
+python -m supertonic_tts.training.eval_style \\
     --eval-set data/style_eval/eval_manifest.jsonl \\
     --pt-dir pt \\
     --output-dir runs/style_eval \\
@@ -48,7 +48,7 @@ import jiwer
 import torch
 import torchaudio
 
-_LOGGER = logging.getLogger("supertonic_tts.eval_style")
+_LOGGER = logging.getLogger("supertonic_tts.training.eval_style")
 
 SR = 44100
 SV_SR = 16000

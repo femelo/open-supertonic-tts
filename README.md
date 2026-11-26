@@ -212,13 +212,15 @@ voice-cloning encoders, and the commands for every stage.
 
 | Stage | Trains | Commands |
 |---|---|---|
-| 0. Data | – | `training/prepare_encoder_data.py`, `supertonic-preprocess`, `training/split_dataset.py` |
+| 0. Data | – | `prepare_encoder_data`, `supertonic-preprocess`, `split_dataset` |
 | 1. Speech autoencoder | speech encoder + vocoder (or encoder only) | `supertonic-train-autoencoder` |
 | 2. Text-to-speech | text-to-latent model, duration predictor | `supertonic-train-tts --training-mode ttl` / `dp` |
-| 3. Voice-cloning encoders | speech encoder alignment, TTL and DP style encoders | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling`, plus `training/` data scripts |
-| 4. Evaluation | – | `supertonic-eval-style`, `training/eval_dp_style.py` |
+| 3. Voice-cloning encoders | speech encoder alignment, TTL and DP style encoders | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling`, plus the latent and style-set tools |
+| 4. Evaluation | – | `supertonic-eval-style`, `eval_dp_style` |
 
-Trainer checkpoints become release files with `supertonic-export CHECKPOINT OUTPUT_DIR`.
+All training code is in the `supertonic_tts.training` package. Tools without a `supertonic-*` command run as
+`python -m supertonic_tts.training.<module>`. Trainer checkpoints become release files with
+`supertonic-export CHECKPOINT OUTPUT_DIR`.
 
 ## Repository layout
 
@@ -240,15 +242,19 @@ src/supertonic_tts/
 ├── data/                           # datasets, collation, speaker labels
 ├── utils/                          # Hub downloads, voice-style JSON
 ├── lightning.py                    # Lightning modules: autoencoder, TTS
-├── preprocess.py                   # supertonic-preprocess
-├── train_autoencoder.py            # stage 1
-├── train_supertonic.py             # stage 2
-├── generate_golden_dataset.py      # stage 3a
-├── train_encoder_distill.py        # stage 3b
-├── train_style_encoders.py         # stage 3d (distill / ttl / dp)
-├── train_style_encoder_sampling.py # stage 3d (released TTL method)
-└── eval_style.py                   # stage 4
-training/                           # data preparation, latent precomputation, style train/eval sets, evaluation
+└── training/                       # all training code (see TRAINING.md)
+    ├── preprocess.py               # supertonic-preprocess
+    ├── prepare_encoder_data.py, split_dataset.py               # stage 0
+    ├── train_autoencoder.py        # stage 1
+    ├── train_supertonic.py         # stage 2
+    ├── generate_golden_dataset.py  # stage 3a
+    ├── train_encoder_distill.py    # stage 3b
+    ├── precompute_latents.py, precompute_degraded_latents.py,
+    │   build_style_eval_set.py, build_style_train_set.py      # stage 3c
+    ├── train_style_encoders.py     # stage 3d (distill / ttl / dp)
+    ├── train_style_encoder_sampling.py  # stage 3d (released TTL method)
+    ├── eval_style.py, eval_dp_style.py, reencode_eval_set.py  # stage 4
+    └── reconstruct_validation.py   # autoencoder listening check
 scripts/                            # ONNX ⇄ PyTorch conversions
 tests/                              # pytest
 TRAINING.md                         # training procedure and commands

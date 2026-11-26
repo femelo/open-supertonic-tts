@@ -21,7 +21,7 @@ latents, while keeping it a good encoder of real speech:
 
 Usage
 -----
-python -m supertonic_tts.train_encoder_distill \\
+python -m supertonic_tts.training.train_encoder_distill \\
     --golden tts_datasets/golden/golden_dataset.jsonl \\
     --real tts_datasets/style_train/style_train.jsonl \\
     --encoder pt/speech-encoder.pt \\
@@ -48,9 +48,9 @@ from supertonic_tts.models.modules.speech_autoencoding.speech_autoencoder import
 from supertonic_tts.models.modules.text_to_latent_encoding.temporal_compressor import (
     TemporalLatentCompressor,
 )
-from supertonic_tts.train_style_encoders import _load_speech_encoder
+from supertonic_tts.training.train_style_encoders import _load_speech_encoder
 
-_LOG = logging.getLogger("supertonic_tts.train_encoder_distill")
+_LOG = logging.getLogger("supertonic_tts.training.train_encoder_distill")
 HOP = 512
 KC = 6  # temporal compression of the latents
 

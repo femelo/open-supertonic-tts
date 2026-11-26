@@ -18,7 +18,7 @@ lowers the L1 loss and produces mumbled speech (see train_style_encoders
 
 Usage
 -----
-python -m supertonic_tts.train_style_encoder_sampling \\
+python -m supertonic_tts.training.train_style_encoder_sampling \\
     --pt-dir pt --latent-dataset <manifest of 2–6 s utterances> \\
     --exclude-speakers tts_datasets/style_eval/heldout_speakers.json \\
     --cross-utterance --voice-styles-dir voice_styles \\
@@ -43,7 +43,7 @@ from supertonic_tts.models.modules.speaker_losses import (
     _autocorrelation_pitch_loss,
     _wavlm_speaker_loss,
 )
-from supertonic_tts.train_style_encoders import (
+from supertonic_tts.training.train_style_encoders import (
     LatentDataModule,
     StyleEncoderTTLModel,
     TTLTerminalMetricsCallback,
@@ -53,7 +53,7 @@ from supertonic_tts.train_style_encoders import (
     build_arg_parser,
 )
 
-_LOGGER = logging.getLogger("supertonic_tts.train_style_encoder_sampling")
+_LOGGER = logging.getLogger("supertonic_tts.training.train_style_encoder_sampling")
 
 AUDIO_SR = 44100
 SAMPLES_PER_FRAME = 6 * 512  # compressed latent frame → audio samples

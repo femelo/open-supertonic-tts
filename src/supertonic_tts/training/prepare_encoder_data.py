@@ -8,16 +8,16 @@ The script downloads each dataset, converts it to a layout that
 Usage
 -----
 # Minimal – download everything to ~/data and preprocess at 44100 Hz
-python training/prepare_encoder_data.py --data-dir ~/data/encoder
+python -m supertonic_tts.training.prepare_encoder_data --data-dir ~/data/encoder
 
 # Skip already-downloaded archives
-python training/prepare_encoder_data.py --data-dir ~/data/encoder --skip-download
+python -m supertonic_tts.training.prepare_encoder_data --data-dir ~/data/encoder --skip-download
 
 # Process only specific datasets
-python training/prepare_encoder_data.py --data-dir ~/data/encoder --datasets libriTTS slr83 slr86
+python -m supertonic_tts.training.prepare_encoder_data --data-dir ~/data/encoder --datasets libriTTS slr83 slr86
 
 # Use 16 CPU workers for VAD / spectrogram computation
-python training/prepare_encoder_data.py --data-dir ~/data/encoder --max-workers 16
+python -m supertonic_tts.training.prepare_encoder_data --data-dir ~/data/encoder --max-workers 16
 """
 from __future__ import annotations
 
@@ -880,7 +880,7 @@ def run_preprocess(
         return jsonl_path
 
     cmd = [
-        sys.executable, "-m", "supertonic_tts.preprocess",
+        sys.executable, "-m", "supertonic_tts.training.preprocess",
         "--input-dir", str(input_dir),
         "--output-dir", str(output_dir),
         "--language", lang,

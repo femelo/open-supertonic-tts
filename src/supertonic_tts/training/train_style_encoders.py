@@ -14,7 +14,7 @@ Pipeline per step:
 
 Usage
 -----
-python -m supertonic_tts.train_style_encoders \\
+python -m supertonic_tts.training.train_style_encoders \\
     --golden-dataset /data/golden_dataset/golden_dataset.jsonl \\
     --encoder encoder.pt \\
     --output-dir runs/style_encoders
@@ -65,7 +65,7 @@ from supertonic_tts.models.modules.text_to_latent_encoding.reference_crop import
 from supertonic_tts.models.modules.helpers import length_to_mask
 
 
-_LOGGER = logging.getLogger("supertonic_tts.train_style_encoders")
+_LOGGER = logging.getLogger("supertonic_tts.training.train_style_encoders")
 
 
 def _load_speech_encoder(path: str) -> SpeechEncoder:
@@ -1406,14 +1406,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="JSON",
         help="Held-out speakers to leave out of training (heldout_speakers.json from "
-             "training/build_style_eval_set.py)",
+             "supertonic_tts.training.build_style_eval_set)",
     )
     td.add_argument(
         "--ref-degrade-prob",
         type=float,
         default=0.0,
         help="ttl mode: probability of reading a reference from a channel-degraded copy "
-             "(degraded_latent_paths, from training/precompute_degraded_latents.py); the "
+             "(degraded_latent_paths, from supertonic_tts.training.precompute_degraded_latents); the "
              "target stays clean",
     )
     td.add_argument(
