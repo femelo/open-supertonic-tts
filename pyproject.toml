@@ -3,25 +3,50 @@ requires = ["setuptools>=61"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "supertonic-tts"
+name = "open-supertonic-tts"
 version = "1.0.0rc0"
+description = "Open PyTorch reimplementation of SupertonicTTS (Supertonic 2) with training code and voice cloning"
+readme = "README.md"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
     "torch",
     "torchaudio",
-    "lightning>=2.4",
-    "librosa",
     "numpy",
-    "scipy",
-    "transformers",
-    "huggingface_hub",
+    "huggingface_hub>=0.20",   # from_pretrained: snapshot_download, list_repo_files
+    "onnx",            # loading the official ONNX weights into PyTorch
+    "onnxruntime",     # Silero VAD (preprocessing)
+    "lightning>=2.4",
+    "transformers",    # WavLM / x-vector losses
+    "librosa",
+    "soundfile",       # torchaudio audio I/O backend
+    "tqdm",
+    "rich",
     "wandb",
-    "onnx",
 ]
 
+[project.optional-dependencies]
+eval = ["jiwer"]   # WER/CER in open_supertonic_tts.training.eval_style (also needs transformers Whisper)
+
+[project.urls]
+Repository = "https://github.com/femelo/open-supertonic-tts"
+Weights = "https://huggingface.co/fdemelo/open-supertonic2-pytorch"
+Paper = "https://arxiv.org/abs/2503.23108"
+
 [project.scripts]
-supertonic-preprocess = "supertonic_tts.preprocess:main"
-supertonic-train-autoencoder = "supertonic_tts.train_autoencoder:main"
+supertonic-tts = "open_supertonic_tts.cli:main"
+supertonic-preprocess = "open_supertonic_tts.training.preprocess:main"
+supertonic-train-autoencoder = "open_supertonic_tts.training.train_autoencoder:main"
+supertonic-train-tts = "open_supertonic_tts.training.train_supertonic:main"
+supertonic-generate-golden = "open_supertonic_tts.training.generate_golden_dataset:main"
+supertonic-train-encoder-distill = "open_supertonic_tts.training.train_encoder_distill:main"
+supertonic-train-style = "open_supertonic_tts.training.train_style_encoders:main"
+supertonic-train-style-sampling = "open_supertonic_tts.training.train_style_encoder_sampling:main"
+supertonic-export = "open_supertonic_tts.export:main"
+supertonic-eval-style = "open_supertonic_tts.training.eval_style:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+open_supertonic_tts = ["audio/model/*.onnx", "assets/*.pt"]

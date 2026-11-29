@@ -208,6 +208,7 @@ __marimo__/
 
 # Assets
 assets/
+!src/open_supertonic_tts/assets/
 
 # PyTorch Lightning
 lightning_logs/

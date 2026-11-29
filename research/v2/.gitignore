@@ -1,0 +1,10 @@
+# artifacts the scripts write next to themselves
+*.pt
+*.jsonl
+*.json
+*.log
+*.npy
+guided/
+walk_emb/
+cm_emb/
+__pycache__/
