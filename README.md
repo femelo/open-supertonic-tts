@@ -27,9 +27,12 @@ fast multilingual text-to-speech with **inference** from either the official ONN
    ([Kim et al., arXiv:2503.23108](https://arxiv.org/abs/2503.23108)). Claude Code agents were used for debugging,
    for documentation, and for mapping the public Supertonic weights onto the model as written here.
 2. **Training data and fidelity.** The modules Supertone did not publish (the speech encoder and the two style
-   encoders) were trained on two kinds of data:
+   encoders) were trained on three kinds of data:
    - the public datasets the paper lists for training the speech autoencoder (Table 9, p. 22);
-   - synthetic data from the public Supertonic model, generated with its published voice styles (M1–M5, F1–F5).
+   - synthetic data from the public Supertonic model, generated with its published voice styles (M1–M5, F1–F5) and
+     with new styles sampled from the region of style space in which the model still speaks clearly;
+   - recordings of about 1,200 English speakers from those datasets, each paired with a voice style found for that
+     speaker by a search through the frozen model.
 
    The models produced by this repository's recipes are therefore only approximations of Supertone's actual model.
 3. **Training strategy.** I devised the training strategy and the order of the stages by hand. Claude Code agents were used
@@ -182,9 +185,10 @@ supertonic-tts clone speaker.wav --refine-steps 150 -o speaker.json
 
 #### Refinement
 
-The style encoders compute a style in one pass, but on many voices it lands only near the speaker. On 20 VCTK
-speakers from the training data they average 0.742 speaker similarity to the speaker's real recordings, below simply
-choosing the best of the ten preset voices for each speaker (0.761).
+The style encoders compute a style in one pass. On 20 VCTK speakers from their training data they average 0.872
+speaker similarity to the speaker's real recordings, against 0.761 for the best of the ten preset voices picked for
+each speaker. On 229 speakers held out of training the average is 0.875, against 0.794 for the previous release of the
+encoders (see the [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#evaluation)).
 
 `refine_steps` (or `tts.refine_voice(style, audio)`) starts from the encoders' style and fits its TTL tokens to the
 reference by gradient descent ([`refine.py`](src/open_supertonic_tts/refine.py)):
@@ -199,12 +203,15 @@ reference by gradient descent ([`refine.py`](src/open_supertonic_tts/refine.py))
 | 20 VCTK training speakers, p225–p246 | Speaker similarity | Better than the best preset | WER (Whisper) |
 |---|---|---|---|
 | Best preset voice for each speaker | 0.761 | – | – |
-| Encoders only | 0.742 | 7 / 20 | 0.0 % |
-| **Encoders + refinement, 150 steps** | **0.844** | **17 / 20** | 2.1 % (worst 17 %) |
+| Encoders only | 0.872 | 17 / 20 | 0.6 % (worst 5 %) |
+| **Encoders + refinement, 150 steps** | **0.888** | **18 / 20** | 0.9 % (worst 5 %) |
+| *Previous encoders, for comparison* | *0.742* | *7 / 20* | *0.0 %* |
+| *Previous encoders + refinement* | *0.844* | *17 / 20* | *2.1 % (worst 17 %)* |
 
 Similarity is WavLM-SV, a different model from the ones refinement optimizes, between speech generated for a sentence
-and the speaker's real recording of it (mean of 2 seeds). Refinement also helped the held-out speaker p251
-(0.81 → 0.89) and LJSpeech, a voice outside the training data (0.82 → 0.86).
+and the speaker's real recording of it (mean of 2 seeds). Refinement now adds less, because the encoders start much
+closer to the speaker. On the held-out speaker p251 (0.82) and on LJSpeech, a voice outside the training data (0.89),
+it found no better style and returned the encoders' style unchanged.
 
 Results vary between runs: the optimization is sensitive to small numerical differences, and the same voice can end
 0.1 apart. If a refined voice disappoints, run it again with another `seed` (`tts.refine_voice(style, audio, seed=1)`)
@@ -213,10 +220,14 @@ and listen to the result.
 - **References:** about 3–10 s of clean speech from one speaker works best. Longer references are split into chunks of
   at most 9 s, and the TTL styles of the chunks are averaged (`single_crop=True` uses only the first 9 s). The DP style
   (speaking rate) uses the whole reference.
-- **Robustness:** the encoders were trained with references degraded by reverb, EQ, band limits, noise, codecs and
-  clipping. Old archival recordings remain a weak spot.
-- **Quality:** with the encoders alone, similarity is close to that of the best preset voice and varies a lot between
-  speakers; refinement brings it clearly above (see above). See the
+- **Robustness:** the TTL style encoder was trained with references degraded by EQ, band limits, reverb and noise
+  (not codecs or clipping). Degraded references cost it more similarity than they cost the previous encoders, although
+  it stays ahead on English. Old archival recordings remain a weak spot.
+- **Languages:** the real recordings the encoders were trained on are English. On Spanish and French references they
+  do about as well as the previous encoders. On two recordings in a language absent from all training (Kabyle) they
+  did clearly worse.
+- **Quality:** with the encoders alone, similarity is above that of the best preset voice for most speakers;
+  refinement adds a little on some voices. See the
   [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch) for the full evaluation and limitations.
 - **Consent:** clone a voice only with the consent of its owner. The model license forbids impersonation and
   undisclosed synthetic speech.
@@ -239,8 +250,8 @@ not in the training subset). It was chosen before any results were seen.
 
 *"She can scoop these things into three red bags, and we will go meet her Wednesday at the train station."*
 
-- **Encoders only: 0.58**, below the nearest preset voice (0.67). **With refinement: 0.82.** Two real recordings of
-  the speaker score 0.97 against each other. All clips transcribe exactly (Whisper).
+- **Encoders only: 0.87**, against 0.67 for the nearest preset voice. **With refinement: 0.95.** Two real recordings
+  of the speaker score 0.97 against each other. All clips transcribe exactly (Whisper).
 
 #### p251 (held out)
 
@@ -253,8 +264,8 @@ p251 was held out of the style-encoder training.
 *"Six spoons of fresh snow peas, five thick slabs of blue cheese, and maybe a snack for her brother Bob."*
 
 - **Encoders only: 0.82**, against 0.63 for the nearest preset and 0.95 between two real recordings.
-  **With refinement: 0.74 in this run**, lower than the encoders alone. Another refinement run of the same voice reached
-  0.89, which shows how much runs vary. All clips transcribe exactly.
+  Refinement found no better style and returned the encoders' style, so the two generated clips are identical.
+  All clips transcribe exactly.
 
 ```python
 tts = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch")

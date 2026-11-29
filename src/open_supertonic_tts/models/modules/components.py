@@ -459,18 +459,14 @@ class StyleCrossAttention(nn.Module):
         returns: (B, 50, dim)  — attention projection
         """
         Dh = self.Dh
+        H = self.W_key.out_features // Dh  # 2 in every Supertone module
 
-        # Keys from latent: (B, T, 256) → split → stack → (2, B, T, 128)
-        k = self.W_key(kv)
-        k0, k1 = k.split(Dh, dim=-1)
-        k_stack = torch.cat([k0.unsqueeze(0), k1.unsqueeze(0)], dim=0).transpose(
-            2, 3
-        )  # (2, B, 128, T)
+        def heads(t: torch.Tensor) -> torch.Tensor:  # (B, N, H·Dh) → (H, B, N, Dh)
+            return t.reshape(*t.shape[:-1], H, Dh).permute(2, 0, 1, 3)
 
-        # Values from latent: (B, T, 256) → split → stack → (2, B, T, 128)
-        v = self.W_value(kv)
-        v0, v1 = v.split(Dh, dim=-1)
-        v_stack = torch.cat([v0.unsqueeze(0), v1.unsqueeze(0)], dim=0)  # (2, B, T, 128)
+        # Keys / values from latent frames: (B, T, n_units) → (H, B, Dh, T) / (H, B, T, Dh)
+        k_stack = heads(self.W_key(kv)).transpose(2, 3)
+        v_stack = heads(self.W_value(kv))
 
         # Query
         if q is None:
@@ -478,13 +474,9 @@ class StyleCrossAttention(nn.Module):
                 raise ValueError("Either input query or learnable query must be set.")
             q = self.query  # (1, 50, 256)
 
-        q0, q1 = self.W_query(q).split(Dh, dim=-1)
-        q_stack = torch.cat(
-            [q0.unsqueeze(0), q1.unsqueeze(0)], dim=0
-        )  # (2, 1, 50, 128)
-        q_stack = torch.tanh(q_stack)
+        q_stack = torch.tanh(heads(self.W_query(q)))  # (H, 1 or B, 50, Dh)
 
-        # Attention scores: (2, 1, 50, 128) @ (2, B, 128, T) → (2, B, 50, T)
+        # Attention scores: (H, 1, 50, Dh) @ (H, B, Dh, T) → (H, B, 50, T)
         scores = torch.matmul(q_stack, k_stack) / self.scale
 
         if kv_msk is not None:
@@ -495,12 +487,11 @@ class StyleCrossAttention(nn.Module):
         # Softmax over latent frames
         attn_w = nn.functional.softmax(scores, dim=-1)  # (2, B, 50, T)
 
-        # Weighted sum over style: (2, B, 50, T) @ (2, B, T, 128) → (2, B, 50, 128)
+        # Weighted sum over frames: (H, B, 50, T) @ (H, B, T, Dh) → (H, B, 50, Dh)
         out = torch.matmul(attn_w, v_stack)
 
-        # Merge 2 heads: (2, B, 50, 128) → split dim 0 → concat dim 3 → (1, B, 50, 256) → squeeze
-        o0, o1 = out.split(1, dim=0)  # each (1, B, 50, 128)
-        out = torch.cat([o0, o1], dim=-1).squeeze(0)  # (B, 50, 256)
+        # Concatenate heads in order: (H, B, 50, Dh) → (B, 50, H·Dh)
+        out = out.permute(1, 2, 0, 3).reshape(out.size(1), out.size(2), H * Dh)
 
         # Output projection + gate by text mask
         out = self.out_fc(out)

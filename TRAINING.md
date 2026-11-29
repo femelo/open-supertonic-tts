@@ -37,6 +37,11 @@ The text encoder, vector field, duration predictor and vocoder are Supertone's, 
 These steps produced the three released modules Supertone did not publish: `speech-encoder.pt`,
 `ttl-style-encoder.pt` and `dp-style-encoder.pt`.
 
+> **v2 weights.** The steps below describe the first release (v1). In v2, the speech encoder and the TTL style encoder
+> were retrained with a different procedure, summarized in the
+> [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#how-the-new-modules-were-trained). Its training
+> scripts are not in this repository yet. The DP style encoder is unchanged.
+
 1. **Prepare and preprocess the datasets** ([stage 0](#0-data)). Download the public corpora and RMS-normalize them to
    −20 dBFS. Cache the audio and its 228-bin log-mel spectrogram. Assign global speaker ids, then split the
    speakers into disjoint train and validation sets.
