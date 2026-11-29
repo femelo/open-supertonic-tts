@@ -175,12 +175,12 @@ reference audio ─► log-mel ─► speech encoder ─► latents ─┬─►
 ```python
 voice = tts.clone_voice("speaker.wav")        # file (any format/rate) or tensor + sample_rate
 voice = tts.clone_voice(wave, sample_rate=16000)
-voice = tts.clone_voice("speaker.wav", refine_steps=150)   # + refinement: much closer voice, ~45 s on a GPU
+voice = tts.clone_voice("speaker.wav", refine_steps=150)   # + guided refinement: closer voice, ~45 s on a GPU
 voice.save("speaker.json")                    # same format as the presets in voice_styles/
 ```
 
 ```bash
-supertonic-tts clone speaker.wav --refine-steps 150 -o speaker.json
+supertonic-tts clone speaker.wav --refine-steps 150 -o speaker.json   # --refine-method tokens: free token fit
 ```
 
 #### Refinement
@@ -190,32 +190,50 @@ speaker similarity to the speaker's real recordings, against 0.761 for the best 
 each speaker. On 229 speakers held out of training the average is 0.875, against 0.794 for the previous release of the
 encoders (see the [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#evaluation)).
 
-`refine_steps` (or `tts.refine_voice(style, audio)`) starts from the encoders' style and fits its TTL tokens to the
-reference by gradient descent ([`refine.py`](src/open_supertonic_tts/refine.py)):
+`refine_steps` (or `tts.refine_voice(style, audio)`) starts from the encoders' style and fits it to the reference
+([`refine.py`](src/open_supertonic_tts/refine.py)). A few sentences are synthesized differentiably through the frozen
+model, and their x-vector (`unispeech-sat-base-plus-sv`), WavLM timbre and texture statistics and pitch
+autocorrelation are pulled towards the reference's. None of these needs a transcript of the reference. A content term
+keeps the upper WavLM layers close to speech made with the starting style, so the words stay intelligible. Two
+methods are available:
 
-- **Fitting:** a few sentences are synthesized differentiably through the frozen model. Their x-vector
-  (`unispeech-sat-base-plus-sv`), WavLM timbre and texture statistics and pitch autocorrelation are pulled towards
-  the reference's. None of these needs a transcript of the reference.
-- **Staying intelligible:** a content term keeps the upper WavLM layers close to speech made with the starting style
-  (same sentence, noise and length). Every 25 steps a held-out sentence is checked: checkpoints whose content drifts
-  too far are rejected, and the best-scoring remaining one (or the starting style) is returned.
+- **`refine_method="guided"` (default): guided search.** Only the style's position in the span of the ten preset
+  voices (9 numbers) and a shift shared by all 50 tokens (128 numbers) move. The encoders' per-token detail is kept.
+  This is the search used to find training styles for real speakers
+  ([TRAINING.md](TRAINING.md#v2)), which keeps the voice in the region where the model speaks clearly. Every 25 steps
+  a held-out sentence is synthesized. Checkpoints whose content drifts too far are rejected, and the remaining one
+  most similar to the reference by WavLM-SV (`wavlm-base-plus-sv`) is returned if it beats the starting style by at
+  least 0.01.
+- **`refine_method="tokens"`: free token fit.** All 50 × 256 tokens move, with penalties that keep them near the
+  presets' manifold and the starting style. Checkpoints are chosen by the x-vector and timbre score.
+
+| 60 held-out speakers (not in any training) | Speaker similarity | WER (Whisper) | Speakers with WER > 10 % | UTMOS | Worse / better than encoders only |
+|---|---|---|---|---|---|
+| Encoders only | 0.880 | 0.8 % | 0 | 4.42 | – |
+| **Encoders + guided refinement, 150 steps** | **0.906** | **0.8 %** (worst 8 %) | **0** | 4.32 | **2 / 27** |
+| Encoders + token refinement, 150 steps | 0.909 | 2.3 % (worst 19 %) | 5 | 4.29 | 6 / 33 |
+
+Similarity is WavLM-SV between speech generated for two sentences and two *other* recordings of the speaker. Both
+methods gain about as much similarity (the 0.003 between them is within noise), but token refinement often garbles a
+word. The guided method uses WavLM-SV to choose among its checkpoints, the same model as the evaluation, though
+against the reference recording and not the evaluation recordings. Its selection rule was chosen on the 20 VCTK
+speakers below.
 
 | 20 VCTK training speakers, p225–p246 | Speaker similarity | Better than the best preset | WER (Whisper) |
 |---|---|---|---|
 | Best preset voice for each speaker | 0.761 | – | – |
 | Encoders only | 0.872 | 17 / 20 | 0.6 % (worst 5 %) |
-| **Encoders + refinement, 150 steps** | **0.888** | **18 / 20** | 0.9 % (worst 5 %) |
+| **Encoders + guided refinement** | **0.893** | 17 / 20 | 1.2 % (worst 5 %) |
+| Encoders + token refinement | 0.883 | 19 / 20 | 2.8 % (worst 20 %) |
 | *Previous encoders, for comparison* | *0.742* | *7 / 20* | *0.0 %* |
-| *Previous encoders + refinement* | *0.844* | *17 / 20* | *2.1 % (worst 17 %)* |
+| *Previous encoders + token refinement* | *0.844* | *17 / 20* | *2.1 % (worst 17 %)* |
 
-Similarity is WavLM-SV, a different model from the ones refinement optimizes, between speech generated for a sentence
-and the speaker's real recording of it (mean of 2 seeds). Refinement now adds less, because the encoders start much
-closer to the speaker. On the held-out speaker p251 (0.82) and on LJSpeech, a voice outside the training data (0.89),
-it found no better style and returned the encoders' style unchanged.
+Here similarity is against the speaker's real recording of the generated sentence (mean of 2 seeds). With guided
+refinement, LJSpeech, a voice outside the training data, went from 0.89 to 0.94. On the held-out speaker p251 it
+found no better style.
 
-Results vary between runs: the optimization is sensitive to small numerical differences, and the same voice can end
-0.1 apart. If a refined voice disappoints, run it again with another `seed` (`tts.refine_voice(style, audio, seed=1)`)
-and listen to the result.
+Results vary between runs: the optimization is sensitive to small numerical differences. If a refined voice
+disappoints, run it again with another `seed` (`tts.refine_voice(style, audio, seed=1)`) and listen to the result.
 
 - **References:** about 3–10 s of clean speech from one speaker works best. Longer references are split into chunks of
   at most 9 s, and the TTL styles of the chunks are averaged (`single_crop=True` uses only the first 9 s). The DP style
@@ -227,7 +245,7 @@ and listen to the result.
   do about as well as the previous encoders. On two recordings in a language absent from all training (Kabyle) they
   did clearly worse.
 - **Quality:** with the encoders alone, similarity is above that of the best preset voice for most speakers;
-  refinement adds a little on some voices. See the
+  refinement adds about 0.02–0.03 on average and more on some voices. See the
   [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch) for the full evaluation and limitations.
 - **Consent:** clone a voice only with the consent of its owner. The model license forbids impersonation and
   undisclosed synthetic speech.
@@ -264,8 +282,9 @@ p251 was held out of the style-encoder training.
 *"Six spoons of fresh snow peas, five thick slabs of blue cheese, and maybe a snack for her brother Bob."*
 
 - **Encoders only: 0.82**, against 0.63 for the nearest preset and 0.95 between two real recordings.
-  Refinement found no better style and returned the encoders' style, so the two generated clips are identical.
-  All clips transcribe exactly.
+  **With refinement: 0.74 in this run**, lower than the encoders alone. Refinement chose the checkpoint most similar
+  to the reference recording, and here that disagreed with the speaker's other recording. On the 60 held-out speakers
+  above this happened for 2 voices. All clips transcribe exactly.
 
 ```python
 tts = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch")

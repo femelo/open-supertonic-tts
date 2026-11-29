@@ -115,11 +115,36 @@ def test_clone_voice(tts_pt, tmp_path):
 
 
 @hub
-def test_refine_voice(tts_pt):
+@pytest.mark.parametrize("method", ["guided", "tokens"])
+def test_refine_voice(tts_pt, method):
     ref = tts_pt.synthesize("A short reference for refinement.", voice="M3", n_steps=2, seed=5)
     style = tts_pt.clone_voice(ref, sample_rate=tts_pt.sample_rate)
-    refined = tts_pt.refine_voice(style, ref, sample_rate=tts_pt.sample_rate, steps=2, n_ode_steps=2, max_drift=None)
+    refined = tts_pt.refine_voice(style, ref, sample_rate=tts_pt.sample_rate, steps=2, n_ode_steps=2, max_drift=None,
+                                  method=method)
     assert refined.ttl_enc.shape == style.ttl_enc.shape
     assert not torch.equal(refined.ttl_enc, style.ttl_enc)          # the tokens moved
     assert torch.allclose(refined.ttl_enc.norm(dim=-1), torch.ones(1, 50), atol=1e-3)
     assert torch.equal(refined.dur_prd, style.dur_prd)              # duration style untouched
+
+
+@pytest.mark.parametrize("select", ["similarity", "speaker-score"])
+def test_refine_checkpoint_selection(tts_pt, select):
+    """With the drift check on, refinement returns either the start or a checkpoint (never fails)."""
+    ref = tts_pt.synthesize("A short reference for refinement.", voice="M1", n_steps=2, seed=7)
+    style = tts_pt.clone_voice(ref, sample_rate=tts_pt.sample_rate)
+    seen = []
+    out = tts_pt.refine_voice(style, ref, sample_rate=tts_pt.sample_rate, steps=2, n_ode_steps=2,
+                              checkpoint_every=1, select=select, on_checkpoint=lambda k, s: seen.append(s))
+    assert len(seen) == 2
+    assert out is style or any(torch.equal(out.ttl_enc, s.ttl_enc) for s in seen)
+
+
+def test_guided_refine_coordinates(tts_pt):
+    """Guided refinement: its style coordinates are well formed, and with no steps it returns the start."""
+    ref = tts_pt.synthesize("A short reference for refinement.", voice="F2", n_steps=2, seed=3)
+    style = tts_pt.clone_voice(ref, sample_rate=tts_pt.sample_rate)
+    out = tts_pt.refine_voice(style, ref, sample_rate=tts_pt.sample_rate, steps=0, n_ode_steps=2, max_drift=None)
+    assert out is style
+    mu, V, sig, U = tts_pt._refiner._style_coordinates()
+    assert mu.shape == (50, 256) and V.shape == (9, 50 * 256) and sig.shape == (9,)
+    assert torch.allclose(U.T @ U, torch.eye(128, device=U.device), atol=1e-3)

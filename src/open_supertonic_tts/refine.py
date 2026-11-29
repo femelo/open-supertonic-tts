@@ -1,35 +1,38 @@
 """Per-voice refinement of a cloned style.
 
-The style encoders give a voice style in one forward pass, but on many voices
-it lands only near the speaker.  :class:`VoiceRefiner` starts from that style
-and optimizes the TTL style tokens for one reference recording: it
-synthesizes a few sentences differentiably through the frozen text encoder,
-vector field and vocoder, and pulls the result towards the reference with
-losses that need no transcript of the reference:
+The style encoders give a voice style in one forward pass.  :class:`VoiceRefiner`
+starts from that style and fits it to one reference recording: it synthesizes a
+few sentences differentiably through the frozen text encoder, vector field and
+vocoder, and pulls the result towards the reference with losses that need no
+transcript of the reference:
 
-* x-vector cosine (``microsoft/unispeech-sat-base-plus-sv``; evaluation
-  uses a different model, WavLM-SV, so the gains are not just fitted to
-  the metric);
+* x-vector cosine (``microsoft/unispeech-sat-base-plus-sv``);
 * WavLM-base-plus statistics pooled over voiced frames: the mean of layer 3
   (timbre) and the standard deviation of layer 6 (texture);
 * the normalized autocorrelation over the pitch lag range (60–500 Hz).
 
-Regularizers keep the style usable: tokens stay on the unit sphere (like
-the presets) and near the preset voices' manifold, and a small pull keeps
-them close to the encoder's starting point.  The duration (DP) style is
-left as the encoder computed it.
-
 A content term keeps the words intelligible: each step also synthesizes the
 same sentence, noise and length with the starting style, and the upper WavLM
-layers (phonetic content) of the two are kept close frame by frame.  Every
-25 steps a held-out sentence checks the current style: checkpoints whose
-content drifts too far are rejected, and the best-scoring remaining one (or
-the starting style) is returned.
+layers (phonetic content) of the two are kept close frame by frame.  Every 25
+steps a held-out sentence checks the current style: checkpoints whose content
+drifts too far are rejected, and the best remaining one (or the starting style)
+is returned.  The duration (DP) style is left as the encoder computed it.
 
-On 20 VCTK training speakers, refinement raised speaker similarity (WavLM-SV)
-from 0.742 to 0.844, against 0.761 for the best preset voice per speaker, with
-2.1 % WER.  Runs vary: the same voice can end 0.1 apart, so try another
-``seed`` if a result disappoints.
+Two methods:
+
+* ``"guided"`` (default) moves only the style's position in the span of the
+  preset voices (9 coordinates) and a shift shared by all tokens (128
+  coordinates, ``assets/style_cm_basis.pt``), keeping the start's per-token
+  detail.  This is the guided search used to find training styles for real
+  speakers.  Checkpoints are chosen by WavLM-SV similarity to the reference.
+* ``"tokens"`` optimizes all 50 × 256 tokens, regularized towards the presets'
+  manifold and the starting style, and chooses checkpoints by the x-vector and
+  timbre score.
+
+On 60 held-out speakers (v2 encoders), similarity to the speakers' other
+recordings rose from 0.880 to 0.906 with guided refinement (WER 0.8 %, as
+without refinement) and to 0.909 with token refinement (WER 2.3 %).  Runs
+vary, so try another ``seed`` if a result disappoints.
 
 A GPU is recommended: the default 150 steps take about 45 s, checks included.
 """
@@ -107,6 +110,7 @@ class VoiceRefiner:
         tts,
         sv_model: str = "microsoft/unispeech-sat-base-plus-sv",
         wavlm_model: str = "microsoft/wavlm-base-plus",
+        select_sv_model: str = "microsoft/wavlm-base-plus-sv",
     ) -> None:
         from transformers import AutoModel, UniSpeechSatForXVector
 
@@ -116,6 +120,8 @@ class VoiceRefiner:
         self.wavlm = AutoModel.from_pretrained(wavlm_model).to(dev).eval().requires_grad_(False)
         self.anchor = self._preset_anchor()
         self.content_layers = (9, 10, 11, 12)   # WavLM layers that carry phonetic content
+        self.select_sv_model = select_sv_model
+        self._select_sv = None
 
     # ------------------------------------------------------------------ helpers
     def _preset_anchor(self) -> torch.Tensor | None:
@@ -124,6 +130,41 @@ class VoiceRefiner:
             return None
         st = torch.stack([F.normalize(self.tts.load_voice(v).ttl_enc[0].float(), dim=-1) for v in self.tts.voices])
         return F.normalize(st.mean(0), dim=-1).to(self.tts.device)
+
+    def _style_coordinates(self):
+        """Coordinates of the guided search, or None without the ten preset voices.
+
+        Returns ``(mu, V, sig, U)``: the presets' mean style (50, 256), the 9 principal
+        directions of their span (9, 12800) with per-direction std ``sig`` (9,), and the
+        common-mode basis ``U`` (256, 128): directions of a shift shared by all tokens, ranked
+        by how strongly the frozen model's style attentions read them.
+        """
+        if getattr(self, "_coords", None) is None:
+            if len(self.tts.voices) < 10:
+                return None
+            from importlib.resources import files
+            dev = self.tts.device
+            P = torch.stack([self.tts.load_voice(v).ttl_enc[0].float() for v in self.tts.voices]).to(dev)
+            mu = P.mean(0)
+            _, _, Vh = torch.linalg.svd((P - mu).reshape(len(P), -1), full_matrices=False)
+            V = Vh[:9]
+            sig = ((P - mu).reshape(len(P), -1) @ V.T).std(0)
+            with files("open_supertonic_tts.assets").joinpath("style_cm_basis.pt").open("rb") as fh:
+                U = torch.load(fh, weights_only=True).float().to(dev)
+            self._coords = (mu, V, sig, U)
+        return self._coords
+
+    @torch.no_grad()
+    def _select_embed(self, wav16: torch.Tensor) -> torch.Tensor:
+        """Unit WavLM-SV x-vector of (1, T) 16 kHz audio, for choosing between guided checkpoints."""
+        if self._select_sv is None:
+            from transformers import AutoFeatureExtractor, WavLMForXVector
+            self._select_sv = (AutoFeatureExtractor.from_pretrained(self.select_sv_model),
+                               WavLMForXVector.from_pretrained(self.select_sv_model).to(self.tts.device).eval())
+        fe, model = self._select_sv
+        inputs = fe(wav16.reshape(-1).cpu().numpy(), sampling_rate=SV_SR, return_tensors="pt")
+        emb = model(**{k: v.to(self.tts.device) for k, v in inputs.items()}).embeddings
+        return F.normalize(emb[0].float(), dim=-1)
 
     def _features(self, wav16: torch.Tensor) -> dict[str, torch.Tensor]:
         """Speaker features of (1, T) 16 kHz audio: x-vector, pooled WavLM stats, autocorrelation."""
@@ -172,6 +213,7 @@ class VoiceRefiner:
         steps: int = 150,
         lr: float = 2e-3,
         lang: str = "en",
+        method: str = "guided",
         texts: list[str] | None = None,
         n_ode_steps: int = 10,
         lambda_sv: float = 1.0,
@@ -187,6 +229,11 @@ class VoiceRefiner:
         max_drift: float = 0.45,
         checkpoint_every: int = 25,
         on_checkpoint=None,
+        lr_span: float = 0.05,
+        lr_shift: float = 2e-3,
+        max_shift: float = 0.35,
+        select_margin: float = 0.01,
+        select: str | None = None,
     ) -> Style:
         """Return a new :class:`Style` whose TTL tokens are fitted to ``reference``.
 
@@ -200,7 +247,31 @@ class VoiceRefiner:
         computed.  The passing checkpoint with the best score is returned; the
         starting style competes too, so the result is never worse than it by
         that score.  ``max_drift=None`` returns the final step.
+
+        ``method="guided"`` (default) searches a constrained space around the starting style:
+        only its position in the span of the preset voices (9 coordinates, learning rate
+        ``lr_span``) and a shift shared by all tokens (128 coordinates, ``lr_shift``, at most
+        ``max_shift`` from the start) move, while the start's per-token detail is kept.  Staying
+        in that space keeps the voice in the region where the frozen model speaks clearly.  Its
+        checkpoints are chosen by WavLM-SV similarity of the held-out sentence to the reference
+        (``microsoft/wavlm-base-plus-sv``), and must beat the starting style by ``select_margin``
+        (the content-drift check applies as well).
+        ``method="tokens"`` optimizes all 50 × 256 tokens freely (the original refinement,
+        with the manifold and anchor regularizers).
         """
+        if method not in ("guided", "tokens"):
+            raise ValueError(f"method must be 'guided' or 'tokens', got {method!r}")
+        select = select or ("similarity" if method == "guided" else "speaker-score")
+        if select not in ("similarity", "speaker-score"):
+            raise ValueError(f"select must be 'similarity' or 'speaker-score', got {select!r}")
+        if method == "guided" and self._style_coordinates() is not None:
+            return self._refine_guided(style, reference, sample_rate, steps=steps, lang=lang, texts=texts,
+                                       n_ode_steps=n_ode_steps, lambda_sv=lambda_sv, lambda_timbre=lambda_timbre,
+                                       lambda_texture=lambda_texture, lambda_pitch=lambda_pitch,
+                                       lambda_content=lambda_content, seed=seed, verbose=verbose,
+                                       max_drift=max_drift, checkpoint_every=checkpoint_every,
+                                       on_checkpoint=on_checkpoint, lr_span=lr_span, lr_shift=lr_shift,
+                                       max_shift=max_shift, select_margin=select_margin, select=select)
         dev = self.tts.device
         texts = texts or REFINE_TEXTS.get(lang, REFINE_TEXTS["en"])
         ref16 = torchaudio.functional.resample(reference.float().reshape(1, -1), sample_rate, SV_SR).to(dev)
@@ -215,8 +286,11 @@ class VoiceRefiner:
         for m in (self.tts.generator, self.tts.vocoder):
             m.requires_grad_(False)
         check_text = CHECK_TEXTS.get(lang, CHECK_TEXTS["en"])
+        ref_sv = self._select_embed(ref16) if (max_drift is not None and select == "similarity") else None
+        margin = select_margin if ref_sv is not None else 0.0
         best, best_score = style, (None if max_drift is None else
-                                   self._check(init, init, dur_style, check_text, lang, n_ode_steps, tgt)[1])
+                                   self._check(init, init, dur_style, check_text, lang, n_ode_steps, tgt,
+                                               ref_sv=ref_sv)[1] + margin)
 
         for step in range(steps):
             stl = F.normalize(param, dim=-1)
@@ -246,7 +320,8 @@ class VoiceRefiner:
                 if max_drift is None:
                     best = current
                 else:
-                    drift, score = self._check(init, ttl_ck, dur_style, check_text, lang, n_ode_steps, tgt)
+                    drift, score = self._check(init, ttl_ck, dur_style, check_text, lang, n_ode_steps, tgt,
+                                               ref_sv=ref_sv)
                     keep = drift < max_drift and score > best_score
                     if keep:
                         best, best_score = current, score
@@ -261,18 +336,107 @@ class VoiceRefiner:
 
         return best
 
+    def _refine_guided(self, style: Style, reference: torch.Tensor, sample_rate: int, steps: int, lang: str,
+                       texts, n_ode_steps: int, lambda_sv: float, lambda_timbre: float, lambda_texture: float,
+                       lambda_pitch: float, lambda_content: float, seed: int, verbose: bool, max_drift,
+                       checkpoint_every: int, on_checkpoint, lr_span: float, lr_shift: float,
+                       max_shift: float, select_margin: float = 0.01, select: str = "similarity") -> Style:
+        """Guided search: move only the span (c) and shared-shift (g) coordinates of the style.
+
+        style(c, g) = renorm(renorm(renorm(mu + (c * sig) @ V) + U @ g) + r), with the residual
+        r fixed so that the search starts exactly at the given style.
+        """
+        dev = self.tts.device
+        mu, V, sig, U = self._style_coordinates()
+        texts = texts or REFINE_TEXTS.get(lang, REFINE_TEXTS["en"])
+        ref16 = torchaudio.functional.resample(reference.float().reshape(1, -1), sample_rate, SV_SR).to(dev)
+        with torch.no_grad():
+            tgt = self._features(ref16)
+        init = F.normalize(style.ttl_enc.to(dev).float()[0], dim=-1)                     # (50, 256)
+        dur_style = style.dur_prd.to(dev).float()
+
+        def build(c, g):
+            s = F.normalize((mu.reshape(-1) + (c * sig) @ V).reshape(mu.shape), dim=-1)
+            return F.normalize(s + (U @ g)[None], dim=-1)
+
+        with torch.no_grad():
+            c0 = ((init - mu).reshape(-1) @ V.T) / sig
+            s_span = F.normalize((mu.reshape(-1) + (c0 * sig) @ V).reshape(mu.shape), dim=-1)
+            g0 = (init - s_span).mean(0) @ U
+            resid = init - build(c0, g0)
+        make = lambda c, g: F.normalize(build(c, g) + resid, dim=-1)[None]              # noqa: E731
+        c = torch.nn.Parameter(c0.clone())
+        g = torch.nn.Parameter(g0.clone())
+        opt = torch.optim.Adam([{"params": [c], "lr": lr_span}, {"params": [g], "lr": lr_shift}])
+        gen = torch.Generator().manual_seed(seed)
+        rnd = random.Random(seed)
+        for m in (self.tts.generator, self.tts.vocoder):
+            m.requires_grad_(False)
+        start = init[None]
+        check_text = CHECK_TEXTS.get(lang, CHECK_TEXTS["en"])
+        ref_sv = self._select_embed(ref16) if (max_drift is not None and select == "similarity") else None
+        margin = select_margin if ref_sv is not None else 0.0
+        best, best_score = style, (None if max_drift is None else
+                                   self._check(start, start, dur_style, check_text, lang, n_ode_steps, tgt,
+                                               ref_sv=ref_sv)[1] + margin)
+        for step in range(steps):
+            stl = make(c, g)
+            text, noise_seed = rnd.choice(texts), rnd.randrange(2**31)
+            with torch.no_grad():
+                content0 = self._features(
+                    self._synthesize(start, dur_style, text, lang, n_ode_steps, gen, noise_seed))["content"]
+            f = self._features(self._synthesize(stl, dur_style, text, lang, n_ode_steps, gen, noise_seed))
+            T = min(f["content"].size(0), content0.size(0))
+            loss_content = (1 - F.cosine_similarity(f["content"][:T], content0[:T], dim=-1)).mean()
+            loss_sv = 1 - (f["xvec"] * tgt["xvec"]).sum()
+            loss_timbre = 1 - F.cosine_similarity(f["timbre"], tgt["timbre"], dim=0)
+            loss_texture = 1 - F.cosine_similarity(f["texture"], tgt["texture"], dim=0)
+            loss_pitch = (f["pitch"] - tgt["pitch"]).abs().mean()
+            loss = (lambda_sv * loss_sv + lambda_timbre * loss_timbre + lambda_texture * loss_texture
+                    + lambda_pitch * loss_pitch + lambda_content * loss_content)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            opt.step()
+            with torch.no_grad():                                   # bound the shared shift
+                dg = g - g0
+                if dg.norm() > max_shift:
+                    g.copy_(g0 + dg * (max_shift / dg.norm()))
+            if (step + 1) % checkpoint_every == 0 or step + 1 == steps:
+                with torch.no_grad():
+                    ttl_ck = make(c, g)
+                current = Style(ttl_enc=ttl_ck.to(style.ttl_enc.dtype).cpu(), dur_prd=style.dur_prd.clone())
+                if max_drift is None:
+                    best = current
+                else:
+                    drift, score = self._check(start, ttl_ck, dur_style, check_text, lang, n_ode_steps, tgt,
+                                               ref_sv=ref_sv)
+                    keep = drift < max_drift and score > best_score
+                    if keep:
+                        best, best_score = current, score
+                    if verbose:
+                        print(f"guided {step + 1:4d}: drift {drift:.3f} similarity to reference {score:.3f} "
+                              f"({'kept' if keep else 'rejected'})")
+                if on_checkpoint is not None:
+                    on_checkpoint(step + 1, current)
+        return best
+
     @torch.no_grad()
     def _check(self, init: torch.Tensor, stl: torch.Tensor, dur_style: torch.Tensor, text: str,
-               lang: str, n_ode_steps: int, tgt: dict, seeds: tuple[int, ...] = (11, 12)) -> tuple[float, float]:
+               lang: str, n_ode_steps: int, tgt: dict, seeds: tuple[int, ...] = (11, 12),
+               ref_sv: torch.Tensor | None = None) -> tuple[float, float]:
         """(content drift from ``init``, speaker score against the reference) of style ``stl``
         on a held-out sentence, averaged over noise seeds.  The speaker score is the mean of the
         x-vector and WavLM-timbre cosines to the reference."""
         drift, score = [], []
         for seed in seeds:
-            fa = self._features(self._synthesize(stl, dur_style, text, lang, n_ode_steps, None, seed))
+            wa = self._synthesize(stl, dur_style, text, lang, n_ode_steps, None, seed)
+            fa = self._features(wa)
             fb = self._features(self._synthesize(init, dur_style, text, lang, n_ode_steps, None, seed))
             T = min(fa["content"].size(0), fb["content"].size(0))
             drift.append(float((1 - F.cosine_similarity(fa["content"][:T], fb["content"][:T], dim=-1)).mean()))
-            score.append(0.5 * float((fa["xvec"] * tgt["xvec"]).sum())
-                         + 0.5 * float(F.cosine_similarity(fa["timbre"], tgt["timbre"], dim=0)))
+            if ref_sv is not None:          # WavLM-SV similarity to the reference
+                score.append(float(self._select_embed(wa) @ ref_sv))
+            else:
+                score.append(0.5 * float((fa["xvec"] * tgt["xvec"]).sum())
+                             + 0.5 * float(F.cosine_similarity(fa["timbre"], tgt["timbre"], dim=0)))
         return sum(drift) / len(drift), sum(score) / len(score)

@@ -43,7 +43,8 @@ def _load(args: argparse.Namespace, voice_cloning: bool):
 
 def cmd_synthesize(args: argparse.Namespace) -> None:
     tts = _load(args, voice_cloning=args.reference is not None)
-    voice = (tts.clone_voice(args.reference, refine_steps=args.refine_steps, lang=args.lang)
+    voice = (tts.clone_voice(args.reference, refine_steps=args.refine_steps, refine_method=args.refine_method,
+                             lang=args.lang)
              if args.reference is not None else args.voice)
     t0 = time.perf_counter()
     wav = tts.synthesize(args.text, voice=voice, lang=args.lang, n_steps=args.n_steps,
@@ -57,7 +58,7 @@ def cmd_synthesize(args: argparse.Namespace) -> None:
 def cmd_clone(args: argparse.Namespace) -> None:
     tts = _load(args, voice_cloning=True)
     style = tts.clone_voice(args.reference, single_crop=args.single_crop, refine_steps=args.refine_steps,
-                            lang=args.lang, verbose=args.refine_steps > 0)
+                            refine_method=args.refine_method, lang=args.lang, verbose=args.refine_steps > 0)
     out = args.output or args.reference.with_suffix(".json")
     style.save(out, source_file=str(args.reference), sample_rate=tts.sample_rate)
     print(f"{out}: style_ttl {tuple(style.ttl_enc.shape)}, style_dp {tuple(style.dur_prd.shape)}")
@@ -80,6 +81,8 @@ def main() -> None:
                    help="clone the voice of this recording instead of --voice")
     s.add_argument("--refine-steps", type=int, default=0,
                    help="with --reference: fit the cloned style to the recording (150 ≈ 45 s on a GPU)")
+    s.add_argument("--refine-method", default="guided", choices=("guided", "tokens"),
+                   help="guided: search the style space around the encoders' style (default); tokens: free token fit")
     s.add_argument("--lang", default="en", choices=("en", "ko", "es", "pt", "fr"))
     s.add_argument("--n-steps", type=int, default=10, help="flow-matching steps (2 = fastest)")
     s.add_argument("--speed", type=float, default=1.0)
@@ -95,6 +98,8 @@ def main() -> None:
                    help="use only the first 9 s instead of averaging chunks of longer references")
     c.add_argument("--refine-steps", type=int, default=0,
                    help="fit the style to the recording after encoding (150 ≈ 45 s on a GPU; much closer voice)")
+    c.add_argument("--refine-method", default="guided", choices=("guided", "tokens"),
+                   help="guided: search the style space around the encoders' style (default); tokens: free token fit")
     c.add_argument("--lang", default="en", choices=("en", "ko", "es", "pt", "fr"),
                    help="language of the reference, for the refinement sentences")
     _add_model_args(c)

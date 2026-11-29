@@ -214,6 +214,7 @@ class OpenSupertonicTTS(nn.Module):
         refine_steps: int = 0,
         lang: str = "en",
         verbose: bool = False,
+        refine_method: str = "guided",
     ) -> Style:
         """Compute a voice style from a reference recording.
 
@@ -225,8 +226,8 @@ class OpenSupertonicTTS(nn.Module):
 
         The style encoders alone give the style in one pass, but often only near
         the speaker.  ``refine_steps > 0`` (150 is a good value; about 45 s on a
-        GPU) then fits the style to the reference with :meth:`refine_voice`,
-        which brings it much closer.  ``lang`` is the language of the sentences
+        GPU) then fits the style to the reference with :meth:`refine_voice`
+        (``refine_method``: ``"guided"``, the default, or ``"tokens"``).  ``lang`` is the language of the sentences
         used for that refinement (the reference's language is best).
         """
         if self.speech_encoder is None:
@@ -240,7 +241,7 @@ class OpenSupertonicTTS(nn.Module):
         style = Style(ttl_enc=style.ttl_enc.cpu(), dur_prd=style.dur_prd.cpu())
         if refine_steps > 0:
             style = self.refine_voice(style, audio, self.sample_rate, steps=refine_steps, lang=lang,
-                                      verbose=verbose)
+                                      method=refine_method, verbose=verbose)
         return style
 
     def refine_voice(
@@ -250,14 +251,18 @@ class OpenSupertonicTTS(nn.Module):
         sample_rate: int | None = None,
         steps: int = 150,
         lang: str = "en",
+        method: str = "guided",
         **kwargs,
     ) -> Style:
         """Fit a voice style to a reference recording by gradient descent.
 
-        Starts from ``voice`` (usually the output of :meth:`clone_voice`) and
-        optimizes its TTL style tokens so that speech synthesized with it
-        matches the reference's speaker features (x-vector, WavLM timbre and
-        texture, pitch), while a content term keeps the words intelligible.
+        Starts from ``voice`` (usually the output of :meth:`clone_voice`) so that
+        speech synthesized with it matches the reference's speaker features
+        (x-vector, WavLM timbre and texture, pitch), while a content term keeps
+        the words intelligible.  ``method="guided"`` (default) moves the style
+        only within the span of the preset voices plus a shift shared by all
+        tokens, keeping the starting style's per-token detail; ``"tokens"``
+        optimizes all style tokens freely.
         Further options are passed to :meth:`open_supertonic_tts.refine.VoiceRefiner.refine`.
         """
         from open_supertonic_tts.refine import VoiceRefiner
@@ -267,7 +272,7 @@ class OpenSupertonicTTS(nn.Module):
         audio = self._load_reference(audio, sample_rate)
         with torch.enable_grad():
             return self._refiner.refine(self.load_voice(voice), audio, self.sample_rate,
-                                        steps=steps, lang=lang, **kwargs)
+                                        steps=steps, lang=lang, method=method, **kwargs)
 
     # --------------------------------------------------------------- synthesis
     @torch.no_grad()

@@ -49,4 +49,4 @@ supertonic-eval-style = "open_supertonic_tts.training.eval_style:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-open_supertonic_tts = ["audio/model/*.onnx"]
+open_supertonic_tts = ["audio/model/*.onnx", "assets/*.pt"]
