@@ -5,7 +5,7 @@ were made. For installation, inference and voice cloning with the released weigh
 The [About this code](README.md#about-this-code) notes there say how this code and its training strategy were written.
 
 - [Overview](#overview)
-- [Training procedure of the released modules](#training-procedure-of-the-released-modules)
+- [Training procedure of the released modules](#training-procedure-of-the-released-modules): [v2](#v2) · [v1, the base of v2](#v1-the-base-of-v2)
 - Commands: [0. Data](#0-data) · [1. Speech autoencoder](#1-speech-autoencoder) · [2. Text-to-speech](#2-text-to-speech) ·
   [3. Voice-cloning encoders](#3-voice-cloning-encoders) · [4. Evaluation](#4-evaluation) ·
   [Exporting checkpoints](#exporting-checkpoints)
@@ -20,7 +20,7 @@ The pipeline has four stages. Each `supertonic-*` command is also available as
 | 0 | `python -m open_supertonic_tts.training.prepare_encoder_data`, `supertonic-preprocess`, `python -m open_supertonic_tts.training.split_dataset` | – | cached audio and spectrograms, manifests |
 | 1 | `supertonic-train-autoencoder` | speech encoder + vocoder (or encoder only) | `speech-encoder.pt`, `vocoder.pt` |
 | 2 | `supertonic-train-tts --training-mode ttl` / `dp` | text-to-latent model / duration predictor | `text_encoder.pt`, `vector_estimator.pt`, `duration_predictor.pt`, style encoders |
-| 3 | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling` | voice-cloning encoders for the released Supertonic 2 | `speech-encoder.pt`, `ttl-style-encoder.pt`, `dp-style-encoder.pt` |
+| 3 | `supertonic-generate-golden`, `supertonic-train-encoder-distill`, `supertonic-train-style`, `supertonic-train-style-sampling` (v1); [`research/v2/`](research/v2/README.md) scripts (v2) | voice-cloning encoders for the released Supertonic 2 | `speech-encoder.pt`, `ttl-style-encoder.pt`, `dp-style-encoder.pt` |
 | 4 | `supertonic-eval-style`, `python -m open_supertonic_tts.training.eval_dp_style` | – | voice-cloning metrics |
 
 Stages 1–2 train a TTS of your own. Stage 3 trains the voice-cloning encoders around Supertone's frozen model, which is
@@ -34,13 +34,96 @@ evaluation sets, and evaluation run as modules, for example `python -m open_supe
 ## Training procedure of the released modules
 
 The text encoder, vector field, duration predictor and vocoder are Supertone's, converted to PyTorch and kept frozen.
-These steps produced the three released modules Supertone did not publish: `speech-encoder.pt`,
-`ttl-style-encoder.pt` and `dp-style-encoder.pt`.
+The three modules Supertone did not publish were trained around them: `speech-encoder.pt`, `ttl-style-encoder.pt` and
+`dp-style-encoder.pt`.
 
-> **v2 weights.** The steps below describe the first release (v1). In v2, the speech encoder and the TTL style encoder
-> were retrained with a different procedure, summarized in the
-> [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#how-the-new-modules-were-trained). Its training
-> scripts are not in this repository yet. The DP style encoder is unchanged.
+The current release is **v2**. Its speech encoder and TTL style encoder were retrained as described next. Its DP style
+encoder, the golden set and the speech encoder it started from come from [v1](#v1-the-base-of-v2). The v2 steps
+were run with the research scripts in [`research/v2/`](research/v2/README.md), which list every command and setting.
+They are not yet package commands.
+
+### v2
+
+v1 trained the TTL style encoder by synthesizing speech from its style and comparing it with a real recording, an
+indirect target. v2 instead learns from **exact pairs**: latents that the frozen model generates from a known style,
+and that style. Two problems had to be solved for that. The ten presets cover only a small part of the style space,
+so new valid styles had to be found (steps 1–2 and 5). And latents that the speech encoder computes from real speech
+differ from generated latents, so real recordings had to be brought in (steps 5–8).
+
+1. **Map the valid region of style space.** A style is 50 unit-length tokens of 256 dimensions. It reaches the model
+   only through six cross-attentions (two in the text encoder, four in the vector field), and a change to it is felt
+   through how much it changes their outputs. The **readout metric** measures that: a style difference δ is weighed
+   by the attentions' value/output projections and their average attention weights over many utterances. Walks from
+   the presets then mark where speech stays valid, using three kinds of coordinates:
+   - the position in the 9-dimensional span of the presets (in units of the presets' spread σ);
+   - a per-token rotation out of that span, along directions the metric weighs;
+   - a **common-mode** shift, the same vector added to all tokens. Since attention weights sum to one, its effect
+     does not depend on the text. Its 128 most-read directions form the common-mode basis.
+
+   A style is **valid** if the model, speaking three check sentences with it, stays intelligible and natural: Whisper
+   WER at most 10 % on average and 25 % for any one sentence, UTMOS at least 3.0, and median F0, F0 range and spectral
+   tilt inside the range of known-good voices.
+2. **Generate exact pairs across the valid region.** Styles are sampled uniformly in those coordinates: |span
+   position| up to 10 σ, token rotation up to 20°, common-mode shift up to 8° (a second set draws the two angles as squared
+   uniforms, so more of them are small). Invalid styles are dropped. Each valid style gets 13 clips of latents integrated by
+   the frozen model with 10 flow steps: the 3 check sentences and 10 sentences in random languages and speeds.
+   The sets are 20 k styles spread over the region and 40 k denser ones. More flow steps do not change these
+   latents: 6 steps are already converged.
+3. **Train the speech encoder on generated speech.** Starting from v1, the encoder is fine-tuned so that
+   decode → mel → encode returns the latents the model generated, with an L1 loss. Each batch also includes real
+   speech, with two goals: multi-resolution STFT reconstruction through the frozen vocoder, and per-channel means and
+   standard deviations of real-speech latents matched to those of generated latents. R² against the generating
+   latents (held-out styles) rose from 0.69 (v1) to 0.927.
+4. **Train the TTL style encoder from scratch on exact pairs.** The encoder is larger than v1's: 512 channels,
+   12 ConvNeXt blocks with dilations 1/2/4, and two layers of 8-head cross-attention from 50 learned query tokens
+   (26.9 M parameters, against 3.7 M). On the same pairs it fits 0.03–0.05 better in metric R² than the v1-sized design. Its input is 1–3 clips of a
+   voice, concatenated and randomly cropped. The loss is the readout-metric distance between the predicted and true
+   style, plus 0.1 × the per-token squared error, which keeps directions the model barely reads in check. Data: the
+   v1 golden set, the styles of the first guided searches (step 5), and the two step-2 sets. 80 k steps, learning rate 2e-4.
+5. **Find a style for each real speaker (guided search).** For 1,516 English speakers (LibriTTS, VCTK, Hi-Fi TTS,
+   EARS, RAVDESS, PTDB-TUG, OpenSLR 70 and 83), a search starts from the preset or
+   valid sample whose speech is closest to the speaker. It then moves only the span and common-mode coordinates, by
+   gradient descent through the frozen model, toward the speaker's x-vector, WavLM timbre/texture and pitch. A content
+   term and a UTMOS hinge keep the speech clear. Every 20 of the 200 steps, the check sentences are synthesized: only
+   checkpoints with valid WER and UTMOS compete, and the most similar to the reference (WavLM-SV) wins. Speech from
+   the found styles averages 0.91 similarity to the speakers' *other* recordings, against 0.79 for the v1 encoders.
+6. **Pair real recordings with the found styles, and add derived styles.** Up to 40 of each speaker's recordings
+   (1.5–12 s, never the two used to judge the search) are encoded by the current speech encoder, and each is paired
+   with the speaker's found style. 15 % of speakers, and every speaker of the evaluation set who was searched, are held out. Training
+   uses speakers whose found style reached at least 0.8 similarity and was not more than 0.02 below v1's (1,162
+   speakers). Around each training speaker's style, 30 **derived styles** are drawn: span noise up to 0.8 σ, token
+   rotation up to 12°, common-mode shift up to 5°. The valid ones get generated latents like step 2 (35 k styles), so
+   exact pairs also fill the region where real voices lie.
+7. **Alternate style-encoder and speech-encoder fine-tunes, in rounds.**
+   - The **style encoder** is fine-tuned on all sources at learning rate 5e-5. The weights are real pairs 0.3, derived
+     styles 0.25, the two step-2 sets 0.15 each, golden 0.1 and searched 0.05.
+   - The **speech encoder** is fine-tuned on generated speech including the derived styles, sampled at 30 %.
+   - Each round re-encodes the real recordings with the newest speech encoder.
+
+   Fine-tuning again on the same speakers stopped helping (round 3). What helped was more speakers.
+
+   | Round | Training speakers | Speech encoder R² after the round | Held-out similarity |
+   |---|---|---|---|
+   | v1 | – | 0.69 | 0.797 (117 speakers) / 0.794 (229) |
+   | 1 | 178 | 0.942 | 0.858 (117) |
+   | 2 | 564 | 0.957 | 0.874 (117) |
+   | 4 | 1,162 (filtered) | 0.966 | 0.869 (229) |
+   | 5 (+ augmentation, step 8) | 1,162 | 0.966 | **0.874** (229) |
+
+8. **Augment the real recordings.** Each recording also enters as a copy with a random EQ tilt (±3 dB/octave), and with
+   some probability a low-pass at 6–16 kHz, reverb (RT60 0.1–0.4 s) or noise (SNR 25–45 dB). This gave +0.006
+   similarity over the same run without it. Codecs and clipping were not used. That is why v2 loses more than v1 on
+   degraded references (see the model card).
+9. **Select checkpoints by speaker similarity on held-out speakers.** The training metric on real pairs peaked
+   earlier than similarity did. The released TTL encoder is round 5 at 10 k steps, and the released speech encoder
+   is round 4's. The 54-speaker evaluation set ([stage 4](#4-evaluation)) was not used for any choice.
+
+**Cloning with refinement.** The guided search of step 5, started from the encoders' own style, is also what
+`clone_voice(..., refine_steps=150)` runs by default (`refine_method="guided"`, see the README). Re-running the search
+from the final encoder's prediction for 60 training speakers gave better styles than the step-5 search for about half of
+them. That is also a way to improve the training targets in a further round.
+
+### v1: the base of v2
 
 1. **Prepare and preprocess the datasets** ([stage 0](#0-data)). Download the public corpora and RMS-normalize them to
    −20 dBFS. Cache the audio and its 228-bin log-mel spectrogram. Assign global speaker ids, then split the
@@ -103,9 +186,9 @@ These steps produced the three released modules Supertone did not publish: `spee
    stay clean. On degraded references, speaker similarity rose from 0.748 to 0.778, and on clean references it was
    unchanged.
 9. **Optional: the same for the DP style encoder.** The step-7 recipe was repeated with degraded references
-   (probability 0.5). It changed duration accuracy only within noise. It is the released DP encoder.
+   (probability 0.5). It changed duration accuracy only within noise. It is the released DP encoder (v1 and v2).
 
-The commands for every step follow, in stage order.
+The commands for every v1 step follow, in stage order. The v2 commands are in [`research/v2/`](research/v2/README.md).
 
 ## 0. Data
 
@@ -175,7 +258,9 @@ supertonic-train-tts --training-mode dp --dataset data/train.jsonl \
 
 ## 3. Voice-cloning encoders
 
-This is how the released speech encoder and style encoders were trained around Supertone's frozen model.
+These commands train the v1 speech encoder and style encoders around Supertone's frozen model. The v1 DP style
+encoder is still the released one. v2 builds on the v1 speech encoder and golden set, with the research scripts in
+[`research/v2/`](research/v2/README.md).
 
 **3a. Golden dataset.** Speech, latents and spectrograms generated by the frozen model from the ten preset voices.
 
