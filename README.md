@@ -187,8 +187,8 @@ supertonic-tts clone speaker.wav --refine-steps 150 -o speaker.json   # --refine
 
 The style encoders compute a style in one pass. On 20 VCTK speakers from their training data they average 0.872
 speaker similarity to the speaker's real recordings, against 0.761 for the best of the ten preset voices picked for
-each speaker. On 229 speakers held out of training the average is 0.875, against 0.794 for the previous release of the
-encoders (see the [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#evaluation)).
+each speaker. On 229 speakers held out of training the average is 0.875 (see the
+[model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#evaluation)).
 
 `refine_steps` (or `tts.refine_voice(style, audio)`) starts from the encoders' style and fits it to the reference
 ([`refine.py`](src/open_supertonic_tts/refine.py)). A few sentences are synthesized differentiably through the frozen
@@ -225,8 +225,6 @@ speakers below.
 | Encoders only | 0.872 | 17 / 20 | 0.6 % (worst 5 %) |
 | **Encoders + guided refinement** | **0.893** | 17 / 20 | 1.2 % (worst 5 %) |
 | Encoders + token refinement | 0.883 | 19 / 20 | 2.8 % (worst 20 %) |
-| *Previous encoders, for comparison* | *0.742* | *7 / 20* | *0.0 %* |
-| *Previous encoders + token refinement* | *0.844* | *17 / 20* | *2.1 % (worst 17 %)* |
 
 Here similarity is against the speaker's real recording of the generated sentence (mean of 2 seeds). With guided
 refinement, LJSpeech, a voice outside the training data, went from 0.89 to 0.94. On the held-out speaker p251 it
@@ -239,11 +237,11 @@ disappoints, run it again with another `seed` (`tts.refine_voice(style, audio, s
   at most 9 s, and the TTL styles of the chunks are averaged (`single_crop=True` uses only the first 9 s). The DP style
   (speaking rate) uses the whole reference.
 - **Robustness:** the TTL style encoder was trained with references degraded by EQ, band limits, reverb and noise
-  (not codecs or clipping). Degraded references cost it more similarity than they cost the previous encoders, although
-  it stays ahead on English. Old archival recordings remain a weak spot.
-- **Languages:** the real recordings the encoders were trained on are English. On Spanish and French references they
-  do about as well as the previous encoders. On two recordings in a language absent from all training (Kabyle) they
-  did clearly worse.
+  (not codecs or clipping). On the evaluation set, degraded references cost about 0.04 similarity, more on Spanish
+  and French references. Old archival recordings remain a weak spot.
+- **Languages:** the real recordings the encoders were trained on are English. Clean Spanish and French references
+  work well (0.90 and 0.86 similarity on the evaluation set). On two recordings in a language absent from all training
+  (Kabyle) similarity was clearly lower.
 - **Quality:** with the encoders alone, similarity is above that of the best preset voice for most speakers;
   refinement adds about 0.02–0.03 on average and more on some voices. See the
   [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch) for the full evaluation and limitations.
@@ -253,48 +251,44 @@ disappoints, run it again with another `seed` (`tts.refine_voice(style, audio, s
 ### Voice-cloning examples
 
 Two speakers from the [VCTK corpus](https://doi.org/10.7488/ds/2645) (CC BY 4.0), with the released models as
-published, seed 0 and default settings: the current release (v2) and, for comparison, the previous one (v1). The
-encoders hear one recording (the reference); the model then reads a sentence from VCTK's "Please call Stella" passage,
-next to the speaker's own recording of it, once with the encoders' style and once after refinement (150 steps).
-Similarity is WavLM-SV against that real recording. The [model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) plays every clip in the page.
+published, seed 0 and default settings. The encoders hear one recording (the reference); the model then reads a
+sentence from VCTK's "Please call Stella" passage, next to the speaker's own recording of it, once with the encoders'
+style and once after refinement (150 steps). Similarity is WavLM-SV against that real recording. The
+[model card](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) plays every clip in the page.
 
 #### p225 (in the training data)
 
 p225, VCTK's first speaker, is one of the speakers the style encoders were trained on (the reference clip itself was
 not in the training subset). It was chosen before any results were seen.
 
-| Clip | Model | Similarity to the original | Listen |
-|---|:---:|:---:|:---:|
-| Reference given to the encoders (real) | – | – | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_reference.wav) |
-| Original recording of the sentence (real) | – | 0.97 (another real recording) | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_original.wav) |
-| Generated: encoders only | v1 | 0.58 | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_v1_cloned.wav) |
-| Generated: encoders + refinement (tokens) | v1 | 0.82 | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_v1_refined.wav) |
-| **Generated: encoders only** | **v2** | **0.87** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_cloned.wav) |
-| **Generated: encoders + guided refinement** | **v2** | **0.95** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_refined.wav) |
+| Clip | Similarity to the original | Listen |
+|---|:---:|:---:|
+| Reference given to the encoders (real) | – | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_reference.wav) |
+| Original recording of the sentence (real) | 0.97 (another real recording) | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_original.wav) |
+| **Generated: encoders only** | **0.87** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_cloned.wav) |
+| **Generated: encoders + guided refinement** | **0.95** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p225_refined.wav) |
 
 *"She can scoop these things into three red bags, and we will go meet her Wednesday at the train station."*
 
-- **v2 encoders only: 0.87**, against 0.58 for v1 and 0.67 for the nearest preset voice. **With guided refinement:
-  0.95**, against 0.82 for v1 with its refinement. All clips transcribe exactly (Whisper).
+- **Encoders only: 0.87**, against 0.67 for the nearest preset voice. **With guided refinement: 0.95.** All clips
+  transcribe exactly (Whisper).
 
 #### p251 (held out)
 
-p251 was held out of the style-encoder training, in v1 and v2.
+p251 was held out of the style-encoder training.
 
-| Clip | Model | Similarity to the original | Listen |
-|---|:---:|:---:|:---:|
-| Reference given to the encoders (real) | – | – | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_reference.wav) |
-| Original recording of the sentence (real) | – | 0.95 (another real recording) | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_original.wav) |
-| Generated: encoders only | v1 | 0.82 | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_v1_cloned.wav) |
-| Generated: encoders + refinement (tokens) | v1 | 0.74 | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_v1_refined.wav) |
-| **Generated: encoders only** | **v2** | **0.82** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_cloned.wav) |
-| **Generated: encoders + guided refinement** | **v2** | **0.74** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_refined.wav) |
+| Clip | Similarity to the original | Listen |
+|---|:---:|:---:|
+| Reference given to the encoders (real) | – | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_reference.wav) |
+| Original recording of the sentence (real) | 0.95 (another real recording) | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_original.wav) |
+| **Generated: encoders only** | **0.82** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_cloned.wav) |
+| **Generated: encoders + guided refinement** | **0.74** | [▶ play](https://huggingface.co/fdemelo/open-supertonic2-pytorch#voice-cloning-examples) · [wav](samples/vctk_p251_refined.wav) |
 
 *"Six spoons of fresh snow peas, five thick slabs of blue cheese, and maybe a snack for her brother Bob."*
 
-- **Encoders only: 0.82** in both releases, against 0.63 for the nearest preset. Both refinements came out lower in
-  these runs (0.74). v2's guided refinement chose the checkpoint most similar to the reference recording, and here
-  that disagreed with the speaker's other recording. On 60 held-out speakers that happened for 2 voices (see
+- **Encoders only: 0.82**, against 0.63 for the nearest preset. Refinement came out lower in this run (0.74): it
+  chose the checkpoint most similar to the reference recording, and here that disagreed with the speaker's other
+  recording. On 60 held-out speakers that happened for 2 voices (see
   [Refinement](#refinement)). All clips transcribe exactly.
 
 ```python
@@ -302,7 +296,6 @@ tts = OpenSupertonicTTS.from_pretrained("fdemelo/open-supertonic2-pytorch")
 voice = tts.clone_voice("samples/vctk_p225_reference.wav", refine_steps=150)   # refine_steps=0: encoders only
 wav = tts.synthesize("She can scoop these things into three red bags, "
                      "and we will go meet her Wednesday at the train station.", voice=voice, lang="en", seed=0)
-# the v1 clips: from_pretrained(..., revision="v1") and clone_voice(..., refine_method="tokens")
 ```
 
 Source: Yamagishi, Veaux and MacDonald, *CSTR VCTK Corpus (version 0.92)*, University of Edinburgh,
